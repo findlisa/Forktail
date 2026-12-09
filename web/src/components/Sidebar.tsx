@@ -1,5 +1,14 @@
 import React, { useState } from 'react';
-import { ChevronDown, ChevronRight, FolderGit2, GitBranch, Plus, Trash2 } from 'lucide-react';
+import {
+  ChevronDown,
+  ChevronRight,
+  Crown,
+  FolderGit2,
+  GitBranch,
+  Plus,
+  Settings2,
+  Trash2,
+} from 'lucide-react';
 import type { AdapterStatus, Repo, Session, Worktree } from '../types';
 
 interface SidebarProps {
@@ -12,6 +21,8 @@ interface SidebarProps {
   selectedRepoFilter: string | 'all';
   onSelectRepoFilter: (id: string | 'all') => void;
   onSelectWorktree: (wtId: string) => void;
+  onSelectLead: (repo: Repo) => void;
+  onConfigureLead: (repo: Repo, adapterId: string, model: string) => Promise<void> | void;
   onOpenAddRepo: () => void;
   onOpenNewWorktree: (repo: Repo) => void;
   onDeleteRepo: (repo: Repo) => void;
@@ -45,12 +56,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
   selectedRepoFilter,
   onSelectRepoFilter,
   onSelectWorktree,
+  onSelectLead,
+  onConfigureLead,
   onOpenAddRepo,
   onOpenNewWorktree,
   onDeleteRepo,
   onDeleteWorktree,
 }) => {
   const [collapsedRepos, setCollapsedRepos] = useState<Record<string, boolean>>({});
+  const [editingLeadRepoId, setEditingLeadRepoId] = useState<string | null>(null);
   const adapterMap = new Map(adapters.map((a) => [a.id, a]));
 
   const toggleRepo = (id: string) => {
@@ -61,7 +75,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   return (
     <aside
-      className="w-[248px] shrink-0 h-full flex flex-col border-r select-none"
+      className="w-[256px] shrink-0 h-full flex flex-col border-r select-none"
       style={{ background: 'var(--bg-sidebar)', borderColor: 'var(--border)' }}
     >
       {/* Project Filter Pills */}
@@ -101,23 +115,33 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       </div>
 
-      {/* Repo -> Worktree Tree */}
-      <div className="flex-1 min-h-0 overflow-y-auto px-2 py-2 space-y-2">
+      {/* Repo -> Lead + Worktree Tree */}
+      <div className="flex-1 min-h-0 overflow-y-auto px-2 py-2 space-y-2.5">
         {visibleRepos.length === 0 ? (
           <div className="px-3 py-8 text-center">
             <FolderGit2 size={28} className="mx-auto mb-2 opacity-40" />
             <div className="text-[12.5px] font-medium mb-1">尚未添加 Git 项目</div>
             <div className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-              点击下方「+ 添加项目」开始管理 Worktree 与多 Agent 会话
+              点击下方「+ 添加项目」开始管理主控 Agent 与隔离 Worktree
             </div>
           </div>
         ) : (
           visibleRepos.map((repo) => {
             const collapsed = !!collapsedRepos[repo.id];
-            const repoWts = worktrees.filter((w) => w.repoId === repo.id);
+            const leadWt = worktrees.find((w) => w.repoId === repo.id && w.isLead);
+            const regularWts = worktrees.filter((w) => w.repoId === repo.id && !w.isLead);
+            const leadSessions = leadWt ? sessions.filter((s) => s.worktreeId === leadWt.id) : [];
+            const leadStatus = worktreeStatus(leadSessions);
+            const isLeadActive = !!leadWt && leadWt.id === activeWorktreeId;
+
+            const leadAdapterId = repo.leadAdapterId || 'claude-deepseek';
+            const leadAdapter = adapterMap.get(leadAdapterId);
+            const leadModel = repo.leadModel || leadAdapter?.defaultModel || '';
+            const isEditingLead = editingLeadRepoId === repo.id;
 
             return (
-              <div key={repo.id} className="space-y-0.5">
+              <div key={repo.id} className="space-y-1">
+                {/* Repo Header Row */}
                 <div className="group flex items-center gap-1 px-1.5 py-1 rounded-md hover:bg-[var(--bg-hover)]">
                   <button
                     type="button"
@@ -154,22 +178,117 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 </div>
 
                 {!collapsed && (
-                  <div className="pl-3 space-y-0.5">
-                    {repoWts.length === 0 ? (
+                  <div className="pl-2.5 space-y-1">
+                    {/* Highlighted Project Lead Agent Row */}
+                    <div
+                      className="rounded-lg border transition-colors"
+                      style={{
+                        background: isLeadActive ? 'var(--bg-active)' : 'var(--bg-elevated)',
+                        borderColor: isLeadActive ? 'var(--accent)' : 'var(--border)',
+                      }}
+                    >
+                      <div
+                        onClick={() => onSelectLead(repo)}
+                        className="group px-2.5 py-2 flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${leadStatus === 'running' ? 'animate-pulse-dot' : ''}`}
+                          style={{ background: leadWt ? statusDotColor(leadStatus) : '#d97706' }}
+                        />
+                        <Crown size={13} className="shrink-0" style={{ color: '#d97706' }} />
+                        <div className="flex-1 min-w-0">
+                          <div className="text-[12.5px] font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
+                            主控 Agent
+                          </div>
+                          <div className="text-[10.5px] font-mono truncate" style={{ color: 'var(--text-muted)' }}>
+                            {leadAdapter?.name || leadAdapterId}
+                            {leadModel ? ` · ${leadModel}` : ''}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setEditingLeadRepoId(isEditingLead ? null : repo.id);
+                          }}
+                          className="p-1 rounded hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                          style={{ color: isEditingLead ? 'var(--accent)' : 'var(--text-muted)' }}
+                          title="配置此项目的主控 Agent CLI 与模型"
+                        >
+                          <Settings2 size={12.5} />
+                        </button>
+                      </div>
+
+                      {/* Quick Lead CLI & Model Config Drawer */}
+                      {isEditingLead && (
+                        <div
+                          className="px-2.5 pb-2.5 pt-2 border-t space-y-1.5"
+                          style={{ borderColor: 'var(--border)' }}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <div className="text-[10.5px] font-semibold uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
+                            主控 CLI &amp; 模型
+                          </div>
+                          <select
+                            value={leadAdapterId}
+                            onChange={(e) => {
+                              const nextAdId = e.target.value;
+                              const nextAd = adapterMap.get(nextAdId);
+                              onConfigureLead(repo, nextAdId, nextAd?.defaultModel || '');
+                            }}
+                            className="w-full px-2 py-1 rounded-md border text-[11.5px] outline-none"
+                            style={{
+                              background: 'var(--bg-canvas)',
+                              borderColor: 'var(--border-strong)',
+                              color: 'var(--text-primary)',
+                            }}
+                          >
+                            {adapters.map((ad) => (
+                              <option key={ad.id} value={ad.id}>
+                                {ad.name}
+                              </option>
+                            ))}
+                          </select>
+
+                          {leadAdapter && leadAdapter.models.length > 0 && (
+                            <select
+                              value={leadModel}
+                              onChange={(e) => onConfigureLead(repo, leadAdapterId, e.target.value)}
+                              className="w-full px-2 py-1 rounded-md border text-[11.5px] font-mono outline-none"
+                              style={{
+                                background: 'var(--bg-canvas)',
+                                borderColor: 'var(--border-strong)',
+                                color: 'var(--text-primary)',
+                              }}
+                            >
+                              {leadAdapter.models.map((m) => (
+                                <option key={m} value={m}>
+                                  {m}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Regular Worktrees */}
+                    {regularWts.length === 0 ? (
                       <button
                         type="button"
                         onClick={() => onOpenNewWorktree(repo)}
                         className="w-full text-left px-2.5 py-1.5 rounded-md text-[11.5px] italic hover:bg-[var(--bg-hover)] cursor-pointer"
                         style={{ color: 'var(--text-muted)' }}
                       >
-                        + 新建第一个 Worktree...
+                        + 新建隔离 Worktree...
                       </button>
                     ) : (
-                      repoWts.map((wt) => {
+                      regularWts.map((wt) => {
                         const isActive = wt.id === activeWorktreeId;
                         const wtSessions = sessions.filter((s) => s.worktreeId === wt.id);
                         const status = worktreeStatus(wtSessions);
                         const diffCount = changeCounts[wt.id] ?? 0;
+                        const isLeadWorker = wtSessions.some((s) => !!s.parentSessionId);
 
                         return (
                           <div
@@ -188,9 +307,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
                               />
                               <GitBranch size={12} className="shrink-0 opacity-65" />
                               <span className="text-[12.5px] font-medium truncate flex-1">{wt.name}</span>
+                              {isLeadWorker && (
+                                <span
+                                  className="text-[9.5px] font-semibold uppercase tracking-wide px-1.5 py-0.2 rounded-full shrink-0"
+                                  style={{
+                                    background: 'rgba(217, 119, 6, 0.12)',
+                                    color: '#b45309',
+                                  }}
+                                  title="由项目主控 Agent 派发的子 Worker"
+                                >
+                                  Worker
+                                </span>
+                              )}
                               {diffCount > 0 && (
                                 <span
-                                  className="text-[10.5px] font-mono px-1.5 py-0.2 rounded-full"
+                                  className="text-[10.5px] font-mono px-1.5 py-0.2 rounded-full shrink-0"
                                   style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
                                   title={`${diffCount} 个变更文件`}
                                 >
@@ -203,7 +334,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                   e.stopPropagation();
                                   onDeleteWorktree(wt);
                                 }}
-                                className="p-0.5 rounded opacity-0 group-hover:opacity-100 hover:text-red-500 cursor-pointer transition-opacity"
+                                className="p-0.5 rounded opacity-0 group-hover:opacity-100 hover:text-red-500 cursor-pointer transition-opacity shrink-0"
                                 style={{ color: 'var(--text-muted)' }}
                                 title="关闭会话并清理此 Worktree"
                               >
@@ -221,7 +352,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
                             {wtSessions.length > 0 && (
                               <div className="mt-1.5 pl-3.5 flex flex-wrap gap-1">
-                                {wtSessions.slice(0, 4).map((s) => {
+                                {wtSessions.slice(0, 3).map((s) => {
                                   const ad = adapterMap.get(s.adapterId);
                                   const label = ad?.name?.split(' ')[0] || s.adapterId;
                                   return (
@@ -249,11 +380,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                     </span>
                                   );
                                 })}
-                                {wtSessions.length > 4 && (
-                                  <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                                    +{wtSessions.length - 4}
-                                  </span>
-                                )}
                               </div>
                             )}
                           </div>

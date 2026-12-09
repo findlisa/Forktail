@@ -85,14 +85,26 @@ func (s *Server) registerRoutes() {
 	// Repos
 	s.mux.HandleFunc("GET /api/repos", s.requireAuth(s.handleListRepos))
 	s.mux.HandleFunc("POST /api/repos", s.requireAuth(s.handleCreateRepo))
+	s.mux.HandleFunc("PATCH /api/repos/{id}", s.requireAuth(s.handlePatchRepo))
 	s.mux.HandleFunc("DELETE /api/repos/{id}", s.requireAuth(s.handleDeleteRepo))
 	s.mux.HandleFunc("GET /api/repos/{id}/branches", s.requireAuth(s.handleListBranches))
+	s.mux.HandleFunc("GET /api/repos/{id}/files", s.requireAuth(s.handleRepoFiles))
+	s.mux.HandleFunc("GET /api/repos/{id}/file", s.requireAuth(s.handleRepoFile))
+	s.mux.HandleFunc("POST /api/repos/{id}/lead", s.requireAuth(s.handleEnsureRepoLead))
 
 	// Worktrees
 	s.mux.HandleFunc("GET /api/worktrees", s.requireAuth(s.handleListWorktrees))
 	s.mux.HandleFunc("POST /api/worktrees", s.requireAuth(s.handleCreateWorktree))
 	s.mux.HandleFunc("DELETE /api/worktrees/{id}", s.requireAuth(s.handleDeleteWorktree))
 	s.mux.HandleFunc("GET /api/worktrees/{id}/diff", s.requireAuth(s.handleWorktreeDiff))
+	s.mux.HandleFunc("GET /api/worktrees/{id}/files", s.requireAuth(s.handleWorktreeFiles))
+	s.mux.HandleFunc("GET /api/worktrees/{id}/file", s.requireAuth(s.handleWorktreeFile))
+
+	// Orchestration (Lead -> Sub-Workers)
+	s.mux.HandleFunc("POST /api/orchestration/workers", s.requireAuth(s.handleCreateWorker))
+	s.mux.HandleFunc("GET /api/orchestration/workers", s.requireAuth(s.handleListWorkers))
+	s.mux.HandleFunc("GET /api/orchestration/workers/{sessionId}", s.requireAuth(s.handleGetWorker))
+	s.mux.HandleFunc("POST /api/orchestration/workers/{sessionId}/send", s.requireAuth(s.handleSendWorker))
 
 	// Adapters
 	s.mux.HandleFunc("GET /api/adapters", s.requireAuth(s.handleGetAdapters))
@@ -355,6 +367,11 @@ func (s *Server) handleDeleteWorktree(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	if wt.IsLead {
+		writeError(w, http.StatusBadRequest, "cannot delete project lead root workspace")
 		return
 	}
 
@@ -648,6 +665,7 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 		Model          *string `json:"model"`
 		PermissionMode *string `json:"permissionMode"`
 		Effort         *string `json:"effort"`
+		ContextWindow  *int    `json:"contextWindow"`
 	}
 	if err := decodeJSON(w, r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -660,6 +678,10 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.Effort != nil && !store.IsValidEffort(*body.Effort) {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid effort %q", *body.Effort))
+		return
+	}
+	if body.ContextWindow != nil && (*body.ContextWindow < 0 || *body.ContextWindow > 4_000_000) {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid contextWindow %d", *body.ContextWindow))
 		return
 	}
 
@@ -680,6 +702,7 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 		Model:          body.Model,
 		PermissionMode: body.PermissionMode,
 		Effort:         body.Effort,
+		ContextWindow:  body.ContextWindow,
 	}
 
 	if body.AdapterID != nil && *body.AdapterID != "" && *body.AdapterID != cur.AdapterID {
@@ -713,6 +736,13 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.events.Publish("session.updated", updated)
+	if updated.Role == "lead" && (body.AdapterID != nil || body.Model != nil) {
+		if wt, wtErr := s.store.GetWorktree(r.Context(), updated.WorktreeID); wtErr == nil {
+			if updatedRepo, rErr := s.store.UpdateRepoLead(r.Context(), wt.RepoID, updated.AdapterID, updated.Model); rErr == nil {
+				s.events.Publish("repo.updated", updatedRepo)
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"session": updated})
 }
 
@@ -827,7 +857,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resolvedAttachments, err := s.resolveSessionAttachments(sess.ID, body.Attachments)
+	resolvedAttachments, err := s.resolveSessionAttachments(sess.ID, wt.Path, body.Attachments)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return

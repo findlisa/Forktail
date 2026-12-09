@@ -229,8 +229,13 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	attType := "file"
+	if strings.HasPrefix(mimeType, "image/") {
+		attType = "image"
+	}
 	att := chat.Attachment{
 		ID:        "att_" + attUUID[:12],
+		Type:      attType,
 		SessionID: sessionID,
 		Name:      origName,
 		Filename:  filename,
@@ -280,7 +285,7 @@ func (s *Server) handleServeAttachment(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
-func (s *Server) resolveSessionAttachments(sessionID string, inputs []chat.Attachment) ([]chat.Attachment, error) {
+func (s *Server) resolveSessionAttachments(sessionID, workspaceDir string, inputs []chat.Attachment) ([]chat.Attachment, error) {
 	if len(inputs) == 0 {
 		return nil, nil
 	}
@@ -289,6 +294,36 @@ func (s *Server) resolveSessionAttachments(sessionID string, inputs []chat.Attac
 	}
 	out := make([]chat.Attachment, 0, len(inputs))
 	for _, in := range inputs {
+		if in.Type == "file_ref" {
+			refPath := strings.TrimSpace(in.Path)
+			if refPath == "" {
+				refPath = strings.TrimSpace(in.Name)
+			}
+			absPath, cleanRel, err := safeResolveWorkspaceFile(workspaceDir, refPath)
+			if err != nil {
+				return nil, fmt.Errorf("invalid file reference %q: %w", refPath, err)
+			}
+			info, err := os.Stat(absPath)
+			if err != nil || info.IsDir() {
+				return nil, fmt.Errorf("referenced file %q not found", cleanRel)
+			}
+			id := strings.TrimSpace(in.ID)
+			if id == "" {
+				id = "ref_" + uuid.NewString()[:8]
+			}
+			out = append(out, chat.Attachment{
+				ID:        id,
+				Type:      "file_ref",
+				SessionID: sessionID,
+				Name:      filepath.Base(cleanRel),
+				Path:      cleanRel,
+				MimeType:  "text/plain",
+				Size:      info.Size(),
+				LocalPath: absPath,
+			})
+			continue
+		}
+
 		fn := strings.TrimSpace(in.Filename)
 		if !isSafePathSegment(fn) {
 			return nil, fmt.Errorf("invalid attachment filename %q", in.Filename)
@@ -314,12 +349,18 @@ func (s *Server) resolveSessionAttachments(sessionID string, inputs []chat.Attac
 		if id == "" {
 			id = "att_" + strings.TrimSuffix(fn, ext)
 		}
+		cleanMime := strings.Split(mimeType, ";")[0]
+		attType := "file"
+		if strings.HasPrefix(cleanMime, "image/") {
+			attType = "image"
+		}
 		out = append(out, chat.Attachment{
 			ID:        id,
+			Type:      attType,
 			SessionID: sessionID,
 			Name:      filepath.Base(name),
 			Filename:  fn,
-			MimeType:  strings.Split(mimeType, ";")[0],
+			MimeType:  cleanMime,
 			Size:      info.Size(),
 			URL:       fmt.Sprintf("/api/attachments/%s/%s", sessionID, fn),
 			LocalPath: absPath,

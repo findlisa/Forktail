@@ -13,6 +13,9 @@ import type {
   Repo,
   Session,
   ViewMode,
+  WorkerSummary,
+  WorkspaceFileContent,
+  WorkspaceFileEntry,
   Worktree,
 } from './types';
 
@@ -92,12 +95,40 @@ export const api = {
       })
     ).repo,
   deleteRepo: (id: string) => request<{ deleted: boolean }>(`/api/repos/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  patchRepo: async (id: string, patch: { leadAdapterId?: string; leadModel?: string }) =>
+    (
+      await request<{ repo: Repo }>(`/api/repos/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      })
+    ).repo,
+  ensureRepoLead: async (
+    repoId: string,
+    opts?: { adapterId?: string; model?: string; permissionMode?: PermissionMode },
+  ) =>
+    request<{ session: Session; worktree: Worktree; repo: Repo }>(
+      `/api/repos/${encodeURIComponent(repoId)}/lead`,
+      {
+        method: 'POST',
+        body: JSON.stringify(opts || {}),
+      },
+    ),
   listBranches: async (repoId: string) => {
     const res = await request<{ branches?: string[]; defaultBranch?: string }>(
       `/api/repos/${encodeURIComponent(repoId)}/branches`,
     );
     return { branches: res.branches ?? [], defaultBranch: res.defaultBranch ?? '' };
   },
+  searchRepoFiles: async (repoId: string, q = '') =>
+    (
+      await request<{ files?: WorkspaceFileEntry[] }>(
+        `/api/repos/${encodeURIComponent(repoId)}/files?q=${encodeURIComponent(q)}`,
+      )
+    ).files ?? [],
+  readRepoFile: (repoId: string, path: string) =>
+    request<WorkspaceFileContent>(
+      `/api/repos/${encodeURIComponent(repoId)}/file?path=${encodeURIComponent(path)}`,
+    ),
 
   listWorktrees: async (repoId?: string) => {
     const q = repoId ? `?repoId=${encodeURIComponent(repoId)}` : '';
@@ -118,6 +149,43 @@ export const api = {
     (await request<{ files?: FileChange[] }>(`/api/worktrees/${encodeURIComponent(worktreeId)}/diff`)).files ?? [],
   getFileDiff: (worktreeId: string, file: string) =>
     request<DiffResult>(`/api/worktrees/${encodeURIComponent(worktreeId)}/diff?file=${encodeURIComponent(file)}`),
+  searchWorktreeFiles: async (worktreeId: string, q = '') =>
+    (
+      await request<{ files?: WorkspaceFileEntry[] }>(
+        `/api/worktrees/${encodeURIComponent(worktreeId)}/files?q=${encodeURIComponent(q)}`,
+      )
+    ).files ?? [],
+  readWorktreeFile: (worktreeId: string, path: string) =>
+    request<WorkspaceFileContent>(
+      `/api/worktrees/${encodeURIComponent(worktreeId)}/file?path=${encodeURIComponent(path)}`,
+    ),
+
+  listWorkers: async (opts?: { repoId?: string; parentSessionId?: string }) => {
+    const params = new URLSearchParams();
+    if (opts?.repoId) params.set('repoId', opts.repoId);
+    if (opts?.parentSessionId) params.set('parentSessionId', opts.parentSessionId);
+    const qs = params.toString();
+    return (await request<{ workers?: WorkerSummary[] }>(`/api/orchestration/workers${qs ? '?' + qs : ''}`)).workers ?? [];
+  },
+  createWorker: (payload: {
+    repoId?: string;
+    parentSessionId?: string;
+    name: string;
+    adapterId?: string;
+    model?: string;
+    baseBranch?: string;
+    permissionMode?: PermissionMode;
+    prompt?: string;
+  }) =>
+    request<{ session: Session; worktree: Worktree; warning?: string }>('/api/orchestration/workers', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  sendWorker: (sessionId: string, prompt: string) =>
+    request<{ session: Session }>(`/api/orchestration/workers/${encodeURIComponent(sessionId)}/send`, {
+      method: 'POST',
+      body: JSON.stringify({ prompt }),
+    }),
 
   listAdapters: async () => (await request<{ adapters?: AdapterStatus[] }>('/api/adapters')).adapters ?? [],
   saveAdapter: async (adapter: AdapterConfig) =>
@@ -174,6 +242,7 @@ export const api = {
       model?: string;
       permissionMode?: PermissionMode;
       effort?: EffortLevel;
+      contextWindow?: number;
     },
   ) =>
     (

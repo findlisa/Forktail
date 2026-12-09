@@ -37,17 +37,39 @@ type Runner struct {
 	store   *store.Store
 	publish EventPublisher
 
-	mu     sync.Mutex
-	active map[string]*activeRun
+	mu        sync.Mutex
+	active    map[string]*activeRun
+	baseURL   string
+	authToken string
+	exePath   string
 }
 
 // NewRunner creates a new Chat turn runner.
 func NewRunner(st *store.Store, publish EventPublisher) *Runner {
+	exe, _ := os.Executable()
 	return &Runner{
 		store:   st,
 		publish: publish,
 		active:  make(map[string]*activeRun),
+		exePath: exe,
 	}
+}
+
+// SetServerRuntime configures the local Cove HTTP endpoint and token injected into Lead Agent sessions.
+func (r *Runner) SetServerRuntime(baseURL, authToken, exePath string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	r.authToken = strings.TrimSpace(authToken)
+	if strings.TrimSpace(exePath) != "" {
+		r.exePath = strings.TrimSpace(exePath)
+	}
+}
+
+func (r *Runner) serverRuntime() (baseURL, authToken, exePath string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.baseURL, r.authToken, r.exePath
 }
 
 // SendOptions configures a single Chat turn with optional overrides and attachments.
@@ -115,22 +137,62 @@ func (r *Runner) SendTurn(
 	}
 	effort = adapter.NormalizeEffort(effort)
 
-	// Build prompt passed to CLI (appending local attachment paths cleanly for AI agents).
+	// Build prompt passed to CLI (appending referenced workspace files & local attachment paths cleanly).
 	cliPrompt := displayPrompt
 	if cliPrompt == "" && len(opts.Attachments) > 0 {
 		cliPrompt = "请查看以下附件并协助处理。"
 	}
 	if len(opts.Attachments) > 0 && adapter.EffectiveKind(ad) != "shell" {
-		var sb strings.Builder
-		sb.WriteString(cliPrompt)
-		sb.WriteString("\n\n[Attached images/files — inspect directly at these local paths:\n")
-		for idx, att := range opts.Attachments {
-			if att.LocalPath != "" {
-				sb.WriteString(fmt.Sprintf("- #%d: %s\n", idx+1, att.LocalPath))
+		var fileRefs []Attachment
+		var uploaded []Attachment
+		for _, att := range opts.Attachments {
+			if att.Type == "file_ref" {
+				fileRefs = append(fileRefs, att)
+			} else {
+				uploaded = append(uploaded, att)
 			}
 		}
-		sb.WriteString("]")
+		var sb strings.Builder
+		sb.WriteString(cliPrompt)
+		if len(fileRefs) > 0 {
+			sb.WriteString("\n\n[Referenced workspace files — inspect these exact files:\n")
+			for _, ref := range fileRefs {
+				if ref.LocalPath != "" {
+					sb.WriteString(fmt.Sprintf("- @%s (%s)\n", ref.Path, ref.LocalPath))
+				} else if ref.Path != "" {
+					sb.WriteString(fmt.Sprintf("- @%s\n", ref.Path))
+				}
+			}
+			sb.WriteString("]")
+		}
+		if len(uploaded) > 0 {
+			sb.WriteString("\n\n[Attached images/files — inspect directly at these local paths:\n")
+			for idx, att := range uploaded {
+				if att.LocalPath != "" {
+					sb.WriteString(fmt.Sprintf("- #%d: %s\n", idx+1, att.LocalPath))
+				}
+			}
+			sb.WriteString("]")
+		}
 		cliPrompt = sb.String()
+	}
+
+	// If this is a Project Lead Agent session, inject orchestration guidance on first turn.
+	if sess.Role == "lead" && adapter.EffectiveKind(ad) != "shell" {
+		existingMsgs, _ := r.store.ListMessages(ctx, sess.ID)
+		if sess.CLISession == "" && len(existingMsgs) == 0 {
+			leadPrefix := `[Cove Lead Agent Context]
+You are the Project Lead Agent for this repository. You can answer directly for simple tasks, or dispatch isolated Git worktree sub-workers using the built-in Cove CLI ("$COVE_EXE"):
+- Spawn a sub-worker: "$COVE_EXE" worker start --name <slug> [--agent <adapterId>] [--model <model>] [--base <branch>] --prompt "<task>"
+- List sub-workers: "$COVE_EXE" worker list
+- Read a sub-worker's output & diff: "$COVE_EXE" worker read <sessionId>
+- Send follow-up to a sub-worker: "$COVE_EXE" worker send <sessionId> --prompt "<msg>"
+Environment variables COVE_URL, COVE_TOKEN, COVE_REPO_ID, COVE_PARENT_SESSION_ID, and COVE_EXE are already configured.
+
+User request:
+`
+			cliPrompt = leadPrefix + cliPrompt
+		}
 	}
 
 	spec, err := adapter.BuildChatSpecWithOptions(ad, wt.Path, adapter.ChatOptions{
@@ -142,6 +204,25 @@ func (r *Runner) SendTurn(
 	})
 	if err != nil {
 		return TurnResult{}, err
+	}
+
+	// Inject Cove runtime env vars for Project Lead Agent sessions so they can call `cove worker ...`.
+	if sess.Role == "lead" {
+		baseURL, authToken, exePath := r.serverRuntime()
+		leadEnv := map[string]string{
+			"COVE_REPO_ID":           wt.RepoID,
+			"COVE_PARENT_SESSION_ID": sess.ID,
+		}
+		if baseURL != "" {
+			leadEnv["COVE_URL"] = baseURL
+		}
+		if authToken != "" {
+			leadEnv["COVE_TOKEN"] = authToken
+		}
+		if exePath != "" {
+			leadEnv["COVE_EXE"] = exePath
+		}
+		spec.Env = adapter.BuildEnv(spec.Env, nil, leadEnv)
 	}
 
 	// Ensure no previous turn is still running on this session.
@@ -221,7 +302,7 @@ func (r *Runner) SendTurn(
 	r.active[sess.ID] = ar
 	r.mu.Unlock()
 
-	go r.executeTurn(runCtx, ar, sess, spec, assistantMsg, model, permMode)
+	go r.executeTurn(runCtx, ar, sess, spec, assistantMsg, model, permMode, len(cliPrompt))
 
 	return TurnResult{
 		UserMessage:      userMsg,
@@ -237,6 +318,7 @@ func (r *Runner) executeTurn(
 	assistantMsg store.Message,
 	model string,
 	permMode string,
+	promptChars int,
 ) {
 	defer close(ar.done)
 	defer func() {
@@ -304,6 +386,7 @@ func (r *Runner) executeTurn(
 		steps            []Step
 		cliSessID        string
 		usageNote        string
+		lastCallUsage    *Usage
 		lastUsage        *Usage
 		permissionDenied bool
 		streamActions    []Action
@@ -374,27 +457,52 @@ func (r *Runner) executeTurn(
 				}
 				if parsed.Usage != nil {
 					mu.Lock()
-					if lastUsage == nil {
-						uCopy := *parsed.Usage
+					if !parsed.UsageIsCumulative {
+						// Per-call assistant message.usage reflects the real active context window footprint.
+						if lastCallUsage == nil {
+							uCopy := *parsed.Usage
+							lastCallUsage = &uCopy
+						} else {
+							if parsed.Usage.ContextWindow > lastCallUsage.ContextWindow {
+								lastCallUsage.ContextWindow = parsed.Usage.ContextWindow
+							}
+							if parsed.Usage.InputTokens > 0 || parsed.Usage.CacheReadTokens > 0 || parsed.Usage.CacheCreationTokens > 0 {
+								lastCallUsage.InputTokens = parsed.Usage.InputTokens
+								lastCallUsage.CacheReadTokens = parsed.Usage.CacheReadTokens
+								lastCallUsage.CacheCreationTokens = parsed.Usage.CacheCreationTokens
+							}
+							if parsed.Usage.OutputTokens > 0 {
+								lastCallUsage.OutputTokens = parsed.Usage.OutputTokens
+							}
+						}
+						uCopy := *lastCallUsage
 						lastUsage = &uCopy
 					} else {
-						if parsed.Usage.InputTokens > 0 {
-							lastUsage.InputTokens = parsed.Usage.InputTokens
-						}
-						if parsed.Usage.OutputTokens > 0 {
-							lastUsage.OutputTokens = parsed.Usage.OutputTokens
-						}
-						if parsed.Usage.CacheReadTokens > 0 {
-							lastUsage.CacheReadTokens = parsed.Usage.CacheReadTokens
-						}
-						if parsed.Usage.CacheCreationTokens > 0 {
-							lastUsage.CacheCreationTokens = parsed.Usage.CacheCreationTokens
-						}
-						if parsed.Usage.ContextWindow > 0 {
-							lastUsage.ContextWindow = parsed.Usage.ContextWindow
+						// Turn-level result/modelUsage is cumulative across multi-step tool loops.
+						// Preserve contextWindow, and only adopt its token counts if no per-call usage was seen.
+						if lastCallUsage != nil {
+							if parsed.Usage.ContextWindow > lastCallUsage.ContextWindow {
+								lastCallUsage.ContextWindow = parsed.Usage.ContextWindow
+							}
+							uCopy := *lastCallUsage
+							lastUsage = &uCopy
+						} else {
+							uCopy := *parsed.Usage
+							lastUsage = &uCopy
 						}
 					}
+					snapshot := *lastUsage
 					mu.Unlock()
+
+					if fp := snapshot.ContextFootprint(); fp > 0 {
+						_ = r.store.UpdateSessionContextTokens(context.Background(), sess.ID, fp)
+						r.emit("session.usage", map[string]any{
+							"sessionId":     sess.ID,
+							"contextTokens": fp,
+							"contextWindow": snapshot.ContextWindow,
+							"usage":         snapshot,
+						})
+					}
 				}
 				if parsed.PermissionDenied {
 					mu.Lock()
@@ -582,8 +690,48 @@ func (r *Runner) executeTurn(
 		actionsJSON = "[]"
 	}
 
+	// Fallback to cumulative char-based token estimate (~chars/3) if CLI omitted token stats,
+	// so the context meter always shows a live, meaningful value instead of 0.
+	if finalUsage == nil || finalUsage.ContextFootprint() == 0 {
+		prevInChars := promptChars
+		if priorMsgs, err := r.store.ListMessages(context.Background(), sess.ID); err == nil {
+			sumChars := 0
+			for _, pm := range priorMsgs {
+				if pm.ID == assistantMsg.ID {
+					continue
+				}
+				sumChars += len(pm.Content)
+			}
+			if sumChars > prevInChars {
+				prevInChars = sumChars
+			}
+		}
+		outChars := len(finalContent)
+		for _, st := range finalSteps {
+			outChars += len(st.Input) + len(st.Output)
+		}
+		estIn := EstimateTokensFromChars(prevInChars)
+		estOut := EstimateTokensFromChars(outChars)
+		if estIn > 0 || estOut > 0 {
+			cw := 0
+			if finalUsage != nil {
+				cw = finalUsage.ContextWindow
+			}
+			finalUsage = &Usage{
+				InputTokens:   estIn,
+				OutputTokens:  estOut,
+				ContextWindow: cw,
+				Estimated:     true,
+			}
+		}
+	}
+
 	usageJSON := "{}"
+	contextTokens := 0
+	reportedWindow := 0
 	if finalUsage != nil {
+		contextTokens = finalUsage.ContextFootprint()
+		reportedWindow = finalUsage.ContextWindow
 		if ub, err := json.Marshal(finalUsage); err == nil && len(ub) > 0 {
 			usageJSON = string(ub)
 		}
@@ -593,6 +741,15 @@ func (r *Runner) executeTurn(
 	if finalCLISess != "" {
 		cs := finalCLISess
 		_, _ = r.store.UpdateSessionFields(context.Background(), sess.ID, nil, nil, nil, &cs)
+	}
+	if contextTokens > 0 {
+		_ = r.store.UpdateSessionContextTokens(context.Background(), sess.ID, contextTokens)
+		r.emit("session.usage", map[string]any{
+			"sessionId":     sess.ID,
+			"contextTokens": contextTokens,
+			"contextWindow": reportedWindow,
+			"usage":         finalUsage,
+		})
 	}
 
 	r.setSessionStatus(sess.ID, "idle", nil)

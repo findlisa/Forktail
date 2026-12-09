@@ -4,10 +4,12 @@ import type { TodoItem } from '../types';
 
 interface TaskChecklistProps {
   todos: TodoItem[];
+  open?: boolean;
+  onToggle?: () => void;
 }
 
-export const TaskChecklist: React.FC<TaskChecklistProps> = ({ todos }) => {
-  const [collapsed, setCollapsed] = useState(false);
+export const TaskChecklist: React.FC<TaskChecklistProps> = ({ todos, open, onToggle }) => {
+  const [internalCollapsed, setInternalCollapsed] = useState(false);
 
   const safeTodos = Array.isArray(todos) ? todos : [];
   const completedCount = useMemo(
@@ -16,12 +18,14 @@ export const TaskChecklist: React.FC<TaskChecklistProps> = ({ todos }) => {
   );
 
   if (safeTodos.length === 0) return null;
+  if (open === false) return null;
 
+  const collapsed = open === undefined ? internalCollapsed : false;
   const allDone = completedCount === safeTodos.length;
 
   return (
     <div
-      className="max-w-4xl mx-auto mb-2 rounded-2xl border overflow-hidden transition-all"
+      className="max-w-[820px] mx-auto mb-2 rounded-2xl border overflow-hidden transition-all"
       style={{
         background: 'var(--bg-elevated)',
         borderColor: 'var(--border)',
@@ -30,7 +34,7 @@ export const TaskChecklist: React.FC<TaskChecklistProps> = ({ todos }) => {
     >
       <button
         type="button"
-        onClick={() => setCollapsed((v) => !v)}
+        onClick={() => (onToggle ? onToggle() : setInternalCollapsed((v) => !v))}
         className="w-full px-3.5 py-2 flex items-center justify-between gap-2 text-left cursor-pointer hover:bg-[var(--bg-surface)] transition-colors"
       >
         <div className="flex items-center gap-2 min-w-0">

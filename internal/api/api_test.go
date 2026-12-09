@@ -404,3 +404,253 @@ func mustJSON(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
 }
+
+func TestWorkspaceFileSearchAndPathTraversalGuard(t *testing.T) {
+	ts, token, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	doReq := func(method, path string, body any) (*http.Response, map[string]any) {
+		var rdr io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, ts.URL+path, rdr)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Cove-Token", token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp, out
+	}
+
+	repoDir := initTempGitRepo(t)
+	// Seed files including ignored directories and docs
+	_ = os.MkdirAll(filepath.Join(repoDir, "docs"), 0o755)
+	_ = os.MkdirAll(filepath.Join(repoDir, "src", "components"), 0o755)
+	_ = os.MkdirAll(filepath.Join(repoDir, "node_modules", "pkg"), 0o755)
+	_ = os.MkdirAll(filepath.Join(repoDir, "dist"), 0o755)
+	_ = os.WriteFile(filepath.Join(repoDir, "docs", "DESIGN.md"), []byte("# Design Doc\n\nHello Cove v0.3\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repoDir, "src", "components", "ChatPane.tsx"), []byte("export const ChatPane = () => null;\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repoDir, "node_modules", "pkg", "ignored.js"), []byte("ignored"), 0o644)
+	_ = os.WriteFile(filepath.Join(repoDir, "dist", "bundle.js"), []byte("ignored"), 0o644)
+
+	cmd := exec.Command("git", "add", "docs/DESIGN.md", "src/components/ChatPane.tsx")
+	cmd.Dir = repoDir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git add: %v %s", err, string(out))
+	}
+	cmd = exec.Command("git", "commit", "-m", "add docs and src")
+	cmd.Dir = repoDir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git commit: %v %s", err, string(out))
+	}
+
+	rs, repoOut := doReq(http.MethodPost, "/api/repos", map[string]any{"rootPath": repoDir})
+	if rs.StatusCode != http.StatusCreated {
+		t.Fatalf("create repo: %d %+v", rs.StatusCode, repoOut)
+	}
+	repoID := repoOut["repo"].(map[string]any)["id"].(string)
+
+	// Repo-level file search should find DESIGN.md and skip node_modules/dist
+	rs, filesOut := doReq(http.MethodGet, "/api/repos/"+repoID+"/files?q=design", nil)
+	if rs.StatusCode != http.StatusOK {
+		t.Fatalf("GET repo files: %d %+v", rs.StatusCode, filesOut)
+	}
+	files := filesOut["files"].([]any)
+	if len(files) != 1 || files[0].(map[string]any)["path"] != "docs/DESIGN.md" {
+		t.Fatalf("expected docs/DESIGN.md, got %+v", files)
+	}
+
+	// Verify node_modules & dist are skipped even on empty query
+	rs, allOut := doReq(http.MethodGet, "/api/repos/"+repoID+"/files", nil)
+	if rs.StatusCode != http.StatusOK {
+		t.Fatalf("GET repo all files: %d", rs.StatusCode)
+	}
+	for _, rawF := range allOut["files"].([]any) {
+		p := rawF.(map[string]any)["path"].(string)
+		if strings.HasPrefix(p, "node_modules/") || strings.HasPrefix(p, "dist/") || strings.HasPrefix(p, ".git/") {
+			t.Fatalf("expected ignored dir skipped, but got %q", p)
+		}
+	}
+
+	// Fuzzy match on worktree files
+	rs, wtOut := doReq(http.MethodPost, "/api/worktrees", map[string]any{"repoId": repoID, "name": "file-search"})
+	if rs.StatusCode != http.StatusCreated {
+		t.Fatalf("create worktree: %d %+v", rs.StatusCode, wtOut)
+	}
+	wtID := wtOut["worktree"].(map[string]any)["id"].(string)
+
+	rs, fuzzyOut := doReq(http.MethodGet, "/api/worktrees/"+wtID+"/files?q=cp.tsx", nil)
+	if rs.StatusCode != http.StatusOK {
+		t.Fatalf("GET worktree files fuzzy: %d", rs.StatusCode)
+	}
+	fuzzyFiles := fuzzyOut["files"].([]any)
+	if len(fuzzyFiles) == 0 || fuzzyFiles[0].(map[string]any)["path"] != "src/components/ChatPane.tsx" {
+		t.Fatalf("expected fuzzy match for ChatPane.tsx, got %+v", fuzzyFiles)
+	}
+
+	// Preview file content
+	rs, previewOut := doReq(http.MethodGet, "/api/worktrees/"+wtID+"/file?path=docs/DESIGN.md", nil)
+	if rs.StatusCode != http.StatusOK {
+		t.Fatalf("GET worktree file: %d %+v", rs.StatusCode, previewOut)
+	}
+	if !strings.Contains(previewOut["content"].(string), "Hello Cove v0.3") {
+		t.Fatalf("unexpected file content: %+v", previewOut)
+	}
+
+	// Path traversal attempts must be rejected with 400
+	for _, bad := range []string{"../secret.txt", `..\..\Windows\win.ini`, "/etc/passwd", `C:\Windows\win.ini`} {
+		rs, _ = doReq(http.MethodGet, "/api/worktrees/"+wtID+"/file?path="+bad, nil)
+		if rs.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for traversal path %q, got %d", bad, rs.StatusCode)
+		}
+	}
+
+	// Cleanup
+	doReq(http.MethodDelete, "/api/worktrees/"+wtID+"?force=true", nil)
+}
+
+func TestLeadAgentContextWindowAndOrchestrationAPI(t *testing.T) {
+	ts, token, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	doReq := func(method, path string, body any) (*http.Response, map[string]any) {
+		var rdr io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, ts.URL+path, rdr)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Cove-Token", token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp, out
+	}
+
+	repoDir := initTempGitRepo(t)
+	rs, repoOut := doReq(http.MethodPost, "/api/repos", map[string]any{"rootPath": repoDir})
+	if rs.StatusCode != http.StatusCreated {
+		t.Fatalf("create repo: %d", rs.StatusCode)
+	}
+	repoID := repoOut["repo"].(map[string]any)["id"].(string)
+
+	// Configure Lead Agent adapter/model via PATCH /api/repos/{id}
+	rs, patchRepoOut := doReq(http.MethodPatch, "/api/repos/"+repoID, map[string]any{
+		"leadAdapterId": "shell",
+		"leadModel":     "",
+	})
+	if rs.StatusCode != http.StatusOK || patchRepoOut["repo"].(map[string]any)["leadAdapterId"] != "shell" {
+		t.Fatalf("PATCH repo lead: %d %+v", rs.StatusCode, patchRepoOut)
+	}
+
+	// Ensure Lead Agent session via POST /api/repos/{id}/lead
+	rs, leadOut := doReq(http.MethodPost, "/api/repos/"+repoID+"/lead", map[string]any{})
+	if rs.StatusCode != http.StatusCreated {
+		t.Fatalf("POST lead: %d %+v", rs.StatusCode, leadOut)
+	}
+	leadSess := leadOut["session"].(map[string]any)
+	leadSessID := leadSess["id"].(string)
+	if leadSess["role"] != "lead" {
+		t.Fatalf("expected role=lead, got %+v", leadSess)
+	}
+
+	// Calling POST /api/repos/{id}/lead again should reuse existing lead session (200)
+	rs, leadOut2 := doReq(http.MethodPost, "/api/repos/"+repoID+"/lead", map[string]any{})
+	if rs.StatusCode != http.StatusOK || leadOut2["session"].(map[string]any)["id"] != leadSessID {
+		t.Fatalf("expected idempotent lead session, got %d %+v", rs.StatusCode, leadOut2)
+	}
+
+	// PATCH session contextWindow
+	rs, cwOut := doReq(http.MethodPatch, "/api/sessions/"+leadSessID, map[string]any{"contextWindow": 200000})
+	if rs.StatusCode != http.StatusOK || int(cwOut["session"].(map[string]any)["contextWindow"].(float64)) != 200000 {
+		t.Fatalf("PATCH contextWindow: %d %+v", rs.StatusCode, cwOut)
+	}
+
+	// Spawn a sub-worker via POST /api/orchestration/workers
+	rs, workerOut := doReq(http.MethodPost, "/api/orchestration/workers", map[string]any{
+		"repoId":          repoID,
+		"parentSessionId": leadSessID,
+		"name":            "worker-alpha",
+		"adapterId":       "shell",
+		"prompt":          "Write-Output 'ALPHA_WORKER_READY'",
+	})
+	if rs.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/orchestration/workers: %d %+v", rs.StatusCode, workerOut)
+	}
+	workerSess := workerOut["session"].(map[string]any)
+	workerID := workerSess["id"].(string)
+	workerWtID := workerOut["worktree"].(map[string]any)["id"].(string)
+	if workerSess["parentSessionId"] != leadSessID || workerSess["role"] != "worker" {
+		t.Fatalf("unexpected worker session metadata: %+v", workerSess)
+	}
+
+	// Wait briefly for shell turn to finish
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		_, readOut := doReq(http.MethodGet, "/api/orchestration/workers/"+workerID, nil)
+		s := readOut["session"].(map[string]any)
+		if s["status"] == "idle" {
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+
+	// List sub-workers
+	rs, listOut := doReq(http.MethodGet, "/api/orchestration/workers?repoId="+repoID+"&parentSessionId="+leadSessID, nil)
+	if rs.StatusCode != http.StatusOK {
+		t.Fatalf("GET workers: %d %+v", rs.StatusCode, listOut)
+	}
+	workers := listOut["workers"].([]any)
+	if len(workers) != 1 {
+		t.Fatalf("expected 1 worker, got %+v", workers)
+	}
+	w0 := workers[0].(map[string]any)
+	if !strings.Contains(w0["latestSummary"].(string), "ALPHA_WORKER_READY") {
+		t.Fatalf("expected worker summary to contain ALPHA_WORKER_READY, got %+v", w0["latestSummary"])
+	}
+
+	// Send follow-up instruction to worker
+	rs, sendOut := doReq(http.MethodPost, "/api/orchestration/workers/"+workerID+"/send", map[string]any{
+		"prompt": "Write-Output 'ALPHA_FOLLOWUP_OK'",
+	})
+	if rs.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST worker send: %d %+v", rs.StatusCode, sendOut)
+	}
+
+	// Wait for follow-up to complete and read messages
+	deadline = time.Now().Add(10 * time.Second)
+	foundFollowup := false
+	for time.Now().Before(deadline) {
+		_, readOut := doReq(http.MethodGet, "/api/orchestration/workers/"+workerID, nil)
+		msgs := readOut["messages"].([]any)
+		for _, rawM := range msgs {
+			if strings.Contains(rawM.(map[string]any)["content"].(string), "ALPHA_FOLLOWUP_OK") {
+				foundFollowup = true
+			}
+		}
+		if foundFollowup && readOut["session"].(map[string]any)["status"] == "idle" {
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	if !foundFollowup {
+		t.Fatalf("expected follow-up output ALPHA_FOLLOWUP_OK in worker messages")
+	}
+
+	// Cleanup child worktree
+	rs, _ = doReq(http.MethodDelete, "/api/worktrees/"+workerWtID+"?force=true", nil)
+	if rs.StatusCode != http.StatusOK {
+		t.Fatalf("delete worker worktree: %d", rs.StatusCode)
+	}
+}

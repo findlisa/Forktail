@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Bot,
-  Columns2,
+  Crown,
   FileDiff,
   GitBranch,
   Moon,
@@ -10,7 +9,7 @@ import {
   Sun,
   Terminal,
 } from 'lucide-react';
-import type { AdapterStatus, Repo, ThemeMode, ViewMode, Worktree } from '../types';
+import type { Repo, ThemeMode, ViewMode, Worktree } from '../types';
 
 interface CommandItem {
   id: string;
@@ -24,14 +23,11 @@ interface CommandItem {
 interface CommandPaletteProps {
   repos: Repo[];
   worktrees: Worktree[];
-  adapters: AdapterStatus[];
   theme: ThemeMode;
   viewMode: ViewMode;
-  splitMode: boolean;
   diffOpen: boolean;
   onSelectWorktree: (wtId: string) => void;
-  onStartAgent: (ad: AdapterStatus) => void;
-  onToggleSplit: () => void;
+  onSelectLead: (repo: Repo) => void;
   onToggleDiff: () => void;
   onToggleTheme: () => void;
   onToggleViewMode: () => void;
@@ -42,14 +38,11 @@ interface CommandPaletteProps {
 export const CommandPalette: React.FC<CommandPaletteProps> = ({
   repos,
   worktrees,
-  adapters,
   theme,
   viewMode,
-  splitMode,
   diffOpen,
   onSelectWorktree,
-  onStartAgent,
-  onToggleSplit,
+  onSelectLead,
   onToggleDiff,
   onToggleTheme,
   onToggleViewMode,
@@ -77,13 +70,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         action: onToggleViewMode,
       },
       {
-        id: 'action-split',
-        label: splitMode ? '关闭双屏对比' : '开启双屏 A/B 对比',
-        group: '工作台操作',
-        icon: <Columns2 size={14} />,
-        action: onToggleSplit,
-      },
-      {
         id: 'action-diff',
         label: diffOpen ? '收起 Git Diff 抽屉 (Ctrl+D)' : '展开 Git Diff 抽屉 (Ctrl+D)',
         group: '工作台操作',
@@ -106,7 +92,19 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       },
     ];
 
+    for (const repo of repos) {
+      list.push({
+        id: `lead-${repo.id}`,
+        label: `${repo.name} · 主控 Agent`,
+        subtitle: repo.leadModel || repo.leadAdapterId || 'claude-deepseek',
+        group: '项目主控',
+        icon: <Crown size={14} />,
+        action: () => onSelectLead(repo),
+      });
+    }
+
     for (const wt of worktrees) {
+      if (wt.isLead) continue;
       const repo = repoMap.get(wt.repoId);
       list.push({
         id: `wt-${wt.id}`,
@@ -118,30 +116,17 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       });
     }
 
-    for (const ad of adapters) {
-      list.push({
-        id: `ad-${ad.id}`,
-        label: `启动 ${ad.name}`,
-        subtitle: ad.available ? ad.command : `${ad.command} (未检测到)`,
-        group: '启动 Agent',
-        icon: <Bot size={14} />,
-        action: () => onStartAgent(ad),
-      });
-    }
-
     return list;
   }, [
-    adapters,
     diffOpen,
     onOpenSettings,
+    onSelectLead,
     onSelectWorktree,
-    onStartAgent,
     onToggleDiff,
-    onToggleSplit,
     onToggleTheme,
     onToggleViewMode,
     repoMap,
-    splitMode,
+    repos,
     theme,
     viewMode,
     worktrees,

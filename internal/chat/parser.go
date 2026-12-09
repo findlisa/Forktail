@@ -39,22 +39,45 @@ type TodoItem struct {
 
 // Usage captures token consumption and optional context window size for a turn.
 type Usage struct {
-	InputTokens         int `json:"inputTokens"`
-	OutputTokens        int `json:"outputTokens"`
-	CacheReadTokens     int `json:"cacheReadTokens,omitempty"`
-	CacheCreationTokens int `json:"cacheCreationTokens,omitempty"`
-	ContextWindow       int `json:"contextWindow,omitempty"`
+	InputTokens         int  `json:"inputTokens"`
+	OutputTokens        int  `json:"outputTokens"`
+	CacheReadTokens     int  `json:"cacheReadTokens,omitempty"`
+	CacheCreationTokens int  `json:"cacheCreationTokens,omitempty"`
+	ContextWindow       int  `json:"contextWindow,omitempty"`
+	Estimated           bool `json:"estimated,omitempty"`
 }
 
-// Attachment represents a portable local image or file attached to a user message.
+// ContextFootprint returns the active context token count for this usage snapshot.
+func (u *Usage) ContextFootprint() int {
+	if u == nil {
+		return 0
+	}
+	return u.InputTokens + u.CacheReadTokens + u.CacheCreationTokens + u.OutputTokens
+}
+
+// EstimateTokensFromChars approximates token count from character count (~chars/3).
+func EstimateTokensFromChars(chars int) int {
+	if chars <= 0 {
+		return 0
+	}
+	n := (chars + 2) / 3
+	if n < 1 {
+		return 1
+	}
+	return n
+}
+
+// Attachment represents a portable local image, file, or workspace file reference attached to a user message.
 type Attachment struct {
 	ID        string `json:"id"`
-	SessionID string `json:"sessionId"`
+	Type      string `json:"type,omitempty"` // image | file | file_ref
+	SessionID string `json:"sessionId,omitempty"`
 	Name      string `json:"name"`
-	Filename  string `json:"filename"`
-	MimeType  string `json:"mimeType"`
-	Size      int64  `json:"size"`
-	URL       string `json:"url"`
+	Filename  string `json:"filename,omitempty"`
+	Path      string `json:"path,omitempty"` // relative workspace path when Type == "file_ref"
+	MimeType  string `json:"mimeType,omitempty"`
+	Size      int64  `json:"size,omitempty"`
+	URL       string `json:"url,omitempty"`
 	LocalPath string `json:"-"`
 }
 
@@ -65,9 +88,10 @@ type ParseResult struct {
 	CLISessionID     string
 	StepUpsert       *Step
 	StepsUpsert      []Step
-	UsageNote        string
-	Usage            *Usage
-	PermissionDenied bool
+	UsageNote         string
+	Usage             *Usage
+	UsageIsCumulative bool
+	PermissionDenied  bool
 	Actions          []Action
 	TodosUpdated     bool
 	Todos            []TodoItem
@@ -153,6 +177,24 @@ func (p *StreamParser) parseJSONEvent(obj map[string]any) (ParseResult, bool) {
 	case "system", "init", "thread.started":
 		return res, true
 
+	case "message_start":
+		if msg, ok := obj["message"].(map[string]any); ok {
+			if usageObj, ok := msg["usage"].(map[string]any); ok {
+				if u := extractUsageMap(usageObj); u != nil {
+					res.Usage = u
+				}
+			}
+		}
+		return res, true
+
+	case "message_delta":
+		if usageObj, ok := obj["usage"].(map[string]any); ok {
+			if u := extractUsageMap(usageObj); u != nil {
+				res.Usage = u
+			}
+		}
+		return res, true
+
 	case "content_block_delta":
 		if delta, ok := obj["delta"].(map[string]any); ok {
 			dt, _ := delta["type"].(string)
@@ -187,6 +229,10 @@ func (p *StreamParser) parseJSONEvent(obj map[string]any) (ParseResult, bool) {
 			return res, true
 		}
 		if usageObj, ok := msg["usage"].(map[string]any); ok {
+			if u := extractUsageMap(usageObj); u != nil {
+				res.Usage = u
+			}
+		} else if usageObj, ok := obj["usage"].(map[string]any); ok {
 			if u := extractUsageMap(usageObj); u != nil {
 				res.Usage = u
 			}
@@ -331,6 +377,9 @@ func (p *StreamParser) parseJSONEvent(obj map[string]any) (ParseResult, bool) {
 				res.TextDelta = txt
 			}
 		}
+		if u := extractAnyUsageFromEvent(obj); u != nil {
+			res.Usage = u
+		}
 		return res, true
 
 	case "item.started", "item.completed", "item.updated":
@@ -400,42 +449,13 @@ func (p *StreamParser) parseJSONEvent(obj map[string]any) (ParseResult, bool) {
 		if denials, ok := obj["permission_denials"].([]any); ok && len(denials) > 0 {
 			res.PermissionDenied = true
 		}
-		var u *Usage
-		if usageMap, ok := obj["usage"].(map[string]any); ok {
-			u = extractUsageMap(usageMap)
-		}
-		if modelUsage, ok := obj["modelUsage"].(map[string]any); ok {
-			for _, v := range modelUsage {
-				if mu, ok := v.(map[string]any); ok {
-					if cw := intFromAny(mu["contextWindow"]); cw > 0 {
-						if u == nil {
-							u = &Usage{}
-						}
-						if cw > u.ContextWindow {
-							u.ContextWindow = cw
-						}
-					}
-					if u == nil || (u.InputTokens == 0 && u.OutputTokens == 0) {
-						inT := intFromAny(mu["inputTokens"])
-						outT := intFromAny(mu["outputTokens"])
-						cacheR := intFromAny(mu["cacheReadInputTokens"])
-						cacheC := intFromAny(mu["cacheCreationInputTokens"])
-						if inT > 0 || outT > 0 || cacheR > 0 {
-							if u == nil {
-								u = &Usage{}
-							}
-							u.InputTokens += inT
-							u.OutputTokens += outT
-							u.CacheReadTokens += cacheR
-							u.CacheCreationTokens += cacheC
-						}
-					}
-				}
-			}
-		}
-		if u != nil && (u.InputTokens > 0 || u.OutputTokens > 0 || u.CacheReadTokens > 0) {
+		u := extractAnyUsageFromEvent(obj)
+		if u != nil && (u.ContextFootprint() > 0 || u.ContextWindow > 0) {
 			res.Usage = u
-			res.UsageNote = fmt.Sprintf("tokens: %d in / %d out", u.InputTokens+u.CacheReadTokens, u.OutputTokens)
+			res.UsageIsCumulative = true
+			if u.ContextFootprint() > 0 {
+				res.UsageNote = fmt.Sprintf("tokens: %d in / %d out", u.InputTokens+u.CacheReadTokens+u.CacheCreationTokens, u.OutputTokens)
+			}
 		}
 		return res, true
 
@@ -867,15 +887,120 @@ func cleanChoiceLabel(s string) string {
 	return s
 }
 
+func extractAnyUsageFromEvent(obj map[string]any) *Usage {
+	var u *Usage
+	merge := func(cand *Usage) {
+		if cand == nil {
+			return
+		}
+		if u == nil {
+			cp := *cand
+			u = &cp
+			return
+		}
+		if cand.ContextWindow > u.ContextWindow {
+			u.ContextWindow = cand.ContextWindow
+		}
+		if cand.ContextFootprint() > u.ContextFootprint() {
+			cw := u.ContextWindow
+			cp := *cand
+			if cw > cp.ContextWindow {
+				cp.ContextWindow = cw
+			}
+			u = &cp
+		}
+	}
+
+	if usageMap, ok := obj["usage"].(map[string]any); ok {
+		merge(extractUsageMap(usageMap))
+	}
+	if usageMeta, ok := obj["usageMetadata"].(map[string]any); ok {
+		merge(extractUsageMap(usageMeta))
+	}
+	if statsMap, ok := obj["stats"].(map[string]any); ok {
+		merge(extractUsageMap(statsMap))
+		if modelsMap, ok := statsMap["models"].(map[string]any); ok {
+			merge(extractModelUsageMap(modelsMap))
+		}
+	}
+	if modelUsage, ok := obj["modelUsage"].(map[string]any); ok {
+		merge(extractModelUsageMap(modelUsage))
+	}
+	return u
+}
+
+func extractModelUsageMap(modelUsage map[string]any) *Usage {
+	var agg Usage
+	hasAny := false
+	for _, v := range modelUsage {
+		mu, ok := v.(map[string]any)
+		if !ok {
+			continue
+		}
+		// Some CLIs nest tokens under "tokens": {...}
+		sub := extractUsageMap(mu)
+		if sub == nil {
+			if tokObj, ok := mu["tokens"].(map[string]any); ok {
+				sub = extractUsageMap(tokObj)
+			}
+		}
+		if sub == nil {
+			continue
+		}
+		hasAny = true
+		agg.InputTokens += sub.InputTokens
+		agg.OutputTokens += sub.OutputTokens
+		agg.CacheReadTokens += sub.CacheReadTokens
+		agg.CacheCreationTokens += sub.CacheCreationTokens
+		if sub.ContextWindow > agg.ContextWindow {
+			agg.ContextWindow = sub.ContextWindow
+		}
+	}
+	if !hasAny {
+		return nil
+	}
+	return &agg
+}
+
+func firstIntFromMap(m map[string]any, keys ...string) int {
+	for _, k := range keys {
+		if v := intFromAny(m[k]); v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
 func extractUsageMap(m map[string]any) *Usage {
 	if m == nil {
 		return nil
 	}
-	inT := intFromAny(m["input_tokens"])
-	outT := intFromAny(m["output_tokens"])
-	cacheR := intFromAny(m["cache_read_input_tokens"])
-	cacheC := intFromAny(m["cache_creation_input_tokens"])
-	cw := intFromAny(m["context_window"])
+	inT := firstIntFromMap(m, "input_tokens", "inputTokens", "prompt_tokens", "promptTokenCount", "prompt_token_count", "input")
+	outT := firstIntFromMap(m, "output_tokens", "outputTokens", "completion_tokens", "candidatesTokenCount", "candidates_token_count", "output")
+	cacheR := firstIntFromMap(m, "cache_read_input_tokens", "cacheReadInputTokens", "cached_tokens", "cached_input_tokens", "cachedContentTokenCount", "cache_read_tokens", "cached")
+	cacheC := firstIntFromMap(m, "cache_creation_input_tokens", "cacheCreationInputTokens", "cache_creation_tokens")
+	cw := firstIntFromMap(m, "context_window", "contextWindow", "max_context_tokens")
+
+	// OpenAI / Codex nested prompt_tokens_details.cached_tokens
+	if cacheR == 0 {
+		if details, ok := m["prompt_tokens_details"].(map[string]any); ok {
+			cacheR = firstIntFromMap(details, "cached_tokens", "cachedTokens")
+		}
+	}
+	if cacheR == 0 {
+		if details, ok := m["input_tokens_details"].(map[string]any); ok {
+			cacheR = firstIntFromMap(details, "cached_tokens", "cachedTokens")
+		}
+	}
+
+	// Fallback if only total_tokens / totalTokenCount is provided.
+	if inT == 0 && outT == 0 && cacheR == 0 && cacheC == 0 {
+		total := firstIntFromMap(m, "total_tokens", "totalTokens", "totalTokenCount", "total_token_count")
+		if total > 0 {
+			inT = total
+		}
+	}
+
 	if inT == 0 && outT == 0 && cacheR == 0 && cacheC == 0 && cw == 0 {
 		return nil
 	}

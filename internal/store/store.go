@@ -29,6 +29,8 @@ type Repo struct {
 	RootPath      string `json:"rootPath"`
 	DefaultBranch string `json:"defaultBranch"`
 	Color         string `json:"color"`
+	LeadAdapterID string `json:"leadAdapterId"`
+	LeadModel     string `json:"leadModel"`
 	CreatedAt     int64  `json:"createdAt"`
 }
 
@@ -39,27 +41,32 @@ type Worktree struct {
 	Name      string `json:"name"`
 	Branch    string `json:"branch"`
 	Path      string `json:"path"`
+	IsLead    bool   `json:"isLead,omitempty"`
 	CreatedAt int64  `json:"createdAt"`
 }
 
 // Session represents an agent or terminal session bound to a Worktree.
 type Session struct {
-	ID             string `json:"id"`
-	WorktreeID     string `json:"worktreeId"`
-	AdapterID      string `json:"adapterId"`
-	Title          string `json:"title"`
-	PID            *int   `json:"pid,omitempty"`
-	Status         string `json:"status"`         // starting | running | waiting | idle | exited
-	Mode           string `json:"mode"`           // chat | terminal
-	Model          string `json:"model"`
-	PermissionMode string `json:"permissionMode"` // plan | default | acceptEdits | bypassPermissions
-	Effort         string `json:"effort"`         // low | medium | high
-	TodosJSON      string `json:"todosJson"`
-	CLISession     string `json:"cliSession,omitempty"`
-	ExitCode       *int   `json:"exitCode,omitempty"`
-	LogPath        string `json:"logPath"`
-	CreatedAt      int64  `json:"createdAt"`
-	UpdatedAt      int64  `json:"updatedAt"`
+	ID              string `json:"id"`
+	WorktreeID      string `json:"worktreeId"`
+	AdapterID       string `json:"adapterId"`
+	Title           string `json:"title"`
+	PID             *int   `json:"pid,omitempty"`
+	Status          string `json:"status"`          // starting | running | waiting | idle | exited
+	Mode            string `json:"mode"`            // chat | terminal
+	Model           string `json:"model"`
+	PermissionMode  string `json:"permissionMode"`  // plan | default | acceptEdits | bypassPermissions
+	Effort          string `json:"effort"`          // low | medium | high
+	TodosJSON       string `json:"todosJson"`
+	CLISession      string `json:"cliSession,omitempty"`
+	ContextWindow   int    `json:"contextWindow"`
+	ContextTokens   int    `json:"contextTokens"`
+	Role            string `json:"role"`            // lead | worker
+	ParentSessionID string `json:"parentSessionId"` // parent lead session id for sub-workers
+	ExitCode        *int   `json:"exitCode,omitempty"`
+	LogPath         string `json:"logPath"`
+	CreatedAt       int64  `json:"createdAt"`
+	UpdatedAt       int64  `json:"updatedAt"`
 }
 
 // SessionPatch holds optional fields to update on an existing session.
@@ -72,6 +79,8 @@ type SessionPatch struct {
 	Effort         *string
 	TodosJSON      *string
 	CLISession     *string
+	ContextWindow  *int
+	ContextTokens  *int
 }
 
 // Message represents a persisted Chat turn message.
@@ -138,12 +147,14 @@ PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS repos (
-  id             TEXT PRIMARY KEY,
-  name           TEXT NOT NULL,
-  root_path      TEXT NOT NULL UNIQUE,
-  default_branch TEXT NOT NULL DEFAULT 'main',
-  color          TEXT NOT NULL DEFAULT '#2563eb',
-  created_at     INTEGER NOT NULL
+  id              TEXT PRIMARY KEY,
+  name            TEXT NOT NULL,
+  root_path       TEXT NOT NULL UNIQUE,
+  default_branch  TEXT NOT NULL DEFAULT 'main',
+  color           TEXT NOT NULL DEFAULT '#2563eb',
+  lead_adapter_id TEXT NOT NULL DEFAULT 'claude-deepseek',
+  lead_model      TEXT NOT NULL DEFAULT '',
+  created_at      INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS worktrees (
@@ -152,26 +163,31 @@ CREATE TABLE IF NOT EXISTS worktrees (
   name       TEXT NOT NULL,
   branch     TEXT NOT NULL,
   path       TEXT NOT NULL UNIQUE,
+  is_lead    INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
-  id              TEXT PRIMARY KEY,
-  worktree_id     TEXT NOT NULL REFERENCES worktrees(id) ON DELETE CASCADE,
-  adapter_id      TEXT NOT NULL,
-  title           TEXT NOT NULL,
-  pid             INTEGER,
-  status          TEXT NOT NULL,
-  mode            TEXT NOT NULL DEFAULT 'chat',
-  model           TEXT NOT NULL DEFAULT '',
-  permission_mode TEXT NOT NULL DEFAULT 'acceptEdits',
-  effort          TEXT NOT NULL DEFAULT 'medium',
-  todos_json      TEXT NOT NULL DEFAULT '[]',
-  cli_session     TEXT NOT NULL DEFAULT '',
-  exit_code       INTEGER,
-  log_path        TEXT NOT NULL,
-  created_at      INTEGER NOT NULL,
-  updated_at      INTEGER NOT NULL
+  id                TEXT PRIMARY KEY,
+  worktree_id       TEXT NOT NULL REFERENCES worktrees(id) ON DELETE CASCADE,
+  adapter_id        TEXT NOT NULL,
+  title             TEXT NOT NULL,
+  pid               INTEGER,
+  status            TEXT NOT NULL,
+  mode              TEXT NOT NULL DEFAULT 'chat',
+  model             TEXT NOT NULL DEFAULT '',
+  permission_mode   TEXT NOT NULL DEFAULT 'acceptEdits',
+  effort            TEXT NOT NULL DEFAULT 'medium',
+  todos_json        TEXT NOT NULL DEFAULT '[]',
+  cli_session       TEXT NOT NULL DEFAULT '',
+  context_window    INTEGER NOT NULL DEFAULT 0,
+  context_tokens    INTEGER NOT NULL DEFAULT 0,
+  role              TEXT NOT NULL DEFAULT 'worker',
+  parent_session_id TEXT NOT NULL DEFAULT '',
+  exit_code         INTEGER,
+  log_path          TEXT NOT NULL,
+  created_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -196,15 +212,22 @@ CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id, creat
 		return err
 	}
 
-	// Safe incremental migrations for existing v0.1 databases.
+	// Safe incremental migrations for existing v0.1/v0.2 databases.
 	migrations := []struct {
 		table string
 		col   string
 		def   string
 	}{
+		{"repos", "lead_adapter_id", "TEXT NOT NULL DEFAULT 'claude-deepseek'"},
+		{"repos", "lead_model", "TEXT NOT NULL DEFAULT ''"},
+		{"worktrees", "is_lead", "INTEGER NOT NULL DEFAULT 0"},
 		{"sessions", "permission_mode", "TEXT NOT NULL DEFAULT 'acceptEdits'"},
 		{"sessions", "effort", "TEXT NOT NULL DEFAULT 'medium'"},
 		{"sessions", "todos_json", "TEXT NOT NULL DEFAULT '[]'"},
+		{"sessions", "context_window", "INTEGER NOT NULL DEFAULT 0"},
+		{"sessions", "context_tokens", "INTEGER NOT NULL DEFAULT 0"},
+		{"sessions", "role", "TEXT NOT NULL DEFAULT 'worker'"},
+		{"sessions", "parent_session_id", "TEXT NOT NULL DEFAULT ''"},
 		{"messages", "actions_json", "TEXT NOT NULL DEFAULT '[]'"},
 		{"messages", "attachments_json", "TEXT NOT NULL DEFAULT '[]'"},
 		{"messages", "usage_json", "TEXT NOT NULL DEFAULT '{}'"},
@@ -279,9 +302,12 @@ func (s *Store) CreateRepo(ctx context.Context, repo Repo) error {
 			repo.Color = RepoColorPalette[0]
 		}
 	}
+	if repo.LeadAdapterID == "" {
+		repo.LeadAdapterID = "claude-deepseek"
+	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO repos (id, name, root_path, default_branch, color, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-		repo.ID, repo.Name, repo.RootPath, repo.DefaultBranch, repo.Color, repo.CreatedAt,
+		`INSERT INTO repos (id, name, root_path, default_branch, color, lead_adapter_id, lead_model, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		repo.ID, repo.Name, repo.RootPath, repo.DefaultBranch, repo.Color, repo.LeadAdapterID, repo.LeadModel, repo.CreatedAt,
 	)
 	return err
 }
@@ -289,7 +315,7 @@ func (s *Store) CreateRepo(ctx context.Context, repo Repo) error {
 // ListRepos returns all registered repositories ordered by creation time.
 func (s *Store) ListRepos(ctx context.Context) ([]Repo, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, name, root_path, default_branch, color, created_at FROM repos ORDER BY created_at ASC`)
+		`SELECT id, name, root_path, default_branch, color, COALESCE(lead_adapter_id, 'claude-deepseek'), COALESCE(lead_model, ''), created_at FROM repos ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -298,8 +324,11 @@ func (s *Store) ListRepos(ctx context.Context) ([]Repo, error) {
 	out := []Repo{}
 	for rows.Next() {
 		var r Repo
-		if err := rows.Scan(&r.ID, &r.Name, &r.RootPath, &r.DefaultBranch, &r.Color, &r.CreatedAt); err != nil {
+		if err := rows.Scan(&r.ID, &r.Name, &r.RootPath, &r.DefaultBranch, &r.Color, &r.LeadAdapterID, &r.LeadModel, &r.CreatedAt); err != nil {
 			return nil, err
+		}
+		if r.LeadAdapterID == "" {
+			r.LeadAdapterID = "claude-deepseek"
 		}
 		out = append(out, r)
 	}
@@ -310,12 +339,35 @@ func (s *Store) ListRepos(ctx context.Context) ([]Repo, error) {
 func (s *Store) GetRepo(ctx context.Context, id string) (Repo, error) {
 	var r Repo
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, name, root_path, default_branch, color, created_at FROM repos WHERE id = ?`, id,
-	).Scan(&r.ID, &r.Name, &r.RootPath, &r.DefaultBranch, &r.Color, &r.CreatedAt)
+		`SELECT id, name, root_path, default_branch, color, COALESCE(lead_adapter_id, 'claude-deepseek'), COALESCE(lead_model, ''), created_at FROM repos WHERE id = ?`, id,
+	).Scan(&r.ID, &r.Name, &r.RootPath, &r.DefaultBranch, &r.Color, &r.LeadAdapterID, &r.LeadModel, &r.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Repo{}, sql.ErrNoRows
 	}
+	if err == nil && r.LeadAdapterID == "" {
+		r.LeadAdapterID = "claude-deepseek"
+	}
 	return r, err
+}
+
+// UpdateRepoLead updates the project's configured Lead Agent adapter and model.
+func (s *Store) UpdateRepoLead(ctx context.Context, id, adapterID, model string) (Repo, error) {
+	cur, err := s.GetRepo(ctx, id)
+	if err != nil {
+		return Repo{}, err
+	}
+	if adapterID != "" {
+		cur.LeadAdapterID = adapterID
+	}
+	cur.LeadModel = model
+	_, err = s.db.ExecContext(ctx,
+		`UPDATE repos SET lead_adapter_id = ?, lead_model = ? WHERE id = ?`,
+		cur.LeadAdapterID, cur.LeadModel, id,
+	)
+	if err != nil {
+		return Repo{}, err
+	}
+	return cur, nil
 }
 
 // DeleteRepo removes a repository record (cascading worktrees/sessions/messages in DB).
@@ -336,9 +388,13 @@ func (s *Store) CreateWorktree(ctx context.Context, wt Worktree) error {
 	if wt.CreatedAt == 0 {
 		wt.CreatedAt = time.Now().UnixMilli()
 	}
+	isLeadInt := 0
+	if wt.IsLead {
+		isLeadInt = 1
+	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO worktrees (id, repo_id, name, branch, path, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-		wt.ID, wt.RepoID, wt.Name, wt.Branch, wt.Path, wt.CreatedAt,
+		`INSERT INTO worktrees (id, repo_id, name, branch, path, is_lead, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		wt.ID, wt.RepoID, wt.Name, wt.Branch, wt.Path, isLeadInt, wt.CreatedAt,
 	)
 	return err
 }
@@ -351,10 +407,10 @@ func (s *Store) ListWorktrees(ctx context.Context, repoID string) ([]Worktree, e
 	)
 	if repoID != "" {
 		rows, err = s.db.QueryContext(ctx,
-			`SELECT id, repo_id, name, branch, path, created_at FROM worktrees WHERE repo_id = ? ORDER BY created_at ASC`, repoID)
+			`SELECT id, repo_id, name, branch, path, COALESCE(is_lead, 0), created_at FROM worktrees WHERE repo_id = ? ORDER BY created_at ASC`, repoID)
 	} else {
 		rows, err = s.db.QueryContext(ctx,
-			`SELECT id, repo_id, name, branch, path, created_at FROM worktrees ORDER BY created_at ASC`)
+			`SELECT id, repo_id, name, branch, path, COALESCE(is_lead, 0), created_at FROM worktrees ORDER BY created_at ASC`)
 	}
 	if err != nil {
 		return nil, err
@@ -364,9 +420,11 @@ func (s *Store) ListWorktrees(ctx context.Context, repoID string) ([]Worktree, e
 	out := []Worktree{}
 	for rows.Next() {
 		var w Worktree
-		if err := rows.Scan(&w.ID, &w.RepoID, &w.Name, &w.Branch, &w.Path, &w.CreatedAt); err != nil {
+		var isLead int
+		if err := rows.Scan(&w.ID, &w.RepoID, &w.Name, &w.Branch, &w.Path, &isLead, &w.CreatedAt); err != nil {
 			return nil, err
 		}
+		w.IsLead = isLead != 0
 		out = append(out, w)
 	}
 	return out, rows.Err()
@@ -375,9 +433,22 @@ func (s *Store) ListWorktrees(ctx context.Context, repoID string) ([]Worktree, e
 // GetWorktree returns a single worktree by ID.
 func (s *Store) GetWorktree(ctx context.Context, id string) (Worktree, error) {
 	var w Worktree
+	var isLead int
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, repo_id, name, branch, path, created_at FROM worktrees WHERE id = ?`, id,
-	).Scan(&w.ID, &w.RepoID, &w.Name, &w.Branch, &w.Path, &w.CreatedAt)
+		`SELECT id, repo_id, name, branch, path, COALESCE(is_lead, 0), created_at FROM worktrees WHERE id = ?`, id,
+	).Scan(&w.ID, &w.RepoID, &w.Name, &w.Branch, &w.Path, &isLead, &w.CreatedAt)
+	w.IsLead = isLead != 0
+	return w, err
+}
+
+// FindLeadWorktree returns the lead root worktree for a repo, if one exists.
+func (s *Store) FindLeadWorktree(ctx context.Context, repoID string) (Worktree, error) {
+	var w Worktree
+	var isLead int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, repo_id, name, branch, path, COALESCE(is_lead, 0), created_at FROM worktrees WHERE repo_id = ? AND COALESCE(is_lead, 0) = 1 LIMIT 1`, repoID,
+	).Scan(&w.ID, &w.RepoID, &w.Name, &w.Branch, &w.Path, &isLead, &w.CreatedAt)
+	w.IsLead = isLead != 0
 	return w, err
 }
 
@@ -435,13 +506,55 @@ func (s *Store) CreateSession(ctx context.Context, sess Session) error {
 	if sess.TodosJSON == "" {
 		sess.TodosJSON = "[]"
 	}
+	if sess.Role != "lead" {
+		sess.Role = "worker"
+	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO sessions (id, worktree_id, adapter_id, title, pid, status, mode, model, permission_mode, effort, todos_json, cli_session, exit_code, log_path, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO sessions (id, worktree_id, adapter_id, title, pid, status, mode, model, permission_mode, effort, todos_json, cli_session, context_window, context_tokens, role, parent_session_id, exit_code, log_path, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sess.ID, sess.WorktreeID, sess.AdapterID, sess.Title, sess.PID, sess.Status, sess.Mode,
-		sess.Model, sess.PermissionMode, sess.Effort, sess.TodosJSON, sess.CLISession, sess.ExitCode, sess.LogPath, sess.CreatedAt, sess.UpdatedAt,
+		sess.Model, sess.PermissionMode, sess.Effort, sess.TodosJSON, sess.CLISession,
+		sess.ContextWindow, sess.ContextTokens, sess.Role, sess.ParentSessionID,
+		sess.ExitCode, sess.LogPath, sess.CreatedAt, sess.UpdatedAt,
 	)
 	return err
+}
+
+const sessionSelectCols = `id, worktree_id, adapter_id, title, pid, status, COALESCE(mode, 'chat'), COALESCE(model, ''), COALESCE(permission_mode, 'acceptEdits'), COALESCE(effort, 'medium'), COALESCE(todos_json, '[]'), COALESCE(cli_session, ''), COALESCE(context_window, 0), COALESCE(context_tokens, 0), COALESCE(role, 'worker'), COALESCE(parent_session_id, ''), exit_code, COALESCE(log_path, ''), created_at, updated_at`
+
+func scanSession(scanner interface{ Scan(dest ...any) error }) (Session, error) {
+	var sess Session
+	var pid sql.NullInt64
+	var exitCode sql.NullInt64
+	if err := scanner.Scan(
+		&sess.ID, &sess.WorktreeID, &sess.AdapterID, &sess.Title, &pid, &sess.Status,
+		&sess.Mode, &sess.Model, &sess.PermissionMode, &sess.Effort, &sess.TodosJSON,
+		&sess.CLISession, &sess.ContextWindow, &sess.ContextTokens, &sess.Role, &sess.ParentSessionID,
+		&exitCode, &sess.LogPath, &sess.CreatedAt, &sess.UpdatedAt,
+	); err != nil {
+		return Session{}, err
+	}
+	if pid.Valid {
+		v := int(pid.Int64)
+		sess.PID = &v
+	}
+	if exitCode.Valid {
+		v := int(exitCode.Int64)
+		sess.ExitCode = &v
+	}
+	if !IsValidPermissionMode(sess.PermissionMode) {
+		sess.PermissionMode = "acceptEdits"
+	}
+	if !IsValidEffort(sess.Effort) {
+		sess.Effort = "medium"
+	}
+	if sess.TodosJSON == "" {
+		sess.TodosJSON = "[]"
+	}
+	if sess.Role != "lead" {
+		sess.Role = "worker"
+	}
+	return sess, nil
 }
 
 // ListSessions returns sessions, optionally filtered by worktreeID.
@@ -452,12 +565,10 @@ func (s *Store) ListSessions(ctx context.Context, worktreeID string) ([]Session,
 	)
 	if worktreeID != "" {
 		rows, err = s.db.QueryContext(ctx,
-			`SELECT id, worktree_id, adapter_id, title, pid, status, COALESCE(mode, 'chat'), COALESCE(model, ''), COALESCE(permission_mode, 'acceptEdits'), COALESCE(effort, 'medium'), COALESCE(todos_json, '[]'), COALESCE(cli_session, ''), exit_code, COALESCE(log_path, ''), created_at, updated_at
-			 FROM sessions WHERE worktree_id = ? ORDER BY created_at ASC`, worktreeID)
+			`SELECT `+sessionSelectCols+` FROM sessions WHERE worktree_id = ? ORDER BY created_at ASC`, worktreeID)
 	} else {
 		rows, err = s.db.QueryContext(ctx,
-			`SELECT id, worktree_id, adapter_id, title, pid, status, COALESCE(mode, 'chat'), COALESCE(model, ''), COALESCE(permission_mode, 'acceptEdits'), COALESCE(effort, 'medium'), COALESCE(todos_json, '[]'), COALESCE(cli_session, ''), exit_code, COALESCE(log_path, ''), created_at, updated_at
-			 FROM sessions ORDER BY created_at ASC`)
+			`SELECT `+sessionSelectCols+` FROM sessions ORDER BY created_at ASC`)
 	}
 	if err != nil {
 		return nil, err
@@ -466,32 +577,9 @@ func (s *Store) ListSessions(ctx context.Context, worktreeID string) ([]Session,
 
 	out := []Session{}
 	for rows.Next() {
-		var sess Session
-		var pid sql.NullInt64
-		var exitCode sql.NullInt64
-		if err := rows.Scan(
-			&sess.ID, &sess.WorktreeID, &sess.AdapterID, &sess.Title, &pid, &sess.Status,
-			&sess.Mode, &sess.Model, &sess.PermissionMode, &sess.Effort, &sess.TodosJSON,
-			&sess.CLISession, &exitCode, &sess.LogPath, &sess.CreatedAt, &sess.UpdatedAt,
-		); err != nil {
+		sess, err := scanSession(rows)
+		if err != nil {
 			return nil, err
-		}
-		if pid.Valid {
-			v := int(pid.Int64)
-			sess.PID = &v
-		}
-		if exitCode.Valid {
-			v := int(exitCode.Int64)
-			sess.ExitCode = &v
-		}
-		if !IsValidPermissionMode(sess.PermissionMode) {
-			sess.PermissionMode = "acceptEdits"
-		}
-		if !IsValidEffort(sess.Effort) {
-			sess.Effort = "medium"
-		}
-		if sess.TodosJSON == "" {
-			sess.TodosJSON = "[]"
 		}
 		out = append(out, sess)
 	}
@@ -500,37 +588,55 @@ func (s *Store) ListSessions(ctx context.Context, worktreeID string) ([]Session,
 
 // GetSession returns a single session by ID.
 func (s *Store) GetSession(ctx context.Context, id string) (Session, error) {
-	var sess Session
-	var pid sql.NullInt64
-	var exitCode sql.NullInt64
-	err := s.db.QueryRowContext(ctx,
-		`SELECT id, worktree_id, adapter_id, title, pid, status, COALESCE(mode, 'chat'), COALESCE(model, ''), COALESCE(permission_mode, 'acceptEdits'), COALESCE(effort, 'medium'), COALESCE(todos_json, '[]'), COALESCE(cli_session, ''), exit_code, COALESCE(log_path, ''), created_at, updated_at
-		 FROM sessions WHERE id = ?`, id,
-	).Scan(
-		&sess.ID, &sess.WorktreeID, &sess.AdapterID, &sess.Title, &pid, &sess.Status,
-		&sess.Mode, &sess.Model, &sess.PermissionMode, &sess.Effort, &sess.TodosJSON,
-		&sess.CLISession, &exitCode, &sess.LogPath, &sess.CreatedAt, &sess.UpdatedAt,
+	return scanSession(s.db.QueryRowContext(ctx,
+		`SELECT `+sessionSelectCols+` FROM sessions WHERE id = ?`, id,
+	))
+}
+
+// FindLeadSession returns the lead session bound to a lead worktree, if one exists.
+func (s *Store) FindLeadSession(ctx context.Context, worktreeID string) (Session, error) {
+	return scanSession(s.db.QueryRowContext(ctx,
+		`SELECT `+sessionSelectCols+` FROM sessions WHERE worktree_id = ? AND COALESCE(role, 'worker') = 'lead' ORDER BY created_at ASC LIMIT 1`, worktreeID,
+	))
+}
+
+// ListWorkerSessions lists sub-worker sessions filtered by repoID and/or parentSessionID.
+func (s *Store) ListWorkerSessions(ctx context.Context, repoID, parentSessionID string) ([]Session, error) {
+	var (
+		rows *sql.Rows
+		err  error
 	)
-	if pid.Valid {
-		v := int(pid.Int64)
-		sess.PID = &v
+	const joinedCols = `s.id, s.worktree_id, s.adapter_id, s.title, s.pid, s.status, COALESCE(s.mode, 'chat'), COALESCE(s.model, ''), COALESCE(s.permission_mode, 'acceptEdits'), COALESCE(s.effort, 'medium'), COALESCE(s.todos_json, '[]'), COALESCE(s.cli_session, ''), COALESCE(s.context_window, 0), COALESCE(s.context_tokens, 0), COALESCE(s.role, 'worker'), COALESCE(s.parent_session_id, ''), s.exit_code, COALESCE(s.log_path, ''), s.created_at, s.updated_at`
+	switch {
+	case parentSessionID != "" && repoID != "":
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT `+joinedCols+` FROM sessions s JOIN worktrees w ON s.worktree_id = w.id
+			 WHERE w.repo_id = ? AND COALESCE(s.parent_session_id, '') = ? ORDER BY s.created_at DESC`, repoID, parentSessionID)
+	case parentSessionID != "":
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT `+sessionSelectCols+` FROM sessions WHERE COALESCE(parent_session_id, '') = ? ORDER BY created_at DESC`, parentSessionID)
+	case repoID != "":
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT `+joinedCols+` FROM sessions s JOIN worktrees w ON s.worktree_id = w.id
+			 WHERE w.repo_id = ? AND COALESCE(s.role, 'worker') = 'worker' AND COALESCE(s.parent_session_id, '') != '' ORDER BY s.created_at DESC`, repoID)
+	default:
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT `+sessionSelectCols+` FROM sessions WHERE COALESCE(role, 'worker') = 'worker' AND COALESCE(parent_session_id, '') != '' ORDER BY created_at DESC`)
 	}
-	if exitCode.Valid {
-		v := int(exitCode.Int64)
-		sess.ExitCode = &v
+	if err != nil {
+		return nil, err
 	}
-	if err == nil {
-		if !IsValidPermissionMode(sess.PermissionMode) {
-			sess.PermissionMode = "acceptEdits"
+	defer rows.Close()
+
+	out := []Session{}
+	for rows.Next() {
+		sess, err := scanSession(rows)
+		if err != nil {
+			return nil, err
 		}
-		if !IsValidEffort(sess.Effort) {
-			sess.Effort = "medium"
-		}
-		if sess.TodosJSON == "" {
-			sess.TodosJSON = "[]"
-		}
+		out = append(out, sess)
 	}
-	return sess, err
+	return out, rows.Err()
 }
 
 // UpdateSessionStatus updates a session's status, pid, and optional exit code.
@@ -577,16 +683,35 @@ func (s *Store) UpdateSession(ctx context.Context, id string, patch SessionPatch
 	if patch.CLISession != nil {
 		cur.CLISession = *patch.CLISession
 	}
+	if patch.ContextWindow != nil && *patch.ContextWindow >= 0 {
+		cur.ContextWindow = *patch.ContextWindow
+	}
+	if patch.ContextTokens != nil && *patch.ContextTokens >= 0 {
+		cur.ContextTokens = *patch.ContextTokens
+	}
 	cur.UpdatedAt = time.Now().UnixMilli()
 
 	_, err = s.db.ExecContext(ctx,
-		`UPDATE sessions SET adapter_id = ?, title = ?, mode = ?, model = ?, permission_mode = ?, effort = ?, todos_json = ?, cli_session = ?, updated_at = ? WHERE id = ?`,
-		cur.AdapterID, cur.Title, cur.Mode, cur.Model, cur.PermissionMode, cur.Effort, cur.TodosJSON, cur.CLISession, cur.UpdatedAt, id,
+		`UPDATE sessions SET adapter_id = ?, title = ?, mode = ?, model = ?, permission_mode = ?, effort = ?, todos_json = ?, cli_session = ?, context_window = ?, context_tokens = ?, updated_at = ? WHERE id = ?`,
+		cur.AdapterID, cur.Title, cur.Mode, cur.Model, cur.PermissionMode, cur.Effort, cur.TodosJSON, cur.CLISession, cur.ContextWindow, cur.ContextTokens, cur.UpdatedAt, id,
 	)
 	if err != nil {
 		return Session{}, err
 	}
 	return cur, nil
+}
+
+// UpdateSessionContextTokens persists updated context token count on a session.
+func (s *Store) UpdateSessionContextTokens(ctx context.Context, id string, contextTokens int) error {
+	if contextTokens < 0 {
+		contextTokens = 0
+	}
+	now := time.Now().UnixMilli()
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE sessions SET context_tokens = ?, updated_at = ? WHERE id = ?`,
+		contextTokens, now, id,
+	)
+	return err
 }
 
 // UpdateSessionFields updates mutable session metadata (title, mode, model, cli_session).

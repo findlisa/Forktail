@@ -1,17 +1,17 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bot,
   Check,
+  ChevronDown,
   ChevronRight,
-  Clock,
+  Copy,
   CornerDownRight,
-  Cpu,
+  Crown,
+  FileCode2,
   FileText,
   Loader2,
   ShieldCheck,
-  Square,
   Terminal as TermIcon,
-  User,
   Wrench,
   X,
 } from 'lucide-react';
@@ -19,25 +19,23 @@ import type {
   AdapterStatus,
   AttachmentItem,
   ChatMessage,
+  FileChange,
   MessageAction,
-  MessageUsage,
   Session,
   Step,
 } from '../types';
 import { MarkdownView } from './MarkdownView';
-import { ModelSelector } from './ModelSelector';
 
 interface ChatPaneProps {
   session: Session;
-  sessionsInWorktree: Session[];
   adapter?: AdapterStatus;
   messages: ChatMessage[];
-  splitMode: boolean;
-  paneLabel?: string;
-  onSelectSession?: (sessionId: string) => void;
-  onModelChange: (sessionId: string, model: string) => void;
-  onStop: (sessionId: string) => void;
+  diffFiles: FileChange[];
   onActionClick?: (session: Session, message: ChatMessage, action: MessageAction) => Promise<void> | void;
+  onOpenFile: (relPath: string) => void;
+  onOpenDiff: () => void;
+  onScrolledUpChange?: (scrolledUp: boolean) => void;
+  scrollToBottomSignal?: number;
 }
 
 function parseJSONArray<T>(raw?: string): T[] {
@@ -50,49 +48,143 @@ function parseJSONArray<T>(raw?: string): T[] {
   }
 }
 
-function parseUsage(raw?: string): MessageUsage | null {
-  if (!raw || raw === '{}') return null;
-  try {
-    const u = JSON.parse(raw);
-    if (u && ((u.inputTokens || 0) > 0 || (u.outputTokens || 0) > 0 || (u.cacheReadTokens || 0) > 0)) {
-      return u;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
 function formatDuration(ms?: number): string {
   if (ms === undefined || ms === null) return '';
   if (ms < 1000) return `${ms}ms`;
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
-function formatTokShort(n: number): string {
-  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
-  return String(n);
+function formatTimestamp(ms?: number): string {
+  if (!ms) return '';
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function normalizeCandidatePath(raw: string): string {
+  let p = raw.trim().replace(/^["'`(<]+|["'`>),.;:]+$/g, '');
+  p = p.replace(/\\/g, '/');
+  if (p.startsWith('./')) p = p.slice(2);
+  return p;
+}
+
+function isLikelyRelativeDocPath(p: string): boolean {
+  if (!p || p.includes('://') || p.startsWith('/') || /^[a-zA-Z]:\//.test(p) || p.includes('..')) {
+    return false;
+  }
+  if (p.length > 180 || /\s/.test(p)) return false;
+  return /\.(md|mdx)$/i.test(p);
+}
+
+function extractDocumentCards(steps: Step[], content: string): { path: string; name: string; ext: string }[] {
+  const seen = new Set<string>();
+  const out: { path: string; name: string; ext: string }[] = [];
+
+  const addPath = (raw: string) => {
+    const clean = normalizeCandidatePath(raw);
+    if (!isLikelyRelativeDocPath(clean)) return;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    const name = clean.split('/').pop() || clean;
+    const ext = (name.split('.').pop() || 'MD').toUpperCase();
+    out.push({ path: clean, name, ext });
+  };
+
+  // 1. Inspect tool step inputs (Write / Edit / Read / FileChange)
+  const pathKeyRe = /"(?:file_path|path|target_file|filename)"\s*:\s*"([^"]+)"/gi;
+  for (const st of steps) {
+    if (!st.input) continue;
+    let m: RegExpExecArray | null;
+    while ((m = pathKeyRe.exec(st.input)) !== null) {
+      addPath(m[1]);
+    }
+  }
+
+  // 2. Inspect backticked paths in assistant markdown response
+  const codeRefRe = /`([^`\n]+\.(?:md|mdx))`/gi;
+  let m: RegExpExecArray | null;
+  while ((m = codeRefRe.exec(content || '')) !== null) {
+    addPath(m[1]);
+  }
+
+  return out.slice(0, 6);
+}
+
+function extractTurnEditedFiles(steps: Step[], diffFiles: FileChange[], isLatestAssistant: boolean): FileChange[] {
+  const diffMap = new Map(diffFiles.map((f) => [f.path.toLowerCase(), f]));
+  const editedPaths = new Set<string>();
+  const editTools = new Set(['write', 'edit', 'multiedit', 'filechange', 'notebookedit', 'write_file', 'edit_file']);
+  const pathKeyRe = /"(?:file_path|path|target_file|filename)"\s*:\s*"([^"]+)"/gi;
+
+  for (const st of steps) {
+    const nameLower = (st.name || '').toLowerCase();
+    if (!editTools.has(nameLower)) continue;
+    const src = (st.input || '') + '\n' + (st.output || '');
+    let m: RegExpExecArray | null;
+    while ((m = pathKeyRe.exec(src)) !== null) {
+      const clean = normalizeCandidatePath(m[1]);
+      if (clean && !clean.startsWith('/') && !/^[a-zA-Z]:\//.test(clean)) {
+        editedPaths.add(clean);
+      }
+    }
+  }
+
+  if (editedPaths.size > 0) {
+    const list: FileChange[] = [];
+    for (const p of editedPaths) {
+      const matched = diffMap.get(p.toLowerCase());
+      if (matched) {
+        list.push(matched);
+      } else {
+        list.push({ path: p, status: 'M', additions: 0, deletions: 0, untracked: false });
+      }
+    }
+    return list;
+  }
+
+  if (isLatestAssistant && diffFiles.length > 0) {
+    return diffFiles;
+  }
+  return [];
 }
 
 export const ChatPane: React.FC<ChatPaneProps> = ({
   session,
-  sessionsInWorktree,
   adapter,
   messages,
-  splitMode,
-  paneLabel,
-  onSelectSession,
-  onModelChange,
-  onStop,
+  diffFiles,
   onActionClick,
+  onOpenFile,
+  onOpenDiff,
+  onScrolledUpChange,
+  scrollToBottomSignal,
 }) => {
+  const scrollRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const pinnedToBottomRef = useRef(true);
+
   const [clickedActions, setClickedActions] = useState<Record<string, string>>({});
   const [previewImg, setPreviewImg] = useState<AttachmentItem | null>(null);
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+  const [expandedDiffTurn, setExpandedDiffTurn] = useState<Record<string, boolean>>({});
+
   const isRunning = session.status === 'running' || session.status === 'starting';
+  const isLead = session.role === 'lead';
+
+  const handleScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const isNearBottom = distFromBottom < 80;
+    pinnedToBottomRef.current = isNearBottom;
+    onScrolledUpChange?.(!isNearBottom);
+  }, [onScrolledUpChange]);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    if (pinnedToBottomRef.current) {
+      bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
   }, [
     messages.length,
     messages[messages.length - 1]?.content,
@@ -100,13 +192,24 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     messages[messages.length - 1]?.actionsJson,
   ]);
 
+  useEffect(() => {
+    if (!scrollToBottomSignal) return;
+    pinnedToBottomRef.current = true;
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    onScrolledUpChange?.(false);
+  }, [scrollToBottomSignal, onScrolledUpChange]);
+
+  useEffect(() => {
+    pinnedToBottomRef.current = true;
+    onScrolledUpChange?.(false);
+  }, [session.id, onScrolledUpChange]);
+
   const handleActionTrigger = async (msg: ChatMessage, act: MessageAction) => {
     if (clickedActions[msg.id] || isRunning) return;
     setClickedActions((prev) => ({ ...prev, [msg.id]: act.id }));
     try {
       await onActionClick?.(session, msg, act);
     } catch {
-      // Allow retry if request failed
       setClickedActions((prev) => {
         const next = { ...prev };
         delete next[msg.id];
@@ -115,120 +218,107 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     }
   };
 
+  const handleCopyMessage = async (msg: ChatMessage) => {
+    try {
+      await navigator.clipboard.writeText(msg.content || '');
+      setCopiedMsgId(msg.id);
+      setTimeout(() => setCopiedMsgId((cur) => (cur === msg.id ? null : cur)), 1600);
+    } catch {
+      // ignore
+    }
+  };
+
+  const lastAssistantIdx = (() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role === 'assistant') return i;
+    }
+    return -1;
+  })();
+
   return (
     <div className="flex-1 min-w-0 min-h-0 flex flex-col" style={{ background: 'var(--bg-canvas)' }}>
-      {splitMode && (
-        <div
-          className="h-9 px-3 flex items-center justify-between gap-2 shrink-0 border-b"
-          style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
-        >
-          <div className="flex items-center gap-2 min-w-0">
-            {paneLabel && (
-              <span
-                className="text-[10.5px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded"
-                style={{ background: 'var(--bg-hover)', color: 'var(--text-secondary)' }}
-              >
-                {paneLabel}
-              </span>
-            )}
-            {onSelectSession ? (
-              <select
-                value={session.id}
-                onChange={(e) => onSelectSession(e.target.value)}
-                className="text-[12px] font-medium bg-transparent outline-none cursor-pointer max-w-[160px] truncate"
-                style={{ color: 'var(--text-primary)' }}
-              >
-                {sessionsInWorktree.map((s) => (
-                  <option
-                    key={s.id}
-                    value={s.id}
-                    style={{ background: 'var(--bg-elevated)', color: 'var(--text-primary)' }}
-                  >
-                    {s.title}
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <span className="text-[12px] font-medium truncate">{session.title}</span>
-            )}
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            <ModelSelector
-              compact
-              value={session.model}
-              models={adapter?.models || []}
-              placeholder={adapter?.defaultModel || '默认模型'}
-              onChange={(m) => onModelChange(session.id, m)}
-            />
-            {isRunning && (
-              <button
-                type="button"
-                onClick={() => onStop(session.id)}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11.5px] font-medium text-white cursor-pointer"
-                style={{ background: '#dc2626' }}
-                title="停止当前生成"
-              >
-                <Square size={10} fill="currentColor" />
-                <span>停止</span>
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-
-      <div className="flex-1 min-h-0 overflow-y-auto px-4 py-4">
+      <div
+        ref={scrollRef}
+        onScroll={handleScroll}
+        className="flex-1 min-h-0 overflow-y-auto px-5 py-6"
+      >
         {messages.length === 0 ? (
-          <div className="h-full flex flex-col items-center justify-center text-center max-w-md mx-auto py-8">
+          <div className="h-full flex flex-col items-center justify-center text-center max-w-md mx-auto py-10">
             <div
-              className="w-11 h-11 rounded-xl flex items-center justify-center mb-3"
-              style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+              className="w-12 h-12 rounded-2xl flex items-center justify-center mb-3.5"
+              style={{
+                background: isLead ? 'rgba(217, 119, 6, 0.12)' : 'var(--accent-soft)',
+                color: isLead ? '#b45309' : 'var(--accent)',
+              }}
             >
-              {adapter?.kind === 'shell' ? <TermIcon size={22} /> : <Bot size={22} />}
+              {isLead ? <Crown size={23} /> : adapter?.kind === 'shell' ? <TermIcon size={22} /> : <Bot size={22} />}
             </div>
-            <div className="text-[15px] font-semibold mb-1">{session.title}</div>
-            <div className="text-[12.5px] mb-3" style={{ color: 'var(--text-secondary)' }}>
+            <div className="text-[16px] font-semibold mb-1.5" style={{ color: 'var(--text-primary)' }}>
+              {isLead ? '项目主控 Agent' : session.title}
+            </div>
+            <div className="text-[13px] mb-3" style={{ color: 'var(--text-secondary)' }}>
               {adapter?.available
                 ? `已就绪 · ${session.model || adapter.defaultModel || adapter.command}`
-                : `未检测到命令 "${adapter?.command ?? session.adapterId}"，可在「⚙ 设置」中配置绝对路径或环境变量`}
+                : `未检测到命令 "${adapter?.command ?? session.adapterId}"，可在「设置」中配置路径或环境变量`}
             </div>
-            <div className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
-              在下方输入指令或粘贴截图，Enter 发送 · Shift+Enter 换行
+            <div className="text-[12.5px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+              {isLead
+                ? '可直接提问、用 @ 引用项目文件，或让我为你拆分任务并派发多个隔离 Worktree 子 Worker 并行执行。'
+                : '输入指令、输入 @ 引用工作区文件，或 Ctrl+V 粘贴 / 截取屏幕图片。Enter 发送 · Shift+Enter 换行'}
             </div>
           </div>
         ) : (
-          <div className="max-w-3xl mx-auto space-y-4">
+          <div className="max-w-[820px] mx-auto space-y-6 pb-4">
             {messages.map((msg, idx) => {
               const isUser = msg.role === 'user';
               const steps = parseJSONArray<Step>(msg.stepsJson);
               const actions = parseJSONArray<MessageAction>(msg.actionsJson);
               const attachments = parseJSONArray<AttachmentItem>(msg.attachmentsJson);
-              const usage = parseUsage(msg.usageJson);
               const isLastStreaming = !isUser && idx === messages.length - 1 && isRunning;
               const chosenActionId = clickedActions[msg.id];
               const hasLaterUserReply = idx < messages.length - 1;
 
               if (isUser) {
+                const fileRefs = attachments.filter((a) => a.type === 'file_ref');
+                const mediaAtts = attachments.filter((a) => a.type !== 'file_ref');
+
                 return (
                   <div key={msg.id} className="flex justify-end">
                     <div
-                      className="max-w-[84%] rounded-2xl rounded-tr-sm px-3.5 py-2.5 border"
+                      className="max-w-[82%] rounded-2xl rounded-tr-sm px-4 py-3 border"
                       style={{
                         background: 'var(--user-bubble)',
                         borderColor: 'var(--user-bubble-border)',
                         color: 'var(--text-primary)',
                       }}
                     >
-                      <div className="flex items-center gap-1.5 mb-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                        <User size={11} />
-                        <span>你</span>
-                      </div>
+                      {fileRefs.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 mb-2">
+                          {fileRefs.map((ref, rIdx) => (
+                            <button
+                              key={ref.id || rIdx}
+                              type="button"
+                              onClick={() => ref.path && onOpenFile(ref.path)}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[12px] font-mono cursor-pointer hover:opacity-80 transition-opacity"
+                              style={{
+                                background: 'var(--bg-elevated)',
+                                borderColor: 'var(--border-strong)',
+                                color: 'var(--accent)',
+                              }}
+                              title={`点击预览 ${ref.path}`}
+                            >
+                              <FileCode2 size={12} />
+                              <span>@{ref.path || ref.name}</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
 
-                      {attachments.length > 0 && (
+                      {mediaAtts.length > 0 && (
                         <div className="flex flex-wrap gap-2 mb-2">
-                          {attachments.map((att, aIdx) => {
+                          {mediaAtts.map((att, aIdx) => {
                             const isImg = (att.mimeType || '').startsWith('image/');
-                            if (isImg) {
+                            if (isImg && att.url) {
                               return (
                                 <button
                                   key={att.id || aIdx}
@@ -277,7 +367,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                       )}
 
                       {msg.content && (
-                        <div className="whitespace-pre-wrap text-[13.5px] leading-[1.55] break-words">
+                        <div className="whitespace-pre-wrap text-[14px] leading-[1.68] break-words">
                           {msg.content}
                         </div>
                       )}
@@ -286,204 +376,312 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                 );
               }
 
+              const docCards = !isLastStreaming ? extractDocumentCards(steps, msg.content) : [];
+              const turnChanges = !isLastStreaming
+                ? extractTurnEditedFiles(steps, diffFiles, idx === lastAssistantIdx)
+                : [];
+              const totalAdd = turnChanges.reduce((acc, f) => acc + (f.additions || 0), 0);
+              const totalDel = turnChanges.reduce((acc, f) => acc + (f.deletions || 0), 0);
+              const diffBarOpen = !!expandedDiffTurn[msg.id];
+              const visibleSteps = steps.filter((st) => st.id !== 'usage');
+
               return (
-                <div key={msg.id} className="flex justify-start">
-                  <div
-                    className="w-full rounded-xl px-4 py-3 border"
-                    style={{
-                      background: 'var(--bg-surface)',
-                      borderColor: 'var(--border)',
-                    }}
-                  >
-                    <div className="flex items-center justify-between gap-2 mb-2">
-                      <div className="flex items-center gap-2 text-[12px] font-medium">
-                        <span
-                          className="w-5 h-5 rounded-md flex items-center justify-center"
-                          style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                <article key={msg.id} className="w-full space-y-3">
+                  {/* Minimal streaming / steps indicator (NO heavy bordered assistant box) */}
+                  {(isLastStreaming || visibleSteps.length > 0) && (
+                    <div className="space-y-2">
+                      {visibleSteps.length > 0 && (
+                        <details
+                          className="rounded-xl border text-[12.5px]"
+                          style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
                         >
-                          <Bot size={13} />
-                        </span>
-                        <span>{session.title}</span>
-                        {isLastStreaming && (
-                          <span
-                            className="inline-flex items-center gap-1 text-[11px] font-normal px-1.5 py-0.5 rounded-full"
-                            style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                          <summary
+                            className="px-3 py-2 cursor-pointer select-none flex items-center gap-2 font-medium list-none"
+                            style={{ color: 'var(--text-secondary)' }}
                           >
-                            <Loader2 size={11} className="animate-spin" />
-                            <span>执行中...</span>
-                          </span>
-                        )}
-                      </div>
-                      {msg.model && (
-                        <span
-                          className="text-[11px] font-mono px-1.5 py-0.5 rounded"
-                          style={{ background: 'var(--bg-hover)', color: 'var(--text-secondary)' }}
+                            {isLastStreaming ? (
+                              <Loader2 size={13} className="animate-spin shrink-0" style={{ color: 'var(--accent)' }} />
+                            ) : (
+                              <Wrench size={13} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
+                            )}
+                            <span>
+                              {isLastStreaming
+                                ? `正在执行步骤 (${visibleSteps.length})`
+                                : `已执行 ${visibleSteps.length} 个步骤`}
+                            </span>
+                            <ChevronRight size={13} className="ml-auto opacity-55" />
+                          </summary>
+                          <div
+                            className="px-3 pb-2.5 pt-2 space-y-1.5 border-t"
+                            style={{ borderColor: 'var(--border)' }}
+                          >
+                            {visibleSteps.map((st, sIdx) => (
+                              <div
+                                key={st.id || sIdx}
+                                className="rounded-lg px-2.5 py-2 font-mono text-[11.5px] border"
+                                style={{ background: 'var(--bg-canvas)', borderColor: 'var(--border)' }}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+                                    {st.name}
+                                  </span>
+                                  <span
+                                    className="text-[10.5px] px-1.5 py-0.2 rounded"
+                                    style={{
+                                      color:
+                                        st.status === 'error'
+                                          ? '#dc2626'
+                                          : st.status === 'running'
+                                            ? 'var(--accent)'
+                                            : '#059669',
+                                    }}
+                                  >
+                                    {st.status}
+                                  </span>
+                                </div>
+                                {st.input && (
+                                  <div
+                                    className="mt-1 whitespace-pre-wrap break-all opacity-80 max-h-24 overflow-y-auto"
+                                    style={{ color: 'var(--text-secondary)' }}
+                                  >
+                                    {st.input}
+                                  </div>
+                                )}
+                                {st.output && (
+                                  <div
+                                    className="mt-1 pt-1 border-t whitespace-pre-wrap break-all max-h-32 overflow-y-auto"
+                                    style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
+                                  >
+                                    {st.output}
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        </details>
+                      )}
+
+                      {isLastStreaming && visibleSteps.length === 0 && (
+                        <div
+                          className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-[12px] font-medium"
+                          style={{ background: 'var(--bg-surface)', color: 'var(--text-secondary)' }}
                         >
-                          {msg.model}
+                          <Loader2 size={13} className="animate-spin" style={{ color: 'var(--accent)' }} />
+                          <span>{session.title} 正在思考与执行...</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Clean, borderless assistant prose directly on the canvas */}
+                  {msg.content ? (
+                    <div className="px-0.5">
+                      <MarkdownView content={msg.content} />
+                    </div>
+                  ) : isLastStreaming ? (
+                    <div className="text-[13px] italic px-0.5" style={{ color: 'var(--text-muted)' }}>
+                      正在等待输出...
+                    </div>
+                  ) : null}
+
+                  {/* Document / Markdown Cards */}
+                  {docCards.length > 0 && (
+                    <div className="space-y-2 pt-1">
+                      {docCards.map((doc) => (
+                        <div
+                          key={doc.path}
+                          className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl border transition-colors"
+                          style={{
+                            background: 'var(--bg-elevated)',
+                            borderColor: 'var(--border)',
+                            boxShadow: '0 1px 2px rgba(15, 23, 42, 0.03)',
+                          }}
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <span
+                              className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0"
+                              style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                            >
+                              <FileText size={16} />
+                            </span>
+                            <div className="min-w-0">
+                              <div className="text-[13.5px] font-medium truncate" style={{ color: 'var(--text-primary)' }}>
+                                {doc.name}
+                              </div>
+                              <div className="text-[11.5px] flex items-center gap-1.5 truncate" style={{ color: 'var(--text-muted)' }}>
+                                <span>文档 · {doc.ext}</span>
+                                <span>·</span>
+                                <span className="font-mono truncate">{doc.path}</span>
+                              </div>
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => onOpenFile(doc.path)}
+                            className="px-3 py-1 rounded-lg border text-[12px] font-medium shrink-0 cursor-pointer hover:bg-[var(--bg-hover)] transition-colors"
+                            style={{
+                              background: 'var(--bg-canvas)',
+                              borderColor: 'var(--border-strong)',
+                              color: 'var(--text-primary)',
+                            }}
+                          >
+                            打开
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Per-turn Changed Files Summary Bar */}
+                  {turnChanges.length > 0 && (
+                    <div
+                      className="rounded-xl border overflow-hidden"
+                      style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
+                    >
+                      <div className="px-3 py-2 flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedDiffTurn((prev) => ({ ...prev, [msg.id]: !prev[msg.id] }))
+                          }
+                          className="flex items-center gap-1.5 text-[12.5px] font-medium cursor-pointer flex-1 text-left"
+                          style={{ color: 'var(--text-secondary)' }}
+                        >
+                          {diffBarOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                          <span>{turnChanges.length} 个文件已更改</span>
+                          {(totalAdd > 0 || totalDel > 0) && (
+                            <span className="font-mono text-[12px] ml-1 inline-flex items-center gap-1.5">
+                              {totalAdd > 0 && <span style={{ color: '#059669' }}>+{totalAdd}</span>}
+                              {totalDel > 0 && <span style={{ color: '#dc2626' }}>-{totalDel}</span>}
+                            </span>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={onOpenDiff}
+                          className="text-[11.5px] font-medium px-2 py-0.5 rounded-md hover:bg-[var(--bg-hover)] cursor-pointer"
+                          style={{ color: 'var(--accent)' }}
+                        >
+                          查看 Diff
+                        </button>
+                      </div>
+
+                      {diffBarOpen && (
+                        <div className="px-3 pb-2 pt-1 border-t space-y-1" style={{ borderColor: 'var(--border)' }}>
+                          {turnChanges.map((fc) => (
+                            <button
+                              key={fc.path}
+                              type="button"
+                              onClick={() => onOpenFile(fc.path)}
+                              className="w-full flex items-center justify-between gap-2 px-2 py-1 rounded-lg hover:bg-[var(--bg-hover)] text-left text-[12px] font-mono cursor-pointer"
+                              style={{ color: 'var(--text-primary)' }}
+                            >
+                              <span className="truncate">{fc.path}</span>
+                              <span className="shrink-0 flex items-center gap-1 text-[11px]">
+                                {fc.additions > 0 && <span style={{ color: '#059669' }}>+{fc.additions}</span>}
+                                {fc.deletions > 0 && <span style={{ color: '#dc2626' }}>-{fc.deletions}</span>}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Clickable Option Cards & Permission Approval Actions */}
+                  {actions.length > 0 && !isLastStreaming && (
+                    <div className="pt-1 flex flex-wrap gap-2">
+                      {actions.map((act) => {
+                        const isSelected = chosenActionId === act.id;
+                        const isDisabled = !!chosenActionId || isRunning || hasLaterUserReply;
+                        const isPrimary = act.style === 'primary';
+                        const isGhost = act.style === 'ghost';
+
+                        return (
+                          <button
+                            key={act.id}
+                            type="button"
+                            disabled={isDisabled}
+                            onClick={() => handleActionTrigger(msg, act)}
+                            className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-[12.5px] font-medium border transition-all text-left ${
+                              isDisabled ? 'cursor-default' : 'cursor-pointer hover:-translate-y-[0.5px]'
+                            }`}
+                            style={
+                              isSelected
+                                ? {
+                                    background: 'var(--accent-soft)',
+                                    borderColor: 'var(--accent)',
+                                    color: 'var(--accent)',
+                                  }
+                                : isPrimary
+                                  ? {
+                                      background: 'var(--accent)',
+                                      borderColor: 'var(--accent)',
+                                      color: '#ffffff',
+                                      opacity: isDisabled ? 0.55 : 1,
+                                      boxShadow: isDisabled ? 'none' : '0 2px 6px rgba(37, 99, 235, 0.22)',
+                                    }
+                                  : isGhost
+                                    ? {
+                                        background: 'transparent',
+                                        borderColor: 'var(--border)',
+                                        color: 'var(--text-secondary)',
+                                        opacity: isDisabled ? 0.5 : 1,
+                                      }
+                                    : {
+                                        background: 'var(--bg-elevated)',
+                                        borderColor: 'var(--border-strong)',
+                                        color: 'var(--text-primary)',
+                                        opacity: isDisabled ? 0.55 : 1,
+                                      }
+                            }
+                            title={act.description || act.replyText || act.label}
+                          >
+                            {isSelected ? (
+                              <Check size={14} className="shrink-0" />
+                            ) : act.kind === 'set_permission_and_reply' ? (
+                              <ShieldCheck size={14} className="shrink-0" />
+                            ) : act.kind === 'switch_terminal' ? (
+                              <TermIcon size={14} className="shrink-0" />
+                            ) : (
+                              <CornerDownRight size={13} className="shrink-0 opacity-75" />
+                            )}
+                            <span>{act.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* Minimal message footer: copy + MM/DD HH:mm + model & duration */}
+                  {!isLastStreaming && (
+                    <div
+                      className="pt-0.5 flex flex-wrap items-center gap-2.5 text-[11.5px]"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      {msg.content && (
+                        <button
+                          type="button"
+                          onClick={() => handleCopyMessage(msg)}
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 -ml-1.5 rounded-md hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                          style={{ color: copiedMsgId === msg.id ? '#059669' : 'var(--text-muted)' }}
+                          title="复制回答内容"
+                        >
+                          {copiedMsgId === msg.id ? <Check size={12.5} /> : <Copy size={12.5} />}
+                        </button>
+                      )}
+                      {msg.createdAt > 0 && <span>{formatTimestamp(msg.createdAt)}</span>}
+                      {(msg.model || msg.durationMs !== undefined) && (
+                        <span className="font-mono text-[11px]">
+                          {[msg.model, msg.durationMs !== undefined ? formatDuration(msg.durationMs) : '']
+                            .filter(Boolean)
+                            .join(' · ')}
                         </span>
                       )}
                     </div>
-
-                    {steps.length > 0 && (
-                      <details
-                        className="mb-2.5 rounded-lg border text-[12px]"
-                        style={{ background: 'var(--bg-canvas)', borderColor: 'var(--border)' }}
-                      >
-                        <summary
-                          className="px-2.5 py-1.5 cursor-pointer select-none flex items-center gap-1.5 font-medium"
-                          style={{ color: 'var(--text-secondary)' }}
-                        >
-                          <Wrench size={12} style={{ color: 'var(--accent)' }} />
-                          <span>执行步骤与工具调用 ({steps.length})</span>
-                          <ChevronRight size={12} className="ml-auto opacity-60" />
-                        </summary>
-                        <div className="px-2.5 pb-2 pt-1 space-y-1.5 border-t" style={{ borderColor: 'var(--border)' }}>
-                          {steps.map((st, sIdx) => (
-                            <div
-                              key={st.id || sIdx}
-                              className="rounded px-2 py-1.5 font-mono text-[11.5px]"
-                              style={{ background: 'var(--bg-surface)', border: '1px solid var(--border)' }}
-                            >
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
-                                  {st.name}
-                                </span>
-                                <span
-                                  className="text-[10.5px] px-1.5 py-0.2 rounded"
-                                  style={{
-                                    color:
-                                      st.status === 'error'
-                                        ? '#dc2626'
-                                        : st.status === 'running'
-                                          ? 'var(--accent)'
-                                          : '#059669',
-                                  }}
-                                >
-                                  {st.status}
-                                </span>
-                              </div>
-                              {st.input && (
-                                <div
-                                  className="mt-1 whitespace-pre-wrap break-all opacity-80 max-h-24 overflow-y-auto"
-                                  style={{ color: 'var(--text-secondary)' }}
-                                >
-                                  {st.input}
-                                </div>
-                              )}
-                              {st.output && (
-                                <div
-                                  className="mt-1 pt-1 border-t whitespace-pre-wrap break-all max-h-32 overflow-y-auto"
-                                  style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
-                                >
-                                  {st.output}
-                                </div>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      </details>
-                    )}
-
-                    {msg.content ? (
-                      <MarkdownView content={msg.content} />
-                    ) : isLastStreaming ? (
-                      <div className="text-[12.5px] italic" style={{ color: 'var(--text-muted)' }}>
-                        正在等待输出...
-                      </div>
-                    ) : null}
-
-                    {/* Clickable Option Cards & Permission Approval Actions */}
-                    {actions.length > 0 && !isLastStreaming && (
-                      <div className="mt-3 pt-2.5 border-t flex flex-wrap gap-2" style={{ borderColor: 'var(--border)' }}>
-                        {actions.map((act) => {
-                          const isSelected = chosenActionId === act.id;
-                          const isDisabled = !!chosenActionId || isRunning || hasLaterUserReply;
-                          const isPrimary = act.style === 'primary';
-                          const isGhost = act.style === 'ghost';
-
-                          return (
-                            <button
-                              key={act.id}
-                              type="button"
-                              disabled={isDisabled}
-                              onClick={() => handleActionTrigger(msg, act)}
-                              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-[12.5px] font-medium border transition-all text-left ${
-                                isDisabled ? 'cursor-default' : 'cursor-pointer hover:-translate-y-[0.5px]'
-                              }`}
-                              style={
-                                isSelected
-                                  ? {
-                                      background: 'var(--accent-soft)',
-                                      borderColor: 'var(--accent)',
-                                      color: 'var(--accent)',
-                                    }
-                                  : isPrimary
-                                    ? {
-                                        background: 'var(--accent)',
-                                        borderColor: 'var(--accent)',
-                                        color: '#ffffff',
-                                        opacity: isDisabled ? 0.55 : 1,
-                                        boxShadow: isDisabled ? 'none' : '0 2px 6px rgba(37, 99, 235, 0.22)',
-                                      }
-                                    : isGhost
-                                      ? {
-                                          background: 'transparent',
-                                          borderColor: 'var(--border)',
-                                          color: 'var(--text-secondary)',
-                                          opacity: isDisabled ? 0.5 : 1,
-                                        }
-                                      : {
-                                          background: 'var(--bg-elevated)',
-                                          borderColor: 'var(--border-strong)',
-                                          color: 'var(--text-primary)',
-                                          opacity: isDisabled ? 0.55 : 1,
-                                        }
-                              }
-                              title={act.description || act.replyText || act.label}
-                            >
-                              {isSelected ? (
-                                <Check size={14} className="shrink-0" />
-                              ) : act.kind === 'set_permission_and_reply' ? (
-                                <ShieldCheck size={14} className="shrink-0" />
-                              ) : act.kind === 'switch_terminal' ? (
-                                <TermIcon size={14} className="shrink-0" />
-                              ) : (
-                                <CornerDownRight size={13} className="shrink-0 opacity-75" />
-                              )}
-                              <span>{act.label}</span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
-
-                    {(msg.durationMs !== undefined || msg.model || usage) && !isLastStreaming && (
-                      <div
-                        className="mt-2.5 pt-2 border-t flex flex-wrap items-center gap-3 text-[11px]"
-                        style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
-                      >
-                        {msg.model && (
-                          <span className="inline-flex items-center gap-1 font-mono">
-                            <Cpu size={11} />
-                            {msg.model}
-                          </span>
-                        )}
-                        {msg.durationMs !== undefined && (
-                          <span className="inline-flex items-center gap-1">
-                            <Clock size={11} />
-                            {formatDuration(msg.durationMs)}
-                          </span>
-                        )}
-                        {usage && (
-                          <span className="font-mono">
-                            {formatTokShort((usage.inputTokens || 0) + (usage.cacheReadTokens || 0))} in /{' '}
-                            {formatTokShort(usage.outputTokens || 0)} out
-                          </span>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </div>
+                  )}
+                </article>
               );
             })}
             <div ref={bottomRef} />
@@ -492,7 +690,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       </div>
 
       {/* Lightbox preview for attached images */}
-      {previewImg && (
+      {previewImg && previewImg.url && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-6"
           style={{ background: 'rgba(15, 23, 42, 0.72)' }}

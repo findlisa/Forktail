@@ -1,6 +1,16 @@
 package chat
 
-import "testing"
+import (
+	"context"
+	"encoding/json"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"cove/internal/config"
+	"cove/internal/store"
+)
 
 func TestStreamParserClaudeEvents(t *testing.T) {
 	p := NewStreamParser("claude")
@@ -119,5 +129,132 @@ func TestExtractChoiceActions(t *testing.T) {
 	}
 	if actions[2].Kind != "switch_terminal" {
 		t.Fatalf("expected option 3 to be switch_terminal, got %+v", actions[2])
+	}
+}
+
+func TestStreamParserAllUsageFormatsAndFootprint(t *testing.T) {
+	// 1. Claude / DeepSeek assistant message.usage with cache creation & cache read
+	p := NewStreamParser("claude-deepseek")
+	r1 := p.ParseLine(`{"type":"assistant","message":{"content":[{"type":"text","text":"Hi"}],"usage":{"input_tokens":1500,"cache_read_input_tokens":9000,"cache_creation_input_tokens":1200,"output_tokens":350}}}`)
+	if r1.Usage == nil {
+		t.Fatalf("expected usage from assistant message.usage")
+	}
+	wantFP := 1500 + 9000 + 1200 + 350
+	if got := r1.Usage.ContextFootprint(); got != wantFP {
+		t.Fatalf("ContextFootprint() = %d, want %d", got, wantFP)
+	}
+
+	// 2. Claude result event with modelUsage camelCase + contextWindow
+	r2 := p.ParseLine(`{"type":"result","modelUsage":{"deepseek-chat":{"inputTokens":2400,"outputTokens":600,"cacheReadInputTokens":11000,"cacheCreationInputTokens":200,"contextWindow":128000}}}`)
+	if r2.Usage == nil || r2.Usage.ContextWindow != 128000 || r2.Usage.ContextFootprint() != 14200 {
+		t.Fatalf("unexpected modelUsage parse: %+v", r2.Usage)
+	}
+
+	// 3. Codex turn.completed with OpenAI-style prompt_tokens / completion_tokens / cached_tokens
+	pc := NewStreamParser("codex")
+	r3 := pc.ParseLine(`{"type":"turn.completed","usage":{"prompt_tokens":4200,"completion_tokens":800,"prompt_tokens_details":{"cached_tokens":1000}}}`)
+	if r3.Usage == nil || r3.Usage.InputTokens != 4200 || r3.Usage.OutputTokens != 800 || r3.Usage.CacheReadTokens != 1000 {
+		t.Fatalf("unexpected codex usage parse: %+v", r3.Usage)
+	}
+	if r3.Usage.ContextFootprint() != 6000 {
+		t.Fatalf("unexpected codex footprint: %d", r3.Usage.ContextFootprint())
+	}
+
+	// 4. Gemini stream-json usageMetadata (promptTokenCount / candidatesTokenCount)
+	pg := NewStreamParser("gemini")
+	r4 := pg.ParseLine(`{"type":"result","usageMetadata":{"promptTokenCount":8500,"candidatesTokenCount":1200,"cachedContentTokenCount":300}}`)
+	if r4.Usage == nil || r4.Usage.InputTokens != 8500 || r4.Usage.OutputTokens != 1200 || r4.Usage.CacheReadTokens != 300 {
+		t.Fatalf("unexpected gemini usage parse: %+v", r4.Usage)
+	}
+
+	// 5. Char estimate fallback helper
+	if got := EstimateTokensFromChars(300); got != 100 {
+		t.Fatalf("EstimateTokensFromChars(300) = %d, want 100", got)
+	}
+}
+
+func TestRunnerCharFallbackContextTokensAndPersistence(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "cove.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	repo := store.Repo{ID: "r1", Name: "demo", RootPath: tmp, DefaultBranch: "main"}
+	_ = st.CreateRepo(ctx, repo)
+	wt := store.Worktree{ID: "w1", RepoID: "r1", Name: "wt", Branch: "main", Path: tmp}
+	_ = st.CreateWorktree(ctx, wt)
+	sess := store.Session{
+		ID:         "s_shell",
+		WorktreeID: "w1",
+		AdapterID:  "shell",
+		Title:      "PowerShell",
+		Status:     "idle",
+		Mode:       "chat",
+		LogPath:    filepath.Join(tmp, "s_shell.log"),
+	}
+	_ = st.CreateSession(ctx, sess)
+
+	var (
+		mu         sync.Mutex
+		sawUsageEv bool
+		doneCh     = make(chan struct{})
+	)
+	runner := NewRunner(st, func(ev string, payload any) {
+		mu.Lock()
+		defer mu.Unlock()
+		if ev == "session.usage" {
+			sawUsageEv = true
+		}
+		if ev == "chat.done" || ev == "chat.error" {
+			select {
+			case <-doneCh:
+			default:
+				close(doneCh)
+			}
+		}
+	})
+	defer runner.CloseAll()
+
+	shellAd := config.DefaultAdapters()["shell"]
+	_, err = runner.SendTurn(ctx, sess, wt, shellAd, SendOptions{
+		Prompt: "Write-Output 'COVE_USAGE_FALLBACK_TEST_OUTPUT_12345'",
+	})
+	if err != nil {
+		t.Fatalf("SendTurn shell: %v", err)
+	}
+
+	select {
+	case <-doneCh:
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for shell turn")
+	}
+
+	updatedSess, err := st.GetSession(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("GetSession: %v", err)
+	}
+	if updatedSess.ContextTokens <= 0 {
+		t.Fatalf("expected non-zero estimated ContextTokens, got %d", updatedSess.ContextTokens)
+	}
+	mu.Lock()
+	gotUsageEv := sawUsageEv
+	mu.Unlock()
+	if !gotUsageEv {
+		t.Fatalf("expected session.usage WS event to be emitted")
+	}
+
+	msgs, err := st.ListMessages(ctx, sess.ID)
+	if err != nil || len(msgs) < 2 {
+		t.Fatalf("ListMessages: %+v err=%v", msgs, err)
+	}
+	var u Usage
+	if err := json.Unmarshal([]byte(msgs[1].UsageJSON), &u); err != nil {
+		t.Fatalf("unmarshal assistant usageJson: %v (%s)", err, msgs[1].UsageJSON)
+	}
+	if !u.Estimated || u.ContextFootprint() <= 0 {
+		t.Fatalf("expected estimated usage on assistant message, got %+v", u)
 	}
 }

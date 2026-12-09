@@ -56,6 +56,8 @@ export interface Repo {
   rootPath: string;
   defaultBranch: string;
   color: string;
+  leadAdapterId?: string;
+  leadModel?: string;
   createdAt: number;
 }
 
@@ -65,6 +67,7 @@ export interface Worktree {
   name: string;
   branch: string;
   path: string;
+  isLead?: boolean;
   createdAt: number;
 }
 
@@ -88,6 +91,10 @@ export interface Session {
   effort: EffortLevel;
   todosJson: string;
   cliSession?: string;
+  contextWindow?: number;
+  contextTokens?: number;
+  role?: 'lead' | 'worker' | string;
+  parentSessionId?: string;
   exitCode?: number;
   logPath: string;
   createdAt: number;
@@ -115,12 +122,14 @@ export interface MessageAction {
 
 export interface AttachmentItem {
   id: string;
-  sessionId: string;
+  type?: 'image' | 'file' | 'file_ref' | string;
+  sessionId?: string;
   name: string;
-  filename: string;
-  mimeType: string;
-  size: number;
-  url: string;
+  filename?: string;
+  path?: string;
+  mimeType?: string;
+  size?: number;
+  url?: string;
 }
 
 export interface MessageUsage {
@@ -129,6 +138,35 @@ export interface MessageUsage {
   cacheReadTokens?: number;
   cacheCreationTokens?: number;
   contextWindow?: number;
+  estimated?: boolean;
+}
+
+export interface WorkspaceFileEntry {
+  path: string;
+  name: string;
+  size: number;
+  ext: string;
+}
+
+export interface WorkspaceFileContent {
+  path: string;
+  name: string;
+  ext: string;
+  size: number;
+  content: string;
+  truncated: boolean;
+  binary: boolean;
+}
+
+export interface WorkerSummary {
+  session: Session;
+  worktree: Worktree;
+  status: string;
+  branch: string;
+  changedFiles: number;
+  additions: number;
+  deletions: number;
+  latestSummary: string;
 }
 
 export interface ChatMessage {

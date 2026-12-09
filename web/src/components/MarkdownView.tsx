@@ -41,7 +41,7 @@ function splitCodeBlocks(src: string): Block[] {
 
 function renderInline(text: string): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
-  const tokenRe = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/g;
+  const tokenRe = /(`[^`]+`|\[[^\]]+\]\((https?:\/\/[^)\s]+)\)|\*\*[^*]+\*\*|~~[^~]+~~|\*[^*]+\*)/g;
   let last = 0;
   let match: RegExpExecArray | null;
   let key = 0;
@@ -55,17 +55,41 @@ function renderInline(text: string): React.ReactNode[] {
       nodes.push(
         <code
           key={key++}
-          className="px-1.5 py-0.5 rounded text-[12px] font-mono"
-          style={{ background: 'var(--code-bg)', border: '1px solid var(--border)' }}
+          className="px-1.5 py-0.5 rounded-md text-[12.5px] font-mono align-baseline"
+          style={{
+            background: 'var(--inline-code-bg)',
+            border: '1px solid var(--inline-code-border)',
+            color: 'var(--text-primary)',
+          }}
         >
           {tok.slice(1, -1)}
         </code>,
       );
+    } else if (tok.startsWith('[') && match[2]) {
+      const label = tok.slice(1, tok.indexOf(']('));
+      nodes.push(
+        <a
+          key={key++}
+          href={match[2]}
+          target="_blank"
+          rel="noreferrer"
+          className="underline decoration-1 underline-offset-2 hover:opacity-80"
+          style={{ color: 'var(--accent)' }}
+        >
+          {label}
+        </a>,
+      );
     } else if (tok.startsWith('**') && tok.endsWith('**')) {
       nodes.push(
-        <strong key={key++} className="font-semibold">
+        <strong key={key++} className="font-semibold" style={{ color: 'var(--text-primary)' }}>
           {tok.slice(2, -2)}
         </strong>,
+      );
+    } else if (tok.startsWith('~~') && tok.endsWith('~~')) {
+      nodes.push(
+        <del key={key++} style={{ color: 'var(--text-muted)' }}>
+          {tok.slice(2, -2)}
+        </del>,
       );
     } else if (tok.startsWith('*') && tok.endsWith('*')) {
       nodes.push(<em key={key++}>{tok.slice(1, -1)}</em>);
@@ -94,25 +118,25 @@ function CodeBlock({ lang, content }: { lang: string; content: string }) {
 
   return (
     <div
-      className="my-2 rounded-lg overflow-hidden"
-      style={{ background: 'var(--code-bg)', border: '1px solid var(--border)' }}
+      className="my-3.5 rounded-xl overflow-hidden border"
+      style={{ background: 'var(--code-bg)', borderColor: 'var(--border)' }}
     >
       <div
-        className="flex items-center justify-between px-3 py-1 text-[11px]"
+        className="flex items-center justify-between px-3.5 py-1.5 text-[11px]"
         style={{ borderBottom: '1px solid var(--border)', color: 'var(--text-muted)' }}
       >
         <span className="font-mono uppercase tracking-wide">{lang}</span>
         <button
           type="button"
           onClick={handleCopy}
-          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:opacity-80 cursor-pointer"
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
           style={{ color: 'var(--text-secondary)' }}
         >
           {copied ? <Check size={12} /> : <Copy size={12} />}
           <span>{copied ? '已复制' : '复制'}</span>
         </button>
       </div>
-      <pre className="p-3 m-0 overflow-x-auto text-[12.5px] leading-[1.55] font-mono">
+      <pre className="px-3.5 py-3 m-0 overflow-x-auto text-[12.5px] leading-[1.6] font-mono">
         <code>{content}</code>
       </pre>
     </div>
@@ -129,11 +153,40 @@ function countIndent(line: string): number {
   return n;
 }
 
+function parseTableRow(line: string): string[] {
+  let s = line.trim();
+  if (s.startsWith('|')) s = s.slice(1);
+  if (s.endsWith('|')) s = s.slice(0, -1);
+  return s.split('|').map((c) => c.trim());
+}
+
+function isTableSeparator(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.includes('-')) return false;
+  const cells = parseTableRow(trimmed);
+  if (cells.length === 0) return false;
+  return cells.every((c) => /^:?-{3,}:?$/.test(c.trim()));
+}
+
+function parseTableAlignments(sepLine: string): ('left' | 'center' | 'right')[] {
+  return parseTableRow(sepLine).map((cell) => {
+    const c = cell.trim();
+    const left = c.startsWith(':');
+    const right = c.endsWith(':');
+    if (left && right) return 'center';
+    if (right) return 'right';
+    return 'left';
+  });
+}
+
 export const MarkdownView: React.FC<{ content: string }> = ({ content }) => {
   const blocks = splitCodeBlocks(content);
 
   return (
-    <div className="space-y-2 break-words text-[13.5px] leading-[1.6]">
+    <div
+      className="space-y-2.5 break-words text-[14px] leading-[1.75]"
+      style={{ color: 'var(--text-primary)' }}
+    >
       {blocks.map((blk, i) => {
         if (blk.type === 'code') {
           return <CodeBlock key={i} lang={blk.lang || 'text'} content={blk.content} />;
@@ -149,17 +202,21 @@ export const MarkdownView: React.FC<{ content: string }> = ({ content }) => {
           if (ordered) {
             const startNum = listItems[0].num ?? 1;
             elements.push(
-              <ol key={keyBase} start={startNum} className="list-decimal pl-5 space-y-1.5 my-1.5">
+              <ol
+                key={keyBase}
+                start={startNum}
+                className="list-decimal pl-5 space-y-2 my-2 marker:text-[var(--text-muted)] marker:font-medium"
+              >
                 {listItems.map((it, idx) => (
-                  <li key={idx} value={it.num} className="space-y-1">
+                  <li key={idx} value={it.num} className="space-y-1 pl-0.5">
                     <div>{renderInline(it.text)}</div>
                     {it.extraParagraphs.map((p, pIdx) => (
-                      <div key={pIdx} className="text-[13px]" style={{ color: 'var(--text-secondary)' }}>
+                      <div key={pIdx} className="text-[13.5px]" style={{ color: 'var(--text-secondary)' }}>
                         {renderInline(p)}
                       </div>
                     ))}
                     {it.subItems.length > 0 && (
-                      <ul className="list-disc pl-5 space-y-0.5 mt-1">
+                      <ul className="list-disc pl-5 space-y-1 mt-1.5 marker:text-[var(--text-muted)]">
                         {it.subItems.map((sub, subIdx) => (
                           <li key={subIdx}>{renderInline(sub)}</li>
                         ))}
@@ -171,12 +228,15 @@ export const MarkdownView: React.FC<{ content: string }> = ({ content }) => {
             );
           } else {
             elements.push(
-              <ul key={keyBase} className="list-disc pl-5 space-y-1 my-1.5">
+              <ul
+                key={keyBase}
+                className="list-disc pl-5 space-y-1.5 my-2 marker:text-[var(--text-muted)]"
+              >
                 {listItems.map((it, idx) => (
-                  <li key={idx} className="space-y-1">
+                  <li key={idx} className="space-y-1 pl-0.5">
                     <div>{renderInline(it.text)}</div>
                     {it.subItems.length > 0 && (
-                      <ul className="list-disc pl-5 space-y-0.5 mt-1">
+                      <ul className="list-disc pl-5 space-y-1 mt-1 marker:text-[var(--text-muted)]">
                         {it.subItems.map((sub, subIdx) => (
                           <li key={subIdx}>{renderInline(sub)}</li>
                         ))}
@@ -190,8 +250,6 @@ export const MarkdownView: React.FC<{ content: string }> = ({ content }) => {
           listItems = [];
         };
 
-        // Helper: look ahead past blank lines to see if the next non-empty line continues
-        // an ordered list (e.g. "2. ..." or an indented sublist item).
         const peekNextNonEmpty = (fromIdx: number): string | null => {
           for (let j = fromIdx + 1; j < lines.length; j++) {
             const t = lines[j].trim();
@@ -200,15 +258,14 @@ export const MarkdownView: React.FC<{ content: string }> = ({ content }) => {
           return null;
         };
 
-        lines.forEach((rawLine, idx) => {
+        for (let idx = 0; idx < lines.length; idx++) {
+          const rawLine = lines[idx];
           const line = rawLine.trimEnd();
           const trimmed = line.trim();
           const indent = countIndent(line);
           const key = `${i}-${idx}`;
 
           if (trimmed === '') {
-            // Keep an active ordered list open across a single blank line if the next item
-            // is a sequential ordered item or an indented sublist belonging to this list.
             if (listItems.length > 0 && listItems[0].ordered) {
               const nextRaw = peekNextNonEmpty(idx);
               if (nextRaw) {
@@ -218,36 +275,109 @@ export const MarkdownView: React.FC<{ content: string }> = ({ content }) => {
                   /^\d+\.\s+/.test(nextTrimmed) ||
                   (nextIndent >= 2 && /^[-*•]\s+/.test(nextTrimmed))
                 ) {
-                  return;
+                  continue;
                 }
               }
             }
             flushList(`${key}-flush`);
-            return;
+            continue;
+          }
+
+          // Detect GFM Markdown table: header row + separator row
+          if (
+            trimmed.includes('|') &&
+            idx + 1 < lines.length &&
+            isTableSeparator(lines[idx + 1])
+          ) {
+            flushList(`${key}-tbl-flush`);
+            const headers = parseTableRow(trimmed);
+            const aligns = parseTableAlignments(lines[idx + 1]);
+            const bodyRows: string[][] = [];
+            idx += 2;
+            while (idx < lines.length) {
+              const rTrim = lines[idx].trim();
+              if (rTrim === '' || !rTrim.includes('|')) {
+                idx--;
+                break;
+              }
+              bodyRows.push(parseTableRow(rTrim));
+              idx++;
+            }
+
+            elements.push(
+              <div
+                key={`${key}-table`}
+                className="my-3.5 rounded-xl border overflow-hidden"
+                style={{ borderColor: 'var(--border)' }}
+              >
+                <div className="overflow-x-auto">
+                  <table className="w-full border-collapse text-[13.5px] leading-[1.55]">
+                    <thead>
+                      <tr style={{ background: 'var(--table-head-bg)' }}>
+                        {headers.map((h, hIdx) => (
+                          <th
+                            key={hIdx}
+                            className="font-semibold text-left border-b"
+                            style={{
+                              padding: '10px 14px',
+                              borderColor: 'var(--border)',
+                              color: 'var(--text-primary)',
+                              textAlign: aligns[hIdx] || 'left',
+                            }}
+                          >
+                            {renderInline(h)}
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {bodyRows.map((row, rIdx) => (
+                        <tr
+                          key={rIdx}
+                          className={rIdx > 0 ? 'border-t' : ''}
+                          style={{ borderColor: 'var(--border)' }}
+                        >
+                          {headers.map((_, cIdx) => (
+                            <td
+                              key={cIdx}
+                              style={{
+                                padding: '10px 14px',
+                                color: 'var(--text-primary)',
+                                textAlign: aligns[cIdx] || 'left',
+                              }}
+                            >
+                              {renderInline(row[cIdx] ?? '')}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>,
+            );
+            continue;
           }
 
           const ulMatch = trimmed.match(/^[-*•]\s+(.*)$/);
           const olMatch = trimmed.match(/^(\d+)\.\s+(.*)$/);
 
           if (ulMatch) {
-            // If currently inside an ordered list, nest unordered bullets under the active
-            // ordered item (handles both indented "   - sub" and unindented "- sub" between 1. and 2.)
-            // so ordered list numbering never resets back to 1.!
             if (listItems.length > 0 && listItems[0].ordered) {
               const nextRaw = peekNextNonEmpty(idx);
               const followedByOrdered = nextRaw ? /^\d+\.\s+/.test(nextRaw.trim()) : false;
               const followedByUl = nextRaw ? /^[-*•]\s+/.test(nextRaw.trim()) : false;
               if (indent >= 2 || followedByOrdered || followedByUl) {
                 listItems[listItems.length - 1].subItems.push(ulMatch[1]);
-                return;
+                continue;
               }
               flushList(`${key}-f1`);
             } else if (listItems.length > 0 && !listItems[0].ordered && indent >= 2) {
               listItems[listItems.length - 1].subItems.push(ulMatch[1]);
-              return;
+              continue;
             }
             listItems.push({ ordered: false, text: ulMatch[1], subItems: [], extraParagraphs: [] });
-            return;
+            continue;
           }
 
           if (olMatch) {
@@ -256,32 +386,41 @@ export const MarkdownView: React.FC<{ content: string }> = ({ content }) => {
               flushList(`${key}-f2`);
             }
             listItems.push({ ordered: true, num, text: olMatch[2], subItems: [], extraParagraphs: [] });
-            return;
+            continue;
           }
 
-          // Indented continuation paragraph inside an ordered list item
           if (listItems.length > 0 && listItems[0].ordered && indent >= 2) {
             listItems[listItems.length - 1].extraParagraphs.push(trimmed);
-            return;
+            continue;
           }
 
           flushList(`${key}-f3`);
 
-          if (trimmed.startsWith('### ')) {
+          if (/^-{3,}$|^\*{3,}$/.test(trimmed)) {
             elements.push(
-              <h4 key={key} className="font-semibold text-[14px] mt-2.5 mb-1">
+              <hr key={key} className="my-4 border-0 border-t" style={{ borderColor: 'var(--border)' }} />,
+            );
+          } else if (trimmed.startsWith('#### ')) {
+            elements.push(
+              <h5 key={key} className="font-semibold text-[14px] mt-4 mb-1.5">
+                {renderInline(trimmed.slice(5))}
+              </h5>,
+            );
+          } else if (trimmed.startsWith('### ')) {
+            elements.push(
+              <h4 key={key} className="font-semibold text-[15px] mt-5 mb-2.5">
                 {renderInline(trimmed.slice(4))}
               </h4>,
             );
           } else if (trimmed.startsWith('## ')) {
             elements.push(
-              <h3 key={key} className="font-semibold text-[15px] mt-3 mb-1">
+              <h3 key={key} className="font-semibold text-[15.5px] mt-5 mb-2.5">
                 {renderInline(trimmed.slice(3))}
               </h3>,
             );
           } else if (trimmed.startsWith('# ')) {
             elements.push(
-              <h2 key={key} className="font-bold text-[16px] mt-3 mb-1">
+              <h2 key={key} className="font-bold text-[17px] mt-6 mb-3">
                 {renderInline(trimmed.slice(2))}
               </h2>,
             );
@@ -289,7 +428,7 @@ export const MarkdownView: React.FC<{ content: string }> = ({ content }) => {
             elements.push(
               <blockquote
                 key={key}
-                className="pl-3 py-0.5 my-1 text-[13px]"
+                className="pl-3.5 py-1 my-2 text-[13.5px]"
                 style={{
                   borderLeft: '3px solid var(--border-strong)',
                   color: 'var(--text-secondary)',
@@ -300,12 +439,12 @@ export const MarkdownView: React.FC<{ content: string }> = ({ content }) => {
             );
           } else {
             elements.push(
-              <p key={key} className="my-0.5 whitespace-pre-wrap">
+              <p key={key} className="my-1 whitespace-pre-wrap">
                 {renderInline(line)}
               </p>,
             );
           }
-        });
+        }
 
         flushList(`${i}-end`);
         return <React.Fragment key={i}>{elements}</React.Fragment>;

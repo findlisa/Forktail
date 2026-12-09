@@ -23,10 +23,15 @@ import (
 	"cove/internal/ui"
 )
 
-// Version is set at build time via -ldflags or defaults to 0.1.0.
-var Version = "0.1.0"
+// Version is set at build time via -ldflags or defaults to 0.3.0.
+var Version = "0.3.0"
 
 func main() {
+	// Built-in sub-worker orchestration CLI (`cove worker start|list|read|send`).
+	if len(os.Args) >= 2 && os.Args[1] == "worker" {
+		os.Exit(runWorkerCLI(os.Args[2:], os.Getenv, os.Stdout, os.Stderr))
+	}
+
 	var (
 		portFlag    int
 		noOpenFlag  bool
@@ -112,6 +117,9 @@ func main() {
 	tcpAddr := ln.Addr().(*net.TCPAddr)
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", tcpAddr.Port)
 	launchURL := fmt.Sprintf("%s/#token=%s", baseURL, authToken)
+
+	exePath, _ := os.Executable()
+	chatRunner.SetServerRuntime(baseURL, authToken, exePath)
 
 	httpServer := &http.Server{
 		Handler:           srv,

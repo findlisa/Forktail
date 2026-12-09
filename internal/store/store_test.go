@@ -249,3 +249,122 @@ INSERT INTO messages VALUES ('m1', 's1', 'assistant', 'hello', NULL, NULL, NULL,
 		t.Fatalf("unexpected coalesced message: %+v", msgs[0])
 	}
 }
+
+func TestStoreContextWindowAndLeadOrchestrationFields(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "v03_fields.db")
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	repo := Repo{
+		ID:            "repo_lead",
+		Name:          "cove",
+		RootPath:      `D:\code\cove`,
+		DefaultBranch: "main",
+	}
+	if err := st.CreateRepo(ctx, repo); err != nil {
+		t.Fatalf("CreateRepo: %v", err)
+	}
+	gotRepo, err := st.GetRepo(ctx, repo.ID)
+	if err != nil {
+		t.Fatalf("GetRepo: %v", err)
+	}
+	if gotRepo.LeadAdapterID != "claude-deepseek" || gotRepo.LeadModel != "" {
+		t.Fatalf("unexpected default lead config: %+v", gotRepo)
+	}
+
+	updatedRepo, err := st.UpdateRepoLead(ctx, repo.ID, "claude", "claude-sonnet-4-6")
+	if err != nil {
+		t.Fatalf("UpdateRepoLead: %v", err)
+	}
+	if updatedRepo.LeadAdapterID != "claude" || updatedRepo.LeadModel != "claude-sonnet-4-6" {
+		t.Fatalf("expected updated lead config, got %+v", updatedRepo)
+	}
+
+	leadWt := Worktree{
+		ID:     "wt_lead_repo_lead",
+		RepoID: repo.ID,
+		Name:   "主控 Agent",
+		Branch: "main",
+		Path:   repo.RootPath,
+		IsLead: true,
+	}
+	if err := st.CreateWorktree(ctx, leadWt); err != nil {
+		t.Fatalf("CreateWorktree lead: %v", err)
+	}
+	foundLeadWt, err := st.FindLeadWorktree(ctx, repo.ID)
+	if err != nil || !foundLeadWt.IsLead || foundLeadWt.ID != leadWt.ID {
+		t.Fatalf("FindLeadWorktree: %+v err=%v", foundLeadWt, err)
+	}
+
+	leadSess := Session{
+		ID:         "sess_lead_1",
+		WorktreeID: leadWt.ID,
+		AdapterID:  "claude",
+		Title:      "主控 Agent",
+		Status:     "idle",
+		Mode:       "chat",
+		Model:      "claude-sonnet-4-6",
+		Role:       "lead",
+		LogPath:    "lead.log",
+	}
+	if err := st.CreateSession(ctx, leadSess); err != nil {
+		t.Fatalf("CreateSession lead: %v", err)
+	}
+
+	cw := 200000
+	patched, err := st.UpdateSession(ctx, leadSess.ID, SessionPatch{ContextWindow: &cw})
+	if err != nil {
+		t.Fatalf("UpdateSession contextWindow: %v", err)
+	}
+	if patched.ContextWindow != 200000 {
+		t.Fatalf("expected contextWindow=200000, got %d", patched.ContextWindow)
+	}
+
+	if err := st.UpdateSessionContextTokens(ctx, leadSess.ID, 14250); err != nil {
+		t.Fatalf("UpdateSessionContextTokens: %v", err)
+	}
+	reloaded, err := st.GetSession(ctx, leadSess.ID)
+	if err != nil {
+		t.Fatalf("GetSession: %v", err)
+	}
+	if reloaded.ContextWindow != 200000 || reloaded.ContextTokens != 14250 || reloaded.Role != "lead" {
+		t.Fatalf("unexpected reloaded lead session: %+v", reloaded)
+	}
+
+	// Create child worker session
+	wtChild := Worktree{
+		ID:     "wt_child_1",
+		RepoID: repo.ID,
+		Name:   "fix-ui",
+		Branch: "cove/fix-ui",
+		Path:   `D:\data\workspaces\cove\fix-ui`,
+	}
+	if err := st.CreateWorktree(ctx, wtChild); err != nil {
+		t.Fatalf("CreateWorktree child: %v", err)
+	}
+	childSess := Session{
+		ID:              "sess_child_1",
+		WorktreeID:      wtChild.ID,
+		AdapterID:       "claude-deepseek",
+		Title:           "fix-ui",
+		Status:          "idle",
+		Mode:            "chat",
+		Model:           "deepseek-chat",
+		Role:            "worker",
+		ParentSessionID: leadSess.ID,
+		LogPath:         "child.log",
+	}
+	if err := st.CreateSession(ctx, childSess); err != nil {
+		t.Fatalf("CreateSession child: %v", err)
+	}
+
+	workers, err := st.ListWorkerSessions(ctx, repo.ID, leadSess.ID)
+	if err != nil || len(workers) != 1 || workers[0].ID != childSess.ID || workers[0].ParentSessionID != leadSess.ID {
+		t.Fatalf("ListWorkerSessions: %+v err=%v", workers, err)
+	}
+}
