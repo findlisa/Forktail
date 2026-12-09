@@ -124,10 +124,24 @@ CREATE TABLE sessions (
   title       TEXT NOT NULL,
   pid         INTEGER,
   status      TEXT NOT NULL, -- starting | running | waiting | idle | exited
+  mode        TEXT NOT NULL DEFAULT 'chat', -- chat | terminal
+  model       TEXT NOT NULL DEFAULT '',
+  cli_session TEXT NOT NULL DEFAULT '',     -- 底层 CLI 的会话 ID（用于 --resume 续聊）
   exit_code   INTEGER,
   log_path    TEXT NOT NULL,
   created_at  INTEGER NOT NULL,
   updated_at  INTEGER NOT NULL
+);
+
+CREATE TABLE messages (
+  id         TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  role       TEXT NOT NULL, -- user | assistant
+  content    TEXT NOT NULL,
+  steps_json TEXT NOT NULL DEFAULT '[]', -- 折叠展示的工具调用/执行步骤
+  model      TEXT NOT NULL DEFAULT '',
+  duration_ms INTEGER,
+  created_at INTEGER NOT NULL
 );
 ```
 
@@ -236,18 +250,23 @@ CREATE TABLE sessions (
 
 ---
 
-## 5. 极简前端界面设计
+## 5. 极简前端界面设计（浅色默认 + 多项目 + Chat/终端双模式）
 
+- **视觉与主题**：默认采用高对比**浅色主题**（柔和冷灰侧栏 `#f1f3f7` + 纯白对话/终端画布 `#ffffff` + 校准后的浅色高对比 ANSI 配色），支持一键切换深色主题；100% 离线本地字体（`Segoe UI Variable` / `Microsoft YaHei UI` + `Cascadia Mono` / `Consolas`）。
 - **三栏可折叠布局**：
-  - **左侧（224px，可 `Ctrl+B` 折叠）**：按 Repo 分组展示 Worktree，每项仅呈现「状态圆点 + 名称 + 分支 + 变更文件数 + 活跃 Agent 徽标」。
-  - **中间（自适应全宽）**：顶部极简 Tab 栏（展示 CLI 彩色标签 + 名称 + `+ New` 按钮），主体为无多余边框的 `xterm.js` 沉浸式终端，底部 28px 单行状态栏（路径 / PID / 状态）。
-  - **右侧（260px，默认收起，`Ctrl+D` 一键展开）**：Changed Files 列表 + 轻量统一格式 Diff 预览。
+  - **左侧（240px，按项目维度分组，可 `Ctrl+B` 折叠）**：
+    - 顶部提供**项目筛选胶囊**（全部 / 单项目专注视图）；
+    - 按 **项目（Repo）→ Worktree → 活跃 Agent 徽标** 树状分组展示，每个项目带独立色标，可折叠展开并快捷 `+` 建新 Worktree；底部提供 `+ 添加项目`。
+  - **中间主视区（Chat 视图 / 原始终端双模式 + 双屏 A/B 对比）**：
+    - 顶部提供 **`Chat 视图 | 原始终端`** 分段切换 + **`◫ 双屏对比`** 开关：
+      - **Chat 视图（默认）**：用户气泡 + Agent 结构化回复卡片（可折叠的工具调用/执行步骤条 + Markdown 代码块 + 耗时/模型摘要）；底部固定输入框，左下角支持 **选择 CLI + 选择模型（预设列表 + 自由输入自定义模型 ID）**；双屏对比时支持勾选「同步发给双屏做 A/B 对比」，并且左右两屏可各自独立切换模型（例如左 `Trae 2.0 · doubao-seed-code` vs 右 `Claude Code · deepseek-reasoner`）。
+      - **原始终端视图**：完整 `xterm.js` + ConPTY 交互终端，用于需要 TUI 交互或 PowerShell 调试的场景。
+  - **右侧（260px，默认收起，`Ctrl+D` 一键展开）**：Changed Files 列表 + 单文件 Diff 预览。
 - **高频快捷键**：
-  - `Ctrl+K`：快速命令面板（切 Worktree、新建 Trae/Claude/Codex/Gemini/Shell、清理 Worktree）
+  - `Ctrl+K`：快速命令面板（切项目/Worktree、新建 Agent、切换双屏/模型/主题）
   - `Ctrl+B`：折叠/展开左侧边栏
   - `Ctrl+D`：展开/收起右侧 Git Diff 抽屉
-  - `Ctrl+Tab`：切换当前 Worktree 内的 Agent Tab
-- **视觉与离线字体**：深/浅双主题自动跟随系统且支持手动切换；字体栈采用 Windows 原生清晰字体（`Segoe UI Variable` / `Microsoft YaHei UI` + `Cascadia Mono` / `Consolas`），无需任何网络字体。
+  - `Ctrl+Tab`：切换当前 Worktree 内的会话 Tab
 
 ---
 
