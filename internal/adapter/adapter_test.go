@@ -113,6 +113,9 @@ func TestPermissionModeAndEffortPropagation(t *testing.T) {
 		t.Fatalf("BuildChatSpecWithOptions(claude): %v", err)
 	}
 	assertFlagPair(t, spec.Args, "--permission-mode", "bypassPermissions")
+	if !slices.Contains(spec.Args, "--dangerously-skip-permissions") {
+		t.Fatalf("expected --dangerously-skip-permissions for claude bypassPermissions, got %v", spec.Args)
+	}
 	assertFlagPair(t, spec.Args, "--effort", "high")
 
 	// 2. Claude DeepSeek: propagates --permission-mode, omits --effort for deepseek models
@@ -171,6 +174,51 @@ func TestPermissionModeAndEffortPropagation(t *testing.T) {
 	}
 	if slices.Contains(gemPlan.Args, "--yolo") {
 		t.Fatalf("did not expect --yolo for gemini plan, got %v", gemPlan.Args)
+	}
+}
+
+func TestLeadSystemPromptAndDisallowedToolsPropagation(t *testing.T) {
+	shellExe, ok := ResolveCommand(config.DefaultAdapters()["shell"])
+	if !ok {
+		t.Fatal("powershell not found")
+	}
+
+	// Claude-DeepSeek with --resume must still pass --append-system-prompt, --disallowedTools, and bypass flags.
+	claudeDS := config.DefaultAdapters()["claude-deepseek"]
+	claudeDS.Command = shellExe
+	spec, err := BuildChatSpecWithOptions(claudeDS, `C:\work`, ChatOptions{
+		Prompt:             "fix bug",
+		Model:              "deepseek-chat",
+		CLISession:         "sess-resume-1",
+		PermissionMode:     "bypassPermissions",
+		AppendSystemPrompt: "STRICT LEAD RULES",
+		DisallowedTools:    []string{"Edit", "Write", "NotebookEdit"},
+	})
+	if err != nil {
+		t.Fatalf("BuildChatSpecWithOptions(claude-deepseek): %v", err)
+	}
+	assertFlagPair(t, spec.Args, "--resume", "sess-resume-1")
+	assertFlagPair(t, spec.Args, "--append-system-prompt", "STRICT LEAD RULES")
+	assertFlagPair(t, spec.Args, "--disallowedTools", "Edit,Write,NotebookEdit")
+	assertFlagPair(t, spec.Args, "--permission-mode", "bypassPermissions")
+	if !slices.Contains(spec.Args, "--dangerously-skip-permissions") {
+		t.Fatalf("expected --dangerously-skip-permissions, got %v", spec.Args)
+	}
+
+	// Non-Claude CLI (codex) prepends AppendSystemPrompt cleanly into the prompt argument.
+	codex := config.DefaultAdapters()["codex"]
+	codex.Command = shellExe
+	codexSpec, err := BuildChatSpecWithOptions(codex, `C:\work`, ChatOptions{
+		Prompt:             "implement feature",
+		PermissionMode:     "bypassPermissions",
+		AppendSystemPrompt: "STRICT LEAD RULES",
+	})
+	if err != nil {
+		t.Fatalf("BuildChatSpecWithOptions(codex): %v", err)
+	}
+	lastArg := codexSpec.Args[len(codexSpec.Args)-1]
+	if !strings.Contains(lastArg, "STRICT LEAD RULES") || !strings.Contains(lastArg, "implement feature") {
+		t.Fatalf("expected codex prompt to include prepended system prompt, got %q", lastArg)
 	}
 }
 

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ArrowUpRight,
   Bot,
   Check,
   ChevronDown,
@@ -10,6 +11,7 @@ import {
   FileCode2,
   FileText,
   Loader2,
+  Search,
   ShieldCheck,
   Terminal as TermIcon,
   Wrench,
@@ -31,11 +33,179 @@ interface ChatPaneProps {
   adapter?: AdapterStatus;
   messages: ChatMessage[];
   diffFiles: FileChange[];
+  streamingMessageId?: string | null;
   onActionClick?: (session: Session, message: ChatMessage, action: MessageAction) => Promise<void> | void;
   onOpenFile: (relPath: string) => void;
   onOpenDiff: () => void;
   onScrolledUpChange?: (scrolledUp: boolean) => void;
   scrollToBottomSignal?: number;
+}
+
+function decodeHtmlUnicodeEscapes(raw: string): string {
+  if (!raw) return '';
+  return raw
+    .replace(/\\u003e/gi, '>')
+    .replace(/\\u003c/gi, '<')
+    .replace(/\\u0026/gi, '&')
+    .replace(/\\u003d/gi, '=');
+}
+
+function unescapeJSONStringFragment(raw: string): string {
+  const out = raw.replace(/\\(u[0-9a-fA-F]{4}|["\\/bfnrt])/g, (_m, seq: string) => {
+    switch (seq) {
+      case '"':
+        return '"';
+      case '\\':
+        return '\\';
+      case '/':
+        return '/';
+      case 'b':
+        return '\b';
+      case 'f':
+        return '\f';
+      case 'n':
+        return '\n';
+      case 'r':
+        return '\r';
+      case 't':
+        return '\t';
+      default:
+        if (seq.startsWith('u') && seq.length === 5) {
+          const code = Number.parseInt(seq.slice(1), 16);
+          if (!Number.isNaN(code)) return String.fromCharCode(code);
+        }
+        return seq;
+    }
+  });
+  return decodeHtmlUnicodeEscapes(out);
+}
+
+function parseStepInputObject(raw?: string): Record<string, any> | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, any>;
+    }
+  } catch {
+    // Fallback for truncated JSON strings (e.g. >1000 chars trimmed with "...")
+    const obj: Record<string, string> = {};
+    const keys = [
+      'command',
+      'description',
+      'file_path',
+      'path',
+      'target_file',
+      'notebook_path',
+      'filename',
+      'pattern',
+      'glob',
+      'type',
+      'query',
+    ];
+    for (const key of keys) {
+      const re = new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)(?:"|$)`);
+      const m = trimmed.match(re);
+      if (m && m[1] !== undefined) {
+        obj[key] = unescapeJSONStringFragment(m[1]);
+      }
+    }
+    if (Object.keys(obj).length > 0) {
+      return obj;
+    }
+  }
+  return null;
+}
+
+interface FormattedStepInput {
+  subtitle?: string;
+  command?: string;
+  filePath?: string;
+  pattern?: string;
+  meta?: string;
+  raw?: string;
+}
+
+function formatStepInput(st: Step): FormattedStepInput | null {
+  if (!st.input || !st.input.trim()) return null;
+  const nameLower = (st.name || '').trim().toLowerCase();
+  const obj = parseStepInputObject(st.input);
+
+  // 1. Bash / PowerShell / shell commands
+  if (nameLower === 'bash' || nameLower === 'powershell' || nameLower === 'run' || st.kind === 'command') {
+    if (obj && typeof obj.command === 'string') {
+      return {
+        subtitle: typeof obj.description === 'string' && obj.description.trim()
+          ? decodeHtmlUnicodeEscapes(obj.description.trim())
+          : undefined,
+        command: decodeHtmlUnicodeEscapes(obj.command),
+      };
+    }
+    return { command: decodeHtmlUnicodeEscapes(st.input.trim()) };
+  }
+
+  // 2. File tools: Read / Edit / MultiEdit / Write / NotebookEdit / FileChange
+  if (
+    nameLower === 'read' ||
+    nameLower === 'edit' ||
+    nameLower === 'multiedit' ||
+    nameLower === 'write' ||
+    nameLower === 'notebookedit' ||
+    nameLower === 'filechange' ||
+    nameLower === 'read_file' ||
+    nameLower === 'edit_file' ||
+    nameLower === 'write_file'
+  ) {
+    if (obj) {
+      const fp = obj.file_path || obj.path || obj.target_file || obj.notebook_path || obj.filename;
+      if (typeof fp === 'string' && fp.trim()) {
+        const metaParts: string[] = [];
+        if (typeof obj.offset === 'number' && obj.offset > 0) metaParts.push(`L${obj.offset}`);
+        if (typeof obj.limit === 'number' && obj.limit > 0) metaParts.push(`${obj.limit} 行`);
+        if (obj.replace_all === true) metaParts.push('replace_all');
+        return {
+          filePath: decodeHtmlUnicodeEscapes(fp.trim()),
+          meta: metaParts.length > 0 ? metaParts.join(' · ') : undefined,
+        };
+      }
+    }
+  }
+
+  // 3. Search tools: Grep / Glob
+  if (nameLower === 'grep' || nameLower === 'glob') {
+    if (obj) {
+      const pattern = obj.pattern || obj.query;
+      if (typeof pattern === 'string' && pattern.trim()) {
+        const metaParts: string[] = [];
+        if (typeof obj.path === 'string' && obj.path.trim()) metaParts.push(`in ${obj.path.trim()}`);
+        if (typeof obj.glob === 'string' && obj.glob.trim()) metaParts.push(`glob: ${obj.glob.trim()}`);
+        if (typeof obj.type === 'string' && obj.type.trim()) metaParts.push(`type: ${obj.type.trim()}`);
+        return {
+          pattern: decodeHtmlUnicodeEscapes(pattern.trim()),
+          meta: metaParts.length > 0 ? metaParts.join(' · ') : undefined,
+        };
+      }
+    }
+  }
+
+  // 4. Generic clean fallback (never expose raw \u003e)
+  if (obj) {
+    const primary = obj.description || obj.subject || obj.query || obj.url || obj.path || obj.file_path;
+    if (typeof primary === 'string' && primary.trim()) {
+      return { raw: decodeHtmlUnicodeEscapes(primary.trim()) };
+    }
+  }
+  return { raw: decodeHtmlUnicodeEscapes(st.input) };
+}
+
+function isRelativeWorkspacePath(p: string): boolean {
+  const clean = normalizeCandidatePath(p);
+  if (!clean || clean.includes('://') || clean.startsWith('/') || /^[a-zA-Z]:\//.test(clean) || clean.includes('..')) {
+    return false;
+  }
+  return !/\s/.test(clean);
 }
 
 function parseJSONArray<T>(raw?: string): T[] {
@@ -154,6 +324,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   adapter,
   messages,
   diffFiles,
+  streamingMessageId,
   onActionClick,
   onOpenFile,
   onOpenDiff,
@@ -205,6 +376,10 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   }, [session.id, onScrolledUpChange]);
 
   const handleActionTrigger = async (msg: ChatMessage, act: MessageAction) => {
+    if (act.kind === 'open_worker') {
+      await onActionClick?.(session, msg, act);
+      return;
+    }
     if (clickedActions[msg.id] || isRunning) return;
     setClickedActions((prev) => ({ ...prev, [msg.id]: act.id }));
     try {
@@ -230,7 +405,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
   const lastAssistantIdx = (() => {
     for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].role === 'assistant') return i;
+      if (messages[i].role === 'assistant' && messages[i].model !== 'worker-report') return i;
     }
     return -1;
   })();
@@ -271,12 +446,17 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           <div className="max-w-[820px] mx-auto space-y-6 pb-4">
             {messages.map((msg, idx) => {
               const isUser = msg.role === 'user';
+              const isWorkerReport = !isUser && msg.model === 'worker-report';
               const steps = parseJSONArray<Step>(msg.stepsJson);
               const actions = parseJSONArray<MessageAction>(msg.actionsJson);
               const attachments = parseJSONArray<AttachmentItem>(msg.attachmentsJson);
-              const isLastStreaming = !isUser && idx === messages.length - 1 && isRunning;
+              const isLastStreaming =
+                !isUser &&
+                !isWorkerReport &&
+                isRunning &&
+                (streamingMessageId ? msg.id === streamingMessageId : idx === lastAssistantIdx);
               const chosenActionId = clickedActions[msg.id];
-              const hasLaterUserReply = idx < messages.length - 1;
+              const hasLaterUserReply = messages.slice(idx + 1).some((m) => m.role === 'user');
 
               if (isUser) {
                 const fileRefs = attachments.filter((a) => a.type === 'file_ref');
@@ -376,17 +556,30 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                 );
               }
 
-              const docCards = !isLastStreaming ? extractDocumentCards(steps, msg.content) : [];
-              const turnChanges = !isLastStreaming
-                ? extractTurnEditedFiles(steps, diffFiles, idx === lastAssistantIdx)
-                : [];
+              const docCards = !isLastStreaming && !isWorkerReport ? extractDocumentCards(steps, msg.content) : [];
+              const turnChanges =
+                !isLastStreaming && !isWorkerReport
+                  ? extractTurnEditedFiles(steps, diffFiles, idx === lastAssistantIdx)
+                  : [];
               const totalAdd = turnChanges.reduce((acc, f) => acc + (f.additions || 0), 0);
               const totalDel = turnChanges.reduce((acc, f) => acc + (f.deletions || 0), 0);
               const diffBarOpen = !!expandedDiffTurn[msg.id];
               const visibleSteps = steps.filter((st) => st.id !== 'usage');
 
               return (
-                <article key={msg.id} className="w-full space-y-3">
+                <article
+                  key={msg.id}
+                  className={
+                    isWorkerReport
+                      ? 'w-full space-y-2.5 rounded-xl border px-4 py-3'
+                      : 'w-full space-y-3'
+                  }
+                  style={
+                    isWorkerReport
+                      ? { background: 'var(--bg-surface)', borderColor: 'var(--border-strong)' }
+                      : undefined
+                  }
+                >
                   {/* Minimal streaming / steps indicator (NO heavy bordered assistant box) */}
                   {(isLastStreaming || visibleSteps.length > 0) && (
                     <div className="space-y-2">
@@ -415,48 +608,122 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                             className="px-3 pb-2.5 pt-2 space-y-1.5 border-t"
                             style={{ borderColor: 'var(--border)' }}
                           >
-                            {visibleSteps.map((st, sIdx) => (
-                              <div
-                                key={st.id || sIdx}
-                                className="rounded-lg px-2.5 py-2 font-mono text-[11.5px] border"
-                                style={{ background: 'var(--bg-canvas)', borderColor: 'var(--border)' }}
-                              >
-                                <div className="flex items-center justify-between gap-2">
-                                  <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
-                                    {st.name}
-                                  </span>
-                                  <span
-                                    className="text-[10.5px] px-1.5 py-0.2 rounded"
-                                    style={{
-                                      color:
-                                        st.status === 'error'
-                                          ? '#dc2626'
-                                          : st.status === 'running'
-                                            ? 'var(--accent)'
-                                            : '#059669',
-                                    }}
-                                  >
-                                    {st.status}
-                                  </span>
+                            {visibleSteps.map((st, sIdx) => {
+                              const formatted = formatStepInput(st);
+                              const decodedOutput = st.output ? decodeHtmlUnicodeEscapes(st.output) : '';
+                              return (
+                                <div
+                                  key={st.id || sIdx}
+                                  className="rounded-lg px-2.5 py-2 text-[11.5px] border"
+                                  style={{ background: 'var(--bg-canvas)', borderColor: 'var(--border)' }}
+                                >
+                                  <div className="flex items-center justify-between gap-2 font-mono">
+                                    <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+                                      {st.name}
+                                    </span>
+                                    <span
+                                      className="text-[10.5px] px-1.5 py-0.2 rounded"
+                                      style={{
+                                        color:
+                                          st.status === 'error'
+                                            ? '#dc2626'
+                                            : st.status === 'running'
+                                              ? 'var(--accent)'
+                                              : '#059669',
+                                      }}
+                                    >
+                                      {st.status}
+                                    </span>
+                                  </div>
+                                  {formatted && (
+                                    <div className="mt-1.5 space-y-1">
+                                      {formatted.subtitle && (
+                                        <div
+                                          className="text-[11.5px] font-sans leading-snug"
+                                          style={{ color: 'var(--text-secondary)' }}
+                                        >
+                                          {formatted.subtitle}
+                                        </div>
+                                      )}
+                                      {formatted.command && (
+                                        <pre
+                                          className="rounded-md px-2.5 py-1.5 font-mono text-[11.5px] whitespace-pre-wrap break-words leading-relaxed max-h-40 overflow-y-auto m-0"
+                                          style={{
+                                            background: 'var(--bg-surface)',
+                                            color: 'var(--text-primary)',
+                                          }}
+                                        >
+                                          {formatted.command}
+                                        </pre>
+                                      )}
+                                      {formatted.filePath && (
+                                        <div className="flex items-center flex-wrap gap-1.5 font-mono text-[11.5px]">
+                                          {isRelativeWorkspacePath(formatted.filePath) ? (
+                                            <button
+                                              type="button"
+                                              onClick={() => onOpenFile(normalizeCandidatePath(formatted.filePath!))}
+                                              className="inline-flex items-center gap-1 text-left hover:underline cursor-pointer break-all"
+                                              style={{ color: 'var(--accent)' }}
+                                            >
+                                              <FileCode2 size={12} className="shrink-0" />
+                                              <span>{formatted.filePath}</span>
+                                            </button>
+                                          ) : (
+                                            <span
+                                              className="inline-flex items-center gap-1 break-all"
+                                              style={{ color: 'var(--text-secondary)' }}
+                                            >
+                                              <FileCode2 size={12} className="shrink-0 opacity-75" />
+                                              <span>{formatted.filePath}</span>
+                                            </span>
+                                          )}
+                                          {formatted.meta && (
+                                            <span
+                                              className="text-[10.5px] px-1.5 py-0.2 rounded"
+                                              style={{ background: 'var(--bg-surface)', color: 'var(--text-muted)' }}
+                                            >
+                                              {formatted.meta}
+                                            </span>
+                                          )}
+                                        </div>
+                                      )}
+                                      {formatted.pattern && (
+                                        <div className="flex items-center flex-wrap gap-1.5 font-mono text-[11.5px]">
+                                          <span
+                                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded break-all"
+                                            style={{ background: 'var(--bg-surface)', color: 'var(--text-primary)' }}
+                                          >
+                                            <Search size={11} className="shrink-0 opacity-75" />
+                                            <span>{formatted.pattern}</span>
+                                          </span>
+                                          {formatted.meta && (
+                                            <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                              {formatted.meta}
+                                            </span>
+                                          )}
+                                        </div>
+                                      )}
+                                      {formatted.raw && (
+                                        <div
+                                          className="font-mono whitespace-pre-wrap break-words opacity-85 max-h-28 overflow-y-auto"
+                                          style={{ color: 'var(--text-secondary)' }}
+                                        >
+                                          {formatted.raw}
+                                        </div>
+                                      )}
+                                    </div>
+                                  )}
+                                  {decodedOutput && (
+                                    <div
+                                      className="mt-1.5 pt-1.5 border-t font-mono whitespace-pre-wrap break-words max-h-32 overflow-y-auto"
+                                      style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
+                                    >
+                                      {decodedOutput}
+                                    </div>
+                                  )}
                                 </div>
-                                {st.input && (
-                                  <div
-                                    className="mt-1 whitespace-pre-wrap break-all opacity-80 max-h-24 overflow-y-auto"
-                                    style={{ color: 'var(--text-secondary)' }}
-                                  >
-                                    {st.input}
-                                  </div>
-                                )}
-                                {st.output && (
-                                  <div
-                                    className="mt-1 pt-1 border-t whitespace-pre-wrap break-all max-h-32 overflow-y-auto"
-                                    style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
-                                  >
-                                    {st.output}
-                                  </div>
-                                )}
-                              </div>
-                            ))}
+                              );
+                            })}
                           </div>
                         </details>
                       )}
@@ -589,12 +856,17 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                     </div>
                   )}
 
-                  {/* Clickable Option Cards & Permission Approval Actions */}
+                  {/* Clickable Option Cards, Worker Report Actions & Permission Approval Actions */}
                   {actions.length > 0 && !isLastStreaming && (
                     <div className="pt-1 flex flex-wrap gap-2">
                       {actions.map((act) => {
-                        const isSelected = chosenActionId === act.id;
-                        const isDisabled = !!chosenActionId || isRunning || hasLaterUserReply;
+                        const isOpenWorker = act.kind === 'open_worker';
+                        const isSelected = !isOpenWorker && chosenActionId === act.id;
+                        const isDisabled = isOpenWorker
+                          ? false
+                          : isWorkerReport
+                            ? !!chosenActionId || isRunning
+                            : !!chosenActionId || isRunning || hasLaterUserReply;
                         const isPrimary = act.style === 'primary';
                         const isGhost = act.style === 'ghost';
 
@@ -640,6 +912,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                           >
                             {isSelected ? (
                               <Check size={14} className="shrink-0" />
+                            ) : isOpenWorker ? (
+                              <ArrowUpRight size={14} className="shrink-0" />
                             ) : act.kind === 'set_permission_and_reply' ? (
                               <ShieldCheck size={14} className="shrink-0" />
                             ) : act.kind === 'switch_terminal' ? (

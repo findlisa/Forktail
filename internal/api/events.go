@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"sync"
 	"sync/atomic"
@@ -47,13 +48,16 @@ func (h *EventHub) Subscribe() (<-chan []byte, func()) {
 
 // Publish serializes and sends an event to all subscribers without blocking.
 func (h *EventHub) Publish(eventType string, payload any) {
-	data, err := json.Marshal(EventMessage{
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(EventMessage{
 		Type:    eventType,
 		Payload: payload,
-	})
-	if err != nil {
+	}); err != nil {
 		return
 	}
+	data := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
 
 	h.mu.RLock()
 	defer h.mu.RUnlock()

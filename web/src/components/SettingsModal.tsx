@@ -1,6 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import { Copy, Eye, EyeOff, Plus, Save, Trash2, X } from 'lucide-react';
-import type { AdapterConfig, AdapterStatus, ConfigResponse, CoveConfig, ThemeMode, ViewMode } from '../types';
+import type {
+  AdapterConfig,
+  AdapterStatus,
+  ConfigResponse,
+  CoveConfig,
+  PermissionMode,
+  ThemeMode,
+  ViewMode,
+} from '../types';
 
 interface SettingsModalProps {
   configRes: ConfigResponse;
@@ -32,6 +40,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   // General form state
   const [viewMode, setViewMode] = useState<ViewMode>(configRes.config.defaultViewMode);
+  const [defaultPermissionMode, setDefaultPermissionMode] = useState<PermissionMode>(
+    configRes.config.defaultPermissionMode || 'bypassPermissions',
+  );
+  const [leadStrictOrchestration, setLeadStrictOrchestration] = useState<boolean>(
+    configRes.config.leadStrictOrchestration ?? true,
+  );
   const [theme, setTheme] = useState<ThemeMode>(configRes.config.theme);
   const [gitPath, setGitPath] = useState(configRes.config.gitPath);
   const [workspacesDir, setWorkspacesDir] = useState(configRes.config.workspacesDir);
@@ -86,6 +100,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       await onSaveConfig({
         ...configRes.config,
         defaultViewMode: viewMode,
+        defaultPermissionMode,
+        leadStrictOrchestration,
         theme,
         gitPath: gitPath.trim(),
         workspacesDir: workspacesDir.trim() || './data/workspaces',
@@ -306,6 +322,62 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </div>
                     </button>
                   ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+              <div>
+                <label className="block text-[12.5px] font-semibold mb-1.5">默认权限模式（新建会话与子 Worker）</label>
+                <div className="grid grid-cols-2 gap-2">
+                  {(
+                    [
+                      { value: 'bypassPermissions', label: '全部放行含 Bash', desc: '推荐：自动执行构建与测试命令' },
+                      { value: 'acceptEdits', label: '允许改文件', desc: '放行编辑，拦截未授权命令' },
+                      { value: 'default', label: '默认询问', desc: '遵循 CLI 默认确认策略' },
+                      { value: 'plan', label: '只读规划', desc: '仅分析代码，不修改不执行' },
+                    ] as { value: PermissionMode; label: string; desc: string }[]
+                  ).map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => setDefaultPermissionMode(opt.value)}
+                      className="px-2.5 py-2 rounded-lg border text-left cursor-pointer transition-colors"
+                      style={{
+                        background: defaultPermissionMode === opt.value ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                        borderColor: defaultPermissionMode === opt.value ? 'var(--accent)' : 'var(--border)',
+                      }}
+                    >
+                      <div className="text-[12.5px] font-semibold">{opt.label}</div>
+                      <div className="text-[10.5px] mt-0.5 leading-snug" style={{ color: 'var(--text-muted)' }}>
+                        {opt.desc}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[12.5px] font-semibold mb-1.5">主控 Agent 编排护栏</label>
+                <div
+                  className="p-3 rounded-lg border space-y-2"
+                  style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
+                >
+                  <label className="inline-flex items-start gap-2.5 cursor-pointer text-[13px]">
+                    <input
+                      type="checkbox"
+                      checked={leadStrictOrchestration}
+                      onChange={(e) => setLeadStrictOrchestration(e.target.checked)}
+                      className="w-4 h-4 mt-0.5 accent-[var(--accent)] shrink-0"
+                    />
+                    <span>
+                      <span className="font-semibold block">启用主控严格编排模式 (Lead Strict Orchestration)</span>
+                      <span className="text-[11.5px] block mt-0.5 leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                        开启后，项目主控 Agent 将物理禁用 Edit / Write / NotebookEdit 工具，强制通过隔离 Git Worktree 子
+                        Worker 执行代码改动，保护主仓库干净且不阻塞继续对话。
+                      </span>
+                    </span>
+                  </label>
                 </div>
               </div>
             </div>

@@ -26,6 +26,8 @@ export interface CoveConfig {
   gitPath: string;
   workspacesDir: string;
   defaultViewMode: ViewMode;
+  defaultPermissionMode: PermissionMode;
+  leadStrictOrchestration: boolean;
   theme: ThemeMode;
   adapters: Record<string, AdapterConfig>;
 }
@@ -115,9 +117,11 @@ export interface MessageAction {
   label: string;
   description?: string;
   style: 'primary' | 'secondary' | 'ghost' | string;
-  kind: 'set_permission_and_reply' | 'reply' | 'switch_terminal' | string;
+  kind: 'set_permission_and_reply' | 'reply' | 'switch_terminal' | 'open_worker' | string;
   permissionMode?: PermissionMode;
   replyText?: string;
+  workerSessionId?: string;
+  worktreeId?: string;
 }
 
 export interface AttachmentItem {

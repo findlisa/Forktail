@@ -192,7 +192,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   const contextRef = useRef<HTMLDivElement>(null);
   const customInputRef = useRef<HTMLInputElement>(null);
 
-  const permMode: PermissionMode = session.permissionMode || 'acceptEdits';
+  const permMode: PermissionMode = session.permissionMode || 'bypassPermissions';
   const effort: EffortLevel = session.effort || 'medium';
   const effortLabel = effort === 'low' ? 'Low' : effort === 'high' ? 'High' : 'Medium';
   const isLead = session.role === 'lead';

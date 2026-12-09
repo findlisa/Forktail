@@ -30,11 +30,13 @@ type CommandSpec struct {
 
 // ChatOptions configures one structured Chat turn invocation.
 type ChatOptions struct {
-	Prompt         string
-	Model          string
-	CLISession     string
-	PermissionMode string // plan | default | acceptEdits | bypassPermissions
-	Effort         string // low | medium | high
+	Prompt             string
+	Model              string
+	CLISession         string
+	PermissionMode     string   // plan | default | acceptEdits | bypassPermissions
+	Effort             string   // low | medium | high
+	AppendSystemPrompt string   // Appended to Claude system prompt on every turn; prepended for non-Claude CLIs
+	DisallowedTools    []string // Claude CLI --disallowedTools list (e.g. Edit,Write,NotebookEdit)
 }
 
 // InteractiveOptions configures an interactive ConPTY session invocation.
@@ -44,13 +46,13 @@ type InteractiveOptions struct {
 	Effort         string
 }
 
-// NormalizePermissionMode validates and defaults permission mode to "acceptEdits".
+// NormalizePermissionMode validates and defaults permission mode to "bypassPermissions".
 func NormalizePermissionMode(mode string) string {
 	switch strings.TrimSpace(mode) {
 	case "plan", "default", "acceptEdits", "bypassPermissions":
 		return strings.TrimSpace(mode)
 	default:
-		return "acceptEdits"
+		return "bypassPermissions"
 	}
 }
 
@@ -290,6 +292,9 @@ func BuildInteractiveSpecWithOptions(ad config.AdapterConfig, cwd string, opts I
 		if opts.PermissionMode != "" && !containsArg(args, "--permission-mode") {
 			args = append(args, "--permission-mode", perm)
 		}
+		if opts.PermissionMode != "" && perm == "bypassPermissions" && !containsArg(args, "--dangerously-skip-permissions") {
+			args = append(args, "--dangerously-skip-permissions")
+		}
 		if opts.Effort != "" && !containsArg(args, "--effort") {
 			args = append(args, "--effort", effort)
 		}
@@ -300,6 +305,9 @@ func BuildInteractiveSpecWithOptions(ad config.AdapterConfig, cwd string, opts I
 		}
 		if opts.PermissionMode != "" && !containsArg(args, "--permission-mode") {
 			args = append(args, "--permission-mode", perm)
+		}
+		if opts.PermissionMode != "" && perm == "bypassPermissions" && !containsArg(args, "--dangerously-skip-permissions") {
+			args = append(args, "--dangerously-skip-permissions")
 		}
 		if opts.Effort != "" && supportsClaudeEffort(kind, model) && !containsArg(args, "--effort") {
 			args = append(args, "--effort", effort)
@@ -339,13 +347,13 @@ func BuildChatSpec(ad config.AdapterConfig, cwd, prompt, model, cliSession strin
 		Prompt:         prompt,
 		Model:          model,
 		CLISession:     cliSession,
-		PermissionMode: "acceptEdits",
+		PermissionMode: "bypassPermissions",
 		Effort:         "medium",
 	})
 }
 
 // BuildChatSpecWithOptions builds the command spec for one structured Chat turn with full
-// permission mode and effort propagation.
+// permission mode, effort, system prompt, and tool-guardrail propagation.
 func BuildChatSpecWithOptions(ad config.AdapterConfig, cwd string, opts ChatOptions) (CommandSpec, error) {
 	exe, ok := ResolveCommand(ad)
 	if !ok {
@@ -357,8 +365,16 @@ func BuildChatSpecWithOptions(ad config.AdapterConfig, cwd string, opts ChatOpti
 	cliSession := strings.TrimSpace(opts.CLISession)
 	perm := NormalizePermissionMode(opts.PermissionMode)
 	effort := NormalizeEffort(opts.Effort)
+	sysPrompt := strings.TrimSpace(opts.AppendSystemPrompt)
+	disallowed := cleanToolList(opts.DisallowedTools)
 	extraEnv := map[string]string{}
 	var args []string
+
+	// For non-Claude CLIs (except raw shell), prepend system prompt cleanly to the prompt.
+	effectivePrompt := prompt
+	if sysPrompt != "" && kind != "claude" && kind != "claude-deepseek" && kind != "shell" {
+		effectivePrompt = "[System Instructions]\n" + sysPrompt + "\n\n[User Request]\n" + prompt
+	}
 
 	switch kind {
 	case "claude":
@@ -370,10 +386,23 @@ func BuildChatSpecWithOptions(ad config.AdapterConfig, cwd string, opts ChatOpti
 			args = append(args, "--model", model)
 		}
 		args = append(args, "--permission-mode", perm)
+		if perm == "bypassPermissions" {
+			args = append(args, "--dangerously-skip-permissions")
+		}
+		if sysPrompt != "" {
+			args = append(args, "--append-system-prompt", sysPrompt)
+		}
+		if len(disallowed) > 0 {
+			args = append(args, "--disallowedTools", strings.Join(disallowed, ","))
+		}
 		if supportsClaudeEffort(kind, model) {
 			args = append(args, "--effort", effort)
 		}
-		args = append(args, filterExtraArgs(ad.DefaultArgs, []string{"-p", "--output-format", "--verbose", "--resume", "--model", "--permission-mode", "--effort"})...)
+		args = append(args, filterExtraArgs(ad.DefaultArgs, []string{
+			"-p", "--output-format", "--verbose", "--resume", "--model",
+			"--permission-mode", "--dangerously-skip-permissions",
+			"--append-system-prompt", "--disallowedTools", "--disallowed-tools", "--effort",
+		})...)
 	case "claude-deepseek":
 		args = append(args, "-p", prompt, "--output-format", "stream-json", "--verbose")
 		if cliSession != "" {
@@ -384,12 +413,25 @@ func BuildChatSpecWithOptions(ad config.AdapterConfig, cwd string, opts ChatOpti
 			extraEnv["ANTHROPIC_SMALL_FAST_MODEL"] = model
 		}
 		args = append(args, "--permission-mode", perm)
+		if perm == "bypassPermissions" {
+			args = append(args, "--dangerously-skip-permissions")
+		}
+		if sysPrompt != "" {
+			args = append(args, "--append-system-prompt", sysPrompt)
+		}
+		if len(disallowed) > 0 {
+			args = append(args, "--disallowedTools", strings.Join(disallowed, ","))
+		}
 		if supportsClaudeEffort(kind, model) {
 			args = append(args, "--effort", effort)
 		}
-		args = append(args, filterExtraArgs(ad.DefaultArgs, []string{"-p", "--output-format", "--verbose", "--resume", "--permission-mode", "--effort"})...)
+		args = append(args, filterExtraArgs(ad.DefaultArgs, []string{
+			"-p", "--output-format", "--verbose", "--resume",
+			"--permission-mode", "--dangerously-skip-permissions",
+			"--append-system-prompt", "--disallowedTools", "--disallowed-tools", "--effort",
+		})...)
 	case "trae":
-		args = append(args, "run", prompt)
+		args = append(args, "run", effectivePrompt)
 		if cwd != "" {
 			args = append(args, "--working-dir", cwd)
 		}
@@ -409,9 +451,9 @@ func BuildChatSpecWithOptions(ad config.AdapterConfig, cwd string, opts ChatOpti
 		}
 		args = appendCodexPermissionArgs(args, perm)
 		args = append(args, filterExtraArgs(ad.DefaultArgs, []string{"exec", "--json", "--model", "--sandbox", "--full-auto"})...)
-		args = append(args, prompt)
+		args = append(args, effectivePrompt)
 	case "gemini":
-		args = append(args, "-p", prompt, "--output-format", "stream-json")
+		args = append(args, "-p", effectivePrompt, "--output-format", "stream-json")
 		if model != "" {
 			args = append(args, "--model", model)
 		}
@@ -426,7 +468,7 @@ func BuildChatSpecWithOptions(ad config.AdapterConfig, cwd string, opts ChatOpti
 		if model != "" && !containsArg(args, "--model") {
 			args = append(args, "--model", model)
 		}
-		args = append(args, prompt)
+		args = append(args, effectivePrompt)
 	}
 
 	return CommandSpec{
@@ -436,6 +478,24 @@ func BuildChatSpecWithOptions(ad config.AdapterConfig, cwd string, opts ChatOpti
 		Cwd:        cwd,
 		Kind:       kind,
 	}, nil
+}
+
+func cleanToolList(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	seen := make(map[string]bool, len(in))
+	for _, item := range in {
+		for _, part := range strings.Split(item, ",") {
+			t := strings.TrimSpace(part)
+			if t != "" && !seen[t] {
+				seen[t] = true
+				out = append(out, t)
+			}
+		}
+	}
+	return out
 }
 
 func supportsClaudeEffort(kind, model string) bool {
@@ -483,6 +543,7 @@ func filterExtraArgs(args []string, skipFlags []string) []string {
 	valueFlags := map[string]bool{
 		"-p": true, "--output-format": true, "--resume": true, "--model": true,
 		"--permission-mode": true, "--effort": true, "--sandbox": true,
+		"--append-system-prompt": true, "--disallowedTools": true, "--disallowed-tools": true,
 	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]

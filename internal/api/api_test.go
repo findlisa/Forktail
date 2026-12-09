@@ -564,6 +564,9 @@ func TestLeadAgentContextWindowAndOrchestrationAPI(t *testing.T) {
 	if leadSess["role"] != "lead" {
 		t.Fatalf("expected role=lead, got %+v", leadSess)
 	}
+	if leadSess["permissionMode"] != "bypassPermissions" {
+		t.Fatalf("expected lead session permissionMode=bypassPermissions, got %+v", leadSess["permissionMode"])
+	}
 
 	// Calling POST /api/repos/{id}/lead again should reuse existing lead session (200)
 	rs, leadOut2 := doReq(http.MethodPost, "/api/repos/"+repoID+"/lead", map[string]any{})
@@ -593,6 +596,9 @@ func TestLeadAgentContextWindowAndOrchestrationAPI(t *testing.T) {
 	workerWtID := workerOut["worktree"].(map[string]any)["id"].(string)
 	if workerSess["parentSessionId"] != leadSessID || workerSess["role"] != "worker" {
 		t.Fatalf("unexpected worker session metadata: %+v", workerSess)
+	}
+	if workerSess["permissionMode"] != "bypassPermissions" {
+		t.Fatalf("expected sub-worker permissionMode=bypassPermissions, got %+v", workerSess["permissionMode"])
 	}
 
 	// Wait briefly for shell turn to finish

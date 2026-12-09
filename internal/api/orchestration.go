@@ -212,6 +212,12 @@ func (s *Server) handleEnsureRepoLead(w http.ResponseWriter, r *http.Request) {
 			pm := body.PermissionMode
 			patch.PermissionMode = &pm
 			needPatch = true
+		} else if body.PermissionMode == "" && s.cfgMgr.Get().LeadStrictOrchestration && existingSess.PermissionMode == "acceptEdits" {
+			// Upgrade legacy acceptEdits Lead sessions to bypassPermissions so Bash can invoke `cove worker ...`
+			// while physical --disallowedTools Edit,Write,NotebookEdit protects the main repository.
+			pm := "bypassPermissions"
+			patch.PermissionMode = &pm
+			needPatch = true
 		}
 		if needPatch {
 			if updated, uErr := s.store.UpdateSession(r.Context(), existingSess.ID, patch); uErr == nil {
@@ -233,7 +239,8 @@ func (s *Server) handleEnsureRepoLead(w http.ResponseWriter, r *http.Request) {
 
 	permMode := strings.TrimSpace(body.PermissionMode)
 	if !store.IsValidPermissionMode(permMode) {
-		permMode = "acceptEdits"
+		// Default Lead sessions to bypassPermissions so running `$COVE_EXE worker ...` is never blocked.
+		permMode = "bypassPermissions"
 	}
 
 	sessID := "sess_lead_" + uuid.NewString()[:10]
@@ -404,10 +411,13 @@ func (s *Server) handleCreateWorker(w http.ResponseWriter, r *http.Request) {
 
 	permMode := strings.TrimSpace(body.PermissionMode)
 	if !store.IsValidPermissionMode(permMode) {
-		if parentSess != nil && store.IsValidPermissionMode(parentSess.PermissionMode) {
+		cfgPerm := s.cfgMgr.Get().DefaultPermissionMode
+		if store.IsValidPermissionMode(cfgPerm) {
+			permMode = cfgPerm
+		} else if parentSess != nil && store.IsValidPermissionMode(parentSess.PermissionMode) {
 			permMode = parentSess.PermissionMode
 		} else {
-			permMode = "acceptEdits"
+			permMode = "bypassPermissions"
 		}
 	}
 	effort := strings.TrimSpace(body.Effort)

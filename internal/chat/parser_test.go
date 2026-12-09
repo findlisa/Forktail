@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"cove/internal/adapter"
 	"cove/internal/config"
 	"cove/internal/store"
 )
@@ -256,5 +259,304 @@ func TestRunnerCharFallbackContextTokensAndPersistence(t *testing.T) {
 	}
 	if !u.Estimated || u.ContextFootprint() <= 0 {
 		t.Fatalf("expected estimated usage on assistant message, got %+v", u)
+	}
+}
+
+func TestStepInputMarshalingDoesNotEscapeHTML(t *testing.T) {
+	p := NewStreamParser("claude")
+	line := `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu_bash","name":"Bash","input":{"command":"echo hi > out.txt && cat < out.txt","description":"Write & read file"}}]}}`
+	r := p.ParseLine(line)
+	if r.StepUpsert == nil {
+		t.Fatalf("expected Bash step")
+	}
+	in := r.StepUpsert.Input
+	if strings.Contains(in, `\u003e`) || strings.Contains(in, `\u003c`) || strings.Contains(in, `\u0026`) {
+		t.Fatalf("step input must not HTML-escape >, <, &: %s", in)
+	}
+	if !strings.Contains(in, "echo hi > out.txt && cat < out.txt") {
+		t.Fatalf("expected raw shell redirect/ampersand in step input, got %s", in)
+	}
+
+	stepsBytes, err := MarshalJSONNoEscape([]Step{*r.StepUpsert})
+	if err != nil {
+		t.Fatalf("MarshalJSONNoEscape: %v", err)
+	}
+	stepsJSON := string(stepsBytes)
+	if strings.Contains(stepsJSON, `\u003e`) || strings.Contains(stepsJSON, `\u003c`) || strings.Contains(stepsJSON, `\u0026`) {
+		t.Fatalf("stepsJSON must not HTML-escape >, <, &: %s", stepsJSON)
+	}
+}
+
+func TestLeadBuildTurnSpecOrchestrationGuardrailsAndEnv(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "cove.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	shellExe, ok := adapter.ResolveCommand(config.DefaultAdapters()["shell"])
+	if !ok {
+		t.Fatal("powershell not found")
+	}
+
+	claudeDS := config.DefaultAdapters()["claude-deepseek"]
+	claudeDS.Command = shellExe
+
+	fakeExeDir := filepath.Join(tmp, "bin")
+	fakeExe := filepath.Join(fakeExeDir, "cove.exe")
+
+	cfg := config.DefaultConfig()
+	cfg.LeadStrictOrchestration = true
+
+	runner := NewRunner(st, nil)
+	runner.SetServerRuntime("http://127.0.0.1:45678", "tok_secret_99", fakeExe)
+	runner.SetConfigProvider(func() config.Config { return cfg })
+
+	wt := store.Worktree{ID: "wt_lead_1", RepoID: "repo_abc", Name: "主控 Agent", Branch: "main", Path: tmp, IsLead: true}
+	leadSess := store.Session{
+		ID:             "sess_lead_1",
+		WorktreeID:     wt.ID,
+		AdapterID:      "claude-deepseek",
+		Role:           "lead",
+		Model:          "deepseek-chat",
+		PermissionMode: "acceptEdits", // legacy session should upgrade under strict Lead mode
+		CLISession:     "cli-resume-42",
+	}
+
+	prep, err := runner.BuildTurnSpec(leadSess, wt, claudeDS, SendOptions{Prompt: "重构登录模块"})
+	if err != nil {
+		t.Fatalf("BuildTurnSpec: %v", err)
+	}
+
+	assertArgPair := func(args []string, flag string) string {
+		t.Helper()
+		for i := 0; i < len(args)-1; i++ {
+			if args[i] == flag {
+				return args[i+1]
+			}
+		}
+		t.Fatalf("flag %s not found in args: %v", flag, args)
+		return ""
+	}
+
+	// Must pass --append-system-prompt even on --resume turns, with strict non-blocking rules.
+	assertArgPair(prep.Spec.Args, "--resume")
+	sysPrompt := assertArgPair(prep.Spec.Args, "--append-system-prompt")
+	if !strings.Contains(sysPrompt, "worker start") || !strings.Contains(sysPrompt, "NEVER poll") {
+		t.Fatalf("unexpected Lead system prompt: %s", sysPrompt)
+	}
+
+	// Must physically disallow Edit,Write,NotebookEdit and allow Bash via bypassPermissions.
+	if got := assertArgPair(prep.Spec.Args, "--disallowedTools"); got != "Edit,Write,NotebookEdit" {
+		t.Fatalf("--disallowedTools = %q, want Edit,Write,NotebookEdit", got)
+	}
+	if got := assertArgPair(prep.Spec.Args, "--permission-mode"); got != "bypassPermissions" {
+		t.Fatalf("--permission-mode = %q, want bypassPermissions", got)
+	}
+	if !slices.Contains(prep.Spec.Args, "--dangerously-skip-permissions") {
+		t.Fatalf("expected --dangerously-skip-permissions in Lead args: %v", prep.Spec.Args)
+	}
+
+	// Child env must include COVE_* vars and have exe directory prepended to PATH.
+	envCheck := map[string]string{
+		"COVE_EXE":               fakeExe,
+		"COVE_URL":               "http://127.0.0.1:45678",
+		"COVE_TOKEN":             "tok_secret_99",
+		"COVE_REPO_ID":           "repo_abc",
+		"COVE_PARENT_SESSION_ID": "sess_lead_1",
+	}
+	for k, want := range envCheck {
+		if got := findEnvValueCaseInsensitive(prep.Spec.Env, k); got != want {
+			t.Fatalf("env %s = %q, want %q", k, got, want)
+		}
+	}
+	pathVal := findEnvValueCaseInsensitive(prep.Spec.Env, "PATH")
+	if !strings.Contains(strings.ToLower(pathVal), strings.ToLower(fakeExeDir)) {
+		t.Fatalf("expected %s to be on child PATH, got %q", fakeExeDir, pathVal)
+	}
+
+	// When leadStrictOrchestration is disabled, --disallowedTools should not be passed.
+	cfg.LeadStrictOrchestration = false
+	prepRelaxed, err := runner.BuildTurnSpec(leadSess, wt, claudeDS, SendOptions{Prompt: "quick check"})
+	if err != nil {
+		t.Fatalf("BuildTurnSpec relaxed: %v", err)
+	}
+	if slices.Contains(prepRelaxed.Spec.Args, "--disallowedTools") {
+		t.Fatalf("did not expect --disallowedTools when leadStrictOrchestration=false: %v", prepRelaxed.Spec.Args)
+	}
+	assertArgPair(prepRelaxed.Spec.Args, "--append-system-prompt")
+}
+
+func TestSubWorkerCompletionCallbackAndConcurrentLeadTurn(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "cove.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	repo := store.Repo{ID: "repo_1", Name: "demo", RootPath: tmp, DefaultBranch: "main"}
+	_ = st.CreateRepo(ctx, repo)
+	leadWt := store.Worktree{ID: "wt_lead", RepoID: "repo_1", Name: "主控 Agent", Branch: "main", Path: tmp, IsLead: true}
+	workerWt := store.Worktree{ID: "wt_worker", RepoID: "repo_1", Name: "fix-auth", Branch: "cove/fix-auth", Path: filepath.Join(tmp, "wt_worker")}
+	_ = st.CreateWorktree(ctx, leadWt)
+	_ = st.CreateWorktree(ctx, workerWt)
+
+	leadSess := store.Session{
+		ID:         "sess_lead",
+		WorktreeID: leadWt.ID,
+		AdapterID:  "shell",
+		Title:      "主控 Agent",
+		Status:     "idle",
+		Mode:       "chat",
+		Role:       "lead",
+		LogPath:    filepath.Join(tmp, "lead.log"),
+	}
+	workerSess := store.Session{
+		ID:              "sess_worker",
+		WorktreeID:      workerWt.ID,
+		AdapterID:       "shell",
+		Title:           "fix-auth",
+		Status:          "idle",
+		Mode:            "chat",
+		Role:            "worker",
+		ParentSessionID: leadSess.ID,
+		LogPath:         filepath.Join(tmp, "worker.log"),
+	}
+	_ = st.CreateSession(ctx, leadSess)
+	_ = st.CreateSession(ctx, workerSess)
+
+	var (
+		mu              sync.Mutex
+		workerCompleted map[string]any
+		leadDoneCh      = make(chan struct{})
+		workerDoneCh    = make(chan struct{})
+		workerRunningCh = make(chan struct{})
+	)
+
+	runner := NewRunner(st, func(ev string, payload any) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch ev {
+		case "session.status":
+			if m, ok := payload.(map[string]any); ok && m["sessionId"] == workerSess.ID && m["status"] == "running" {
+				select {
+				case <-workerRunningCh:
+				default:
+					close(workerRunningCh)
+				}
+			}
+		case "chat.done":
+			if m, ok := payload.(map[string]any); ok && m["sessionId"] == leadSess.ID {
+				select {
+				case <-leadDoneCh:
+				default:
+					close(leadDoneCh)
+				}
+			}
+		case "worker.completed":
+			if m, ok := payload.(map[string]any); ok && m["sessionId"] == workerSess.ID {
+				workerCompleted = m
+				select {
+				case <-workerDoneCh:
+				default:
+					close(workerDoneCh)
+				}
+			}
+		}
+	})
+	defer runner.CloseAll()
+
+	runner.SetDiffStatsProvider(func(_ context.Context, _ string) (int, int, int) {
+		return 2, 42, 7
+	})
+
+	shellAd := config.DefaultAdapters()["shell"]
+
+	// 1. Start a slower sub-worker turn running in the background.
+	// Use tmp as Cwd since workerWt.Path doesn't exist on disk in this unit test.
+	workerWtForRun := workerWt
+	workerWtForRun.Path = tmp
+	if _, err := runner.SendTurn(ctx, workerSess, workerWtForRun, shellAd, SendOptions{
+		Prompt: "Start-Sleep -Seconds 2; Write-Output 'SUBWORKER_COMPLETE_MARKER'",
+	}); err != nil {
+		t.Fatalf("SendTurn worker: %v", err)
+	}
+
+	// Wait until child worker is actively running.
+	select {
+	case <-workerRunningCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for sub-worker to start running")
+	}
+
+	// 2. Execute a Lead turn concurrently while the child worker is still running.
+	if _, err := runner.SendTurn(ctx, leadSess, leadWt, shellAd, SendOptions{
+		Prompt: "Write-Output 'LEAD_CONCURRENT_REPLY'",
+	}); err != nil {
+		t.Fatalf("SendTurn lead while worker running: %v", err)
+	}
+
+	// Lead turn must complete while worker is running (non-blocking per-session execution).
+	select {
+	case <-leadDoneCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Lead turn was blocked while child worker was running")
+	}
+
+	// 3. Wait for sub-worker to finish and emit worker.completed.
+	select {
+	case <-workerDoneCh:
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for worker.completed event")
+	}
+
+	mu.Lock()
+	ev := workerCompleted
+	mu.Unlock()
+	if ev == nil {
+		t.Fatal("expected worker.completed payload")
+	}
+	if ev["parentSessionId"] != leadSess.ID || ev["branch"] != "cove/fix-auth" || ev["outcome"] != "succeeded" {
+		t.Fatalf("unexpected worker.completed payload: %+v", ev)
+	}
+	if ev["changedFiles"] != 2 || ev["additions"] != 42 || ev["deletions"] != 7 {
+		t.Fatalf("unexpected diff stats in worker.completed: %+v", ev)
+	}
+	if summary, _ := ev["latestSummary"].(string); !strings.Contains(summary, "SUBWORKER_COMPLETE_MARKER") {
+		t.Fatalf("expected worker summary to contain marker, got %q", summary)
+	}
+
+	// 4. Verify Lead session has both its own concurrent turn AND the structured worker completion card.
+	leadMsgs, err := st.ListMessages(ctx, leadSess.ID)
+	if err != nil {
+		t.Fatalf("ListMessages lead: %v", err)
+	}
+	var sawLeadReply, sawWorkerReport bool
+	for _, m := range leadMsgs {
+		if strings.Contains(m.Content, "LEAD_CONCURRENT_REPLY") {
+			sawLeadReply = true
+		}
+		if m.Model == "worker-report" {
+			sawWorkerReport = true
+			if !strings.Contains(m.Content, "cove/fix-auth") || !strings.Contains(m.Content, "SUBWORKER_COMPLETE_MARKER") {
+				t.Fatalf("unexpected worker-report content: %s", m.Content)
+			}
+			var acts []Action
+			if err := json.Unmarshal([]byte(m.ActionsJSON), &acts); err != nil || len(acts) != 2 {
+				t.Fatalf("expected 2 actions on worker-report, got err=%v raw=%s", err, m.ActionsJSON)
+			}
+			if acts[0].Kind != "reply" || acts[1].Kind != "open_worker" || acts[1].WorkerSessionID != workerSess.ID {
+				t.Fatalf("unexpected worker-report actions: %+v", acts)
+			}
+		}
+	}
+	if !sawLeadReply {
+		t.Fatalf("expected concurrent Lead reply in messages: %+v", leadMsgs)
+	}
+	if !sawWorkerReport {
+		t.Fatalf("expected worker-report message on parent Lead session: %+v", leadMsgs)
 	}
 }

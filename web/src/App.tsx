@@ -61,6 +61,7 @@ export const App: React.FC = () => {
   const [worktrees, setWorktrees] = useState<Worktree[]>([]);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [messagesBySession, setMessagesBySession] = useState<Record<string, ChatMessage[]>>({});
+  const [streamingMsgBySession, setStreamingMsgBySession] = useState<Record<string, string>>({});
 
   // UI state
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -94,6 +95,10 @@ export const App: React.FC = () => {
   const [toast, setToast] = useState<string | null>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const activeRepoIdRef = useRef<string | null>(null);
+  const activeSessionRoleRef = useRef<string | undefined>(undefined);
+  const refreshLeadWorkersRef = useRef<(repoId?: string | null) => Promise<void>>(async () => {});
+  const showToastRef = useRef<(msg: string) => void>(() => {});
 
   const theme: ThemeMode = configRes?.config.theme ?? 'light';
   const viewMode: ViewMode = configRes?.config.defaultViewMode ?? 'chat';
@@ -102,6 +107,7 @@ export const App: React.FC = () => {
     setToast(msg);
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3400);
   }, []);
+  showToastRef.current = showToast;
 
   // Apply light/dark class on <html>
   useEffect(() => {
@@ -240,6 +246,10 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  activeRepoIdRef.current = activeRepo?.id ?? null;
+  activeSessionRoleRef.current = activeSession?.role;
+  refreshLeadWorkersRef.current = refreshLeadWorkers;
+
   // Load sub-workers when viewing a Lead Agent session
   useEffect(() => {
     if (activeSession?.role === 'lead' && activeRepo?.id) {
@@ -305,6 +315,14 @@ export const App: React.FC = () => {
                 : s,
             ),
           );
+          if (p.status !== 'running' && p.status !== 'starting') {
+            setStreamingMsgBySession((prev) => {
+              if (!prev[p.sessionId]) return prev;
+              const next = { ...prev };
+              delete next[p.sessionId];
+              return next;
+            });
+          }
           break;
         case 'session.todos':
           setSessions((prev) =>
@@ -334,6 +352,9 @@ export const App: React.FC = () => {
           );
           break;
         case 'chat.message':
+          if (p.role === 'assistant' && p.model !== 'worker-report' && !p.content) {
+            setStreamingMsgBySession((prev) => ({ ...prev, [p.sessionId]: p.id }));
+          }
           setMessagesBySession((prev) => {
             const list = prev[p.sessionId] || [];
             if (list.some((m) => m.id === p.id)) return prev;
@@ -341,6 +362,11 @@ export const App: React.FC = () => {
           });
           break;
         case 'chat.delta':
+          if (p.messageId) {
+            setStreamingMsgBySession((prev) =>
+              prev[p.sessionId] === p.messageId ? prev : { ...prev, [p.sessionId]: p.messageId },
+            );
+          }
           setMessagesBySession((prev) => {
             const list = prev[p.sessionId];
             if (!list) return prev;
@@ -353,6 +379,11 @@ export const App: React.FC = () => {
           });
           break;
         case 'chat.step':
+          if (p.messageId) {
+            setStreamingMsgBySession((prev) =>
+              prev[p.sessionId] === p.messageId ? prev : { ...prev, [p.sessionId]: p.messageId },
+            );
+          }
           setMessagesBySession((prev) => {
             const list = prev[p.sessionId];
             if (!list) return prev;
@@ -365,6 +396,12 @@ export const App: React.FC = () => {
           break;
         case 'chat.done':
         case 'chat.error':
+          setStreamingMsgBySession((prev) => {
+            if (!prev[p.sessionId]) return prev;
+            const next = { ...prev };
+            delete next[p.sessionId];
+            return next;
+          });
           if (p.message) {
             const finalMsg: ChatMessage = p.message;
             setMessagesBySession((prev) => {
@@ -379,6 +416,17 @@ export const App: React.FC = () => {
             });
           }
           break;
+        case 'worker.completed': {
+          const targetRepoId = p.repoId || activeRepoIdRef.current;
+          if (activeSessionRoleRef.current === 'lead' && targetRepoId && targetRepoId === activeRepoIdRef.current) {
+            refreshLeadWorkersRef.current(targetRepoId);
+          }
+          if (p.title) {
+            const statusText = p.outcome === 'failed' ? '执行失败' : p.outcome === 'stopped' ? '已停止' : '已完成';
+            showToastRef.current(`子 Worker「${p.title}」${statusText}`);
+          }
+          break;
+        }
         case 'adapters.updated':
           if (Array.isArray(p)) setAdapters(p);
           break;
@@ -769,6 +817,25 @@ export const App: React.FC = () => {
   };
 
   const handleActionClick = async (sess: Session, _msg: ChatMessage, action: MessageAction) => {
+    if (action.kind === 'open_worker') {
+      const targetWtId = action.worktreeId;
+      const targetSessId = action.workerSessionId;
+      if (targetWtId && targetSessId) {
+        if (!worktrees.some((w) => w.id === targetWtId) || !sessions.some((s) => s.id === targetSessId)) {
+          try {
+            const [wtList, sessList] = await Promise.all([api.listWorktrees(), api.listSessions()]);
+            setWorktrees(wtList);
+            setSessions(sessList);
+          } catch {
+            // ignore
+          }
+        }
+        setActiveWorktreeId(targetWtId);
+        setActiveSessionId(targetSessId);
+      }
+      return;
+    }
+
     if (action.kind === 'switch_terminal') {
       if (configRes) {
         await saveConfig({ ...configRes.config, defaultViewMode: 'terminal' });
@@ -1265,6 +1332,7 @@ export const App: React.FC = () => {
                       adapter={activeAdapter}
                       messages={messagesBySession[activeSession.id] || []}
                       diffFiles={diffFiles}
+                      streamingMessageId={streamingMsgBySession[activeSession.id] || null}
                       onActionClick={handleActionClick}
                       onOpenFile={(relPath) => setPreviewFilePath(relPath)}
                       onOpenDiff={() => setDiffOpen(true)}

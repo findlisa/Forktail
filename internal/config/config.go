@@ -26,13 +26,15 @@ type AdapterConfig struct {
 
 // Config is persisted in <dataDir>/config.json.
 type Config struct {
-	Port            int                      `json:"port"`
-	AutoOpenBrowser bool                     `json:"autoOpenBrowser"`
-	GitPath         string                   `json:"gitPath"`
-	WorkspacesDir   string                   `json:"workspacesDir"`
-	DefaultViewMode string                   `json:"defaultViewMode"` // chat | terminal
-	Theme           string                   `json:"theme"`           // light | dark
-	Adapters        map[string]AdapterConfig `json:"adapters"`
+	Port                    int                      `json:"port"`
+	AutoOpenBrowser         bool                     `json:"autoOpenBrowser"`
+	GitPath                 string                   `json:"gitPath"`
+	WorkspacesDir           string                   `json:"workspacesDir"`
+	DefaultViewMode         string                   `json:"defaultViewMode"`       // chat | terminal
+	DefaultPermissionMode   string                   `json:"defaultPermissionMode"` // plan | default | acceptEdits | bypassPermissions
+	LeadStrictOrchestration bool                     `json:"leadStrictOrchestration"`
+	Theme                   string                   `json:"theme"` // light | dark
+	Adapters                map[string]AdapterConfig `json:"adapters"`
 }
 
 // BuiltinOrder defines the preferred display order of built-in adapters.
@@ -130,13 +132,15 @@ func DefaultAdapters() map[string]AdapterConfig {
 // DefaultConfig creates a default Config struct.
 func DefaultConfig() Config {
 	return Config{
-		Port:            0,
-		AutoOpenBrowser: true,
-		GitPath:         "",
-		WorkspacesDir:   "./data/workspaces",
-		DefaultViewMode: "chat",
-		Theme:           "light",
-		Adapters:        DefaultAdapters(),
+		Port:                    0,
+		AutoOpenBrowser:         true,
+		GitPath:                 "",
+		WorkspacesDir:           "./data/workspaces",
+		DefaultViewMode:         "chat",
+		DefaultPermissionMode:   "bypassPermissions",
+		LeadStrictOrchestration: true,
+		Theme:                   "light",
+		Adapters:                DefaultAdapters(),
 	}
 }
 
@@ -183,7 +187,10 @@ func NewManager(dataDir string) (*Manager, error) {
 	}
 
 	if data, err := os.ReadFile(m.cfgPath); err == nil {
-		var loaded Config
+		// Seed with defaults so newly introduced boolean fields (e.g. leadStrictOrchestration)
+		// keep their intended default when upgrading an older config.json.
+		loaded := DefaultConfig()
+		loaded.Adapters = nil
 		if err := json.Unmarshal(data, &loaded); err != nil {
 			return nil, fmt.Errorf("parse %s: %w", m.cfgPath, err)
 		}
@@ -213,6 +220,12 @@ func normalizeConfig(in Config) Config {
 	}
 	if in.DefaultViewMode != "chat" && in.DefaultViewMode != "terminal" {
 		in.DefaultViewMode = "chat"
+	}
+	switch strings.TrimSpace(in.DefaultPermissionMode) {
+	case "plan", "default", "acceptEdits", "bypassPermissions":
+		in.DefaultPermissionMode = strings.TrimSpace(in.DefaultPermissionMode)
+	default:
+		in.DefaultPermissionMode = def.DefaultPermissionMode
 	}
 	if in.Theme != "light" && in.Theme != "dark" {
 		in.Theme = "light"

@@ -33,6 +33,12 @@ func TestManagerDefaultsAndPersistence(t *testing.T) {
 	if !cfg.AutoOpenBrowser {
 		t.Fatalf("expected autoOpenBrowser=true")
 	}
+	if cfg.DefaultPermissionMode != "bypassPermissions" {
+		t.Fatalf("expected defaultPermissionMode=bypassPermissions, got %q", cfg.DefaultPermissionMode)
+	}
+	if !cfg.LeadStrictOrchestration {
+		t.Fatalf("expected leadStrictOrchestration=true by default")
+	}
 
 	// Verify all 6 built-in adapters exist with expected settings.
 	for _, id := range BuiltinOrder {
@@ -104,5 +110,43 @@ func TestResolveDataDirEnvAndFlag(t *testing.T) {
 	}
 	if gotFlag != flagDir {
 		t.Fatalf("expected %s, got %s", flagDir, gotFlag)
+	}
+}
+
+func TestConfigLegacyUpgradeAndLeadStrictToggle(t *testing.T) {
+	dir := t.TempDir()
+	// Simulate an older v0.3 config.json lacking defaultPermissionMode and leadStrictOrchestration.
+	legacyJSON := `{"port":0,"autoOpenBrowser":true,"gitPath":"","workspacesDir":"./data/workspaces","defaultViewMode":"chat","theme":"dark"}`
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := NewManager(dir)
+	if err != nil {
+		t.Fatalf("NewManager legacy: %v", err)
+	}
+	cfg := mgr.Get()
+	if cfg.DefaultPermissionMode != "bypassPermissions" {
+		t.Fatalf("expected legacy defaultPermissionMode=bypassPermissions, got %q", cfg.DefaultPermissionMode)
+	}
+	if !cfg.LeadStrictOrchestration {
+		t.Fatalf("expected legacy leadStrictOrchestration=true")
+	}
+
+	// Explicit toggle to false and plan must persist across reload.
+	cfg.LeadStrictOrchestration = false
+	cfg.DefaultPermissionMode = "plan"
+	if _, err := mgr.Update(cfg); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	mgr2, err := NewManager(dir)
+	if err != nil {
+		t.Fatalf("reload NewManager: %v", err)
+	}
+	reloaded := mgr2.Get()
+	if reloaded.LeadStrictOrchestration {
+		t.Fatalf("expected persisted leadStrictOrchestration=false")
+	}
+	if reloaded.DefaultPermissionMode != "plan" {
+		t.Fatalf("expected persisted defaultPermissionMode=plan, got %q", reloaded.DefaultPermissionMode)
 	}
 }

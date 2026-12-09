@@ -65,6 +65,25 @@ func NewServer(opts Options) *Server {
 		uiHandler: opts.UIHandler,
 		mux:       http.NewServeMux(),
 	}
+	if s.chatRun != nil {
+		if s.cfgMgr != nil {
+			s.chatRun.SetConfigProvider(s.cfgMgr.Get)
+		}
+		if s.gitMgr != nil {
+			s.chatRun.SetDiffStatsProvider(func(ctx context.Context, wtPath string) (int, int, int) {
+				changes, err := s.gitMgr.ListChanges(ctx, wtPath)
+				if err != nil {
+					return 0, 0, 0
+				}
+				add, del := 0, 0
+				for _, ch := range changes {
+					add += ch.Additions
+					del += ch.Deletions
+				}
+				return len(changes), add, del
+			})
+		}
+	}
 	s.registerRoutes()
 	return s
 }
@@ -158,7 +177,8 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
-	var body config.Config
+	body := s.cfgMgr.Get()
+	body.Adapters = nil
 	if err := decodeJSON(w, r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -579,7 +599,11 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 
 	permMode := strings.TrimSpace(body.PermissionMode)
 	if !store.IsValidPermissionMode(permMode) {
-		permMode = "acceptEdits"
+		if store.IsValidPermissionMode(cfg.DefaultPermissionMode) {
+			permMode = cfg.DefaultPermissionMode
+		} else {
+			permMode = "bypassPermissions"
+		}
 	}
 	effort := strings.TrimSpace(body.Effort)
 	if !store.IsValidEffort(effort) {
@@ -1130,7 +1154,9 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
 }
 
 func writeError(w http.ResponseWriter, status int, msg string) {

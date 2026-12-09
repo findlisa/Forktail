@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -20,13 +21,15 @@ type Step struct {
 
 // Action represents a clickable option or permission-approval card attached to an assistant message.
 type Action struct {
-	ID             string `json:"id"`
-	Label          string `json:"label"`
-	Description    string `json:"description,omitempty"`
-	Style          string `json:"style"` // primary | secondary | ghost
-	Kind           string `json:"kind"`  // set_permission_and_reply | reply | switch_terminal
-	PermissionMode string `json:"permissionMode,omitempty"`
-	ReplyText      string `json:"replyText,omitempty"`
+	ID              string `json:"id"`
+	Label           string `json:"label"`
+	Description     string `json:"description,omitempty"`
+	Style           string `json:"style"` // primary | secondary | ghost
+	Kind            string `json:"kind"`  // set_permission_and_reply | reply | switch_terminal | open_worker
+	PermissionMode  string `json:"permissionMode,omitempty"`
+	ReplyText       string `json:"replyText,omitempty"`
+	WorkerSessionID string `json:"workerSessionId,omitempty"`
+	WorktreeID      string `json:"worktreeId,omitempty"`
 }
 
 // TodoItem represents one item in the session's collapsible task checklist panel.
@@ -1105,6 +1108,17 @@ func parseTraeStepLine(line string, seq *int) *Step {
 	return nil
 }
 
+// MarshalJSONNoEscape marshals v to compact JSON without escaping '<', '>', or '&' as \u003c/\u003e/\u0026.
+func MarshalJSONNoEscape(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
 func summarizeAny(v any, maxLen int) string {
 	if v == nil {
 		return ""
@@ -1113,7 +1127,7 @@ func summarizeAny(v any, maxLen int) string {
 	case string:
 		return truncateStr(x, maxLen)
 	default:
-		b, err := json.Marshal(x)
+		b, err := MarshalJSONNoEscape(x)
 		if err != nil {
 			return truncateStr(fmt.Sprint(v), maxLen)
 		}
