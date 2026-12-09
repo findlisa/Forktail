@@ -1,0 +1,17 @@
+﻿# Build outputs
+dist/
+*.exe
+internal/ui/dist/
+
+# Portable runtime data
+data/
+
+# Frontend
+web/node_modules/
+web/.vite/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
