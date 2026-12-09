@@ -227,7 +227,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                       {attachments.length > 0 && (
                         <div className="flex flex-wrap gap-2 mb-2">
                           {attachments.map((att, aIdx) => {
-                            const isImg = att.mimeType.startsWith('image/');
+                            const isImg = (att.mimeType || '').startsWith('image/');
                             if (isImg) {
                               return (
                                 <button

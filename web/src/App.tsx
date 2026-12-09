@@ -114,14 +114,18 @@ export const App: React.FC = () => {
       api.listWorktrees(),
       api.listSessions(),
     ]);
+    const safeAdapters = Array.isArray(adList) ? adList : [];
+    const safeRepos = Array.isArray(repoList) ? repoList : [];
+    const safeWts = Array.isArray(wtList) ? wtList : [];
+    const safeSessions = Array.isArray(sessList) ? sessList : [];
     setConfigRes(cfg);
-    setAdapters(adList);
-    setRepos(repoList);
-    setWorktrees(wtList);
-    setSessions(sessList);
+    setAdapters(safeAdapters);
+    setRepos(safeRepos);
+    setWorktrees(safeWts);
+    setSessions(safeSessions);
     setActiveWorktreeId((prev) => {
-      if (prev && wtList.some((w) => w.id === prev)) return prev;
-      return wtList[0]?.id ?? null;
+      if (prev && safeWts.some((w) => w.id === prev)) return prev;
+      return safeWts[0]?.id ?? null;
     });
   }, []);
 
@@ -369,6 +373,15 @@ export const App: React.FC = () => {
     [worktreeSessions, secondarySessionId],
   );
   const adapterMap = useMemo(() => new Map(adapters.map((a) => [a.id, a])), [adapters]);
+  const activeTodos = useMemo<TodoItem[]>(() => {
+    if (!activeSession?.todosJson || activeSession.todosJson === '[]') return [];
+    try {
+      const parsed = JSON.parse(activeSession.todosJson);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }, [activeSession?.todosJson]);
 
   // Load persisted messages when switching to a session
   const ensureMessagesLoaded = useCallback(async (sessionId: string) => {
@@ -511,7 +524,7 @@ export const App: React.FC = () => {
         worktreeId: activeWorktreeId,
         adapterId: ad.id,
         mode: viewMode,
-        model: ad.defaultModel || ad.models[0] || '',
+        model: ad.defaultModel || ad.models?.[0] || '',
       });
       setSessions((prev) => (prev.some((s) => s.id === sess.id) ? prev : [...prev, sess]));
       if (splitMode && activeSessionId && !secondarySessionId) {
@@ -715,9 +728,33 @@ export const App: React.FC = () => {
 
   if (booting) {
     return (
-      <div className="h-full flex items-center justify-center" style={{ background: 'var(--bg-canvas)' }}>
-        <div className="text-[13.5px]" style={{ color: 'var(--text-muted)' }}>
-          正在启动 Cove 工作台...
+      <div
+        className="h-full w-full flex items-center justify-center p-6"
+        style={{
+          background: 'var(--bg-sidebar, #f1f3f7)',
+          color: 'var(--text-primary, #141925)',
+        }}
+      >
+        <div
+          className="flex items-center gap-3 px-5 py-3.5 rounded-2xl border"
+          style={{
+            background: 'var(--bg-elevated, #ffffff)',
+            borderColor: 'var(--border-strong, #cdd4e3)',
+            boxShadow: '0 8px 24px rgba(15, 23, 42, 0.08)',
+          }}
+        >
+          <span
+            className="w-7 h-7 rounded-lg flex items-center justify-center text-white text-[13px] font-bold shrink-0"
+            style={{ background: 'var(--accent, #2563eb)' }}
+          >
+            C
+          </span>
+          <div>
+            <div className="text-[13.5px] font-semibold">正在启动 Cove 工作台...</div>
+            <div className="text-[11.5px]" style={{ color: 'var(--text-muted, #64748b)' }}>
+              正在连接本地服务并加载 Worktree 会话
+            </div>
+          </div>
         </div>
       </div>
     );
@@ -725,18 +762,32 @@ export const App: React.FC = () => {
 
   if (authError) {
     return (
-      <div className="h-full flex items-center justify-center p-6" style={{ background: 'var(--bg-sidebar)' }}>
+      <div
+        className="h-full w-full flex items-center justify-center p-6"
+        style={{
+          background: 'var(--bg-sidebar, #f1f3f7)',
+          color: 'var(--text-primary, #141925)',
+        }}
+      >
         <form
           onSubmit={handleManualTokenLogin}
           className="w-full max-w-md rounded-2xl border p-6 space-y-4"
           style={{
-            background: 'var(--bg-elevated)',
-            borderColor: 'var(--border-strong)',
-            boxShadow: 'var(--shadow-modal)',
+            background: 'var(--bg-elevated, #ffffff)',
+            borderColor: 'var(--border-strong, #cdd4e3)',
+            boxShadow: 'var(--shadow-modal, 0 20px 50px rgba(15, 23, 42, 0.14))',
           }}
         >
-          <div className="text-[17px] font-bold">Cove 本地会话验证</div>
-          <div className="text-[12.5px]" style={{ color: 'var(--text-secondary)' }}>
+          <div className="flex items-center gap-2.5">
+            <span
+              className="w-7 h-7 rounded-lg flex items-center justify-center text-white text-[13px] font-bold shrink-0"
+              style={{ background: 'var(--accent, #2563eb)' }}
+            >
+              C
+            </span>
+            <div className="text-[17px] font-bold">Cove 本地会话验证</div>
+          </div>
+          <div className="text-[12.5px]" style={{ color: 'var(--text-secondary, #4c566a)' }}>
             {authError}
           </div>
           <input
@@ -745,12 +796,16 @@ export const App: React.FC = () => {
             onChange={(e) => setTokenInput(e.target.value)}
             placeholder="粘贴启动日志中的 authToken"
             className="w-full px-3 py-2 rounded-lg border text-[13px] font-mono outline-none"
-            style={{ background: 'var(--bg-canvas)', borderColor: 'var(--border-strong)' }}
+            style={{
+              background: 'var(--bg-canvas, #ffffff)',
+              borderColor: 'var(--border-strong, #cdd4e3)',
+              color: 'var(--text-primary, #141925)',
+            }}
           />
           <button
             type="submit"
             className="w-full py-2 rounded-lg text-[13px] font-medium text-white cursor-pointer"
-            style={{ background: 'var(--accent)' }}
+            style={{ background: 'var(--accent, #2563eb)' }}
           >
             验证并进入
           </button>
@@ -761,15 +816,6 @@ export const App: React.FC = () => {
 
   const activeAdapter = activeSession ? adapterMap.get(activeSession.adapterId) : undefined;
   const secondaryAdapter = secondarySession ? adapterMap.get(secondarySession.adapterId) : undefined;
-  const activeTodos = useMemo<TodoItem[]>(() => {
-    if (!activeSession?.todosJson || activeSession.todosJson === '[]') return [];
-    try {
-      const parsed = JSON.parse(activeSession.todosJson);
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
-  }, [activeSession?.todosJson]);
   const anyActiveRunning =
     activeSession?.status === 'running' ||
     activeSession?.status === 'starting' ||

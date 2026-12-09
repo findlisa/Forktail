@@ -171,6 +171,9 @@ func (s *Server) handleListRepos(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if repos == nil {
+		repos = []store.Repo{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"repos": repos})
 }
 
@@ -250,6 +253,9 @@ func (s *Server) handleListBranches(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if branches == nil {
+		branches = []string{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"branches": branches, "defaultBranch": repo.DefaultBranch})
 }
 
@@ -259,6 +265,9 @@ func (s *Server) handleListWorktrees(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if wts == nil {
+		wts = []store.Worktree{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"worktrees": wts})
 }
@@ -398,6 +407,9 @@ func (s *Server) handleWorktreeDiff(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if files == nil {
+		files = []git.FileChange{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"worktreeId": wt.ID,
 		"files":      files,
@@ -490,6 +502,9 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if sessions == nil {
+		sessions = []store.Session{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
 }
@@ -760,6 +775,9 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if msgs == nil {
+		msgs = []store.Message{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs})
 }

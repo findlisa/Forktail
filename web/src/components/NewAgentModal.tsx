@@ -90,9 +90,9 @@ export const NewAgentModal: React.FC<NewAgentModalProps> = ({ adapters, onSelect
                 </span>
               </div>
 
-              {ad.models.length > 0 ? (
+              {(ad.models?.length ?? 0) > 0 ? (
                 <div className="mt-2 flex flex-wrap gap-1">
-                  {ad.models.slice(0, 3).map((m) => (
+                  {(ad.models || []).slice(0, 3).map((m) => (
                     <span
                       key={m}
                       className="text-[10.5px] font-mono px-1.5 py-0.5 rounded"

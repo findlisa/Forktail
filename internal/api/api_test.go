@@ -348,6 +348,58 @@ func TestAttachmentsAndSessionPermissionPatchAPI(t *testing.T) {
 	rDel.Body.Close()
 }
 
+func TestListEndpointsSerializeEmptyArraysNotNull(t *testing.T) {
+	ts, token, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/auth/session", strings.NewReader(`{"token":"`+token+`"}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("auth session failed: err=%v status=%v", err, resp)
+	}
+	cookies := resp.Cookies()
+	resp.Body.Close()
+
+	getBody := func(path string) string {
+		r, _ := http.NewRequest(http.MethodGet, ts.URL+path, nil)
+		for _, c := range cookies {
+			r.AddCookie(c)
+		}
+		res, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		defer res.Body.Close()
+		b, _ := io.ReadAll(res.Body)
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", path, res.StatusCode, string(b))
+		}
+		return string(b)
+	}
+
+	checks := []struct {
+		path string
+		want string
+	}{
+		{"/api/repos", `"repos":[]`},
+		{"/api/worktrees", `"worktrees":[]`},
+		{"/api/sessions", `"sessions":[]`},
+	}
+	for _, c := range checks {
+		body := getBody(c.path)
+		if !strings.Contains(body, c.want) {
+			t.Errorf("GET %s expected %s, got %s", c.path, c.want, body)
+		}
+	}
+
+	// Adapters should never serialize null for models or defaultArgs.
+	adBody := getBody("/api/adapters")
+	if strings.Contains(adBody, `"models":null`) || strings.Contains(adBody, `"defaultArgs":null`) || strings.Contains(adBody, `"env":null`) {
+		t.Errorf("GET /api/adapters serialized null slice/map: %s", adBody)
+	}
+}
+
 func mustJSON(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)

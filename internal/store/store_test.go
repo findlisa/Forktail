@@ -202,3 +202,50 @@ INSERT INTO messages VALUES ('m1','s1','assistant','hi','[]','claude-sonnet-4-6'
 		t.Fatalf("unexpected migrated message fields: %+v", msgs[0])
 	}
 }
+
+func TestStoreCoalescesNullableLegacyColumns(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "nullable_legacy.db")
+
+	rawDB, err := sql.Open("sqlite", "file:"+dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	// Seed a database where columns are nullable and populated with NULLs.
+	seed := `
+CREATE TABLE repos (id TEXT PRIMARY KEY, name TEXT NOT NULL, root_path TEXT NOT NULL UNIQUE, default_branch TEXT NOT NULL, color TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE worktrees (id TEXT PRIMARY KEY, repo_id TEXT NOT NULL, name TEXT NOT NULL, branch TEXT NOT NULL, path TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL);
+CREATE TABLE sessions (id TEXT PRIMARY KEY, worktree_id TEXT NOT NULL, adapter_id TEXT NOT NULL, title TEXT NOT NULL, pid INTEGER, status TEXT NOT NULL, mode TEXT, model TEXT, permission_mode TEXT, effort TEXT, todos_json TEXT, cli_session TEXT, exit_code INTEGER, log_path TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, steps_json TEXT, actions_json TEXT, attachments_json TEXT, usage_json TEXT, model TEXT, duration_ms INTEGER, created_at INTEGER NOT NULL);
+INSERT INTO repos VALUES ('r1', 'demo', 'D:\demo', 'main', '#2563eb', 100);
+INSERT INTO worktrees VALUES ('w1', 'r1', 'wt', 'cove/wt', 'D:\wt', 100);
+INSERT INTO sessions VALUES ('s1', 'w1', 'claude', 'Claude', NULL, 'idle', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 100, 100);
+INSERT INTO messages VALUES ('m1', 's1', 'assistant', 'hello', NULL, NULL, NULL, NULL, NULL, NULL, 101);
+`
+	if _, err := rawDB.Exec(seed); err != nil {
+		t.Fatalf("seed nullable db: %v", err)
+	}
+	_ = rawDB.Close()
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open nullable db: %v", err)
+	}
+	defer st.Close()
+
+	sessions, err := st.ListSessions(ctx, "")
+	if err != nil || len(sessions) != 1 {
+		t.Fatalf("ListSessions failed: %+v err=%v", sessions, err)
+	}
+	if sessions[0].PermissionMode != "acceptEdits" || sessions[0].Effort != "medium" || sessions[0].TodosJSON != "[]" {
+		t.Fatalf("unexpected coalesced session: %+v", sessions[0])
+	}
+
+	msgs, err := st.ListMessages(ctx, "s1")
+	if err != nil || len(msgs) != 1 {
+		t.Fatalf("ListMessages failed: %+v err=%v", msgs, err)
+	}
+	if msgs[0].StepsJSON != "[]" || msgs[0].ActionsJSON != "[]" || msgs[0].AttachmentsJSON != "[]" || msgs[0].UsageJSON != "{}" {
+		t.Fatalf("unexpected coalesced message: %+v", msgs[0])
+	}
+}

@@ -9,14 +9,15 @@ interface TaskChecklistProps {
 export const TaskChecklist: React.FC<TaskChecklistProps> = ({ todos }) => {
   const [collapsed, setCollapsed] = useState(false);
 
+  const safeTodos = Array.isArray(todos) ? todos : [];
   const completedCount = useMemo(
-    () => todos.filter((t) => t.status === 'completed').length,
-    [todos],
+    () => safeTodos.filter((t) => t.status === 'completed').length,
+    [safeTodos],
   );
 
-  if (!todos || todos.length === 0) return null;
+  if (safeTodos.length === 0) return null;
 
-  const allDone = completedCount === todos.length;
+  const allDone = completedCount === safeTodos.length;
 
   return (
     <div

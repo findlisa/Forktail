@@ -11,6 +11,34 @@ import (
 //go:embed all:dist
 var embeddedFS embed.FS
 
+// explicitContentTypes maps static web asset extensions to standard MIME types so
+// broken Windows Registry mappings (e.g., .js -> text/plain) can never block ES modules.
+var explicitContentTypes = map[string]string{
+	".js":    "application/javascript; charset=utf-8",
+	".mjs":   "application/javascript; charset=utf-8",
+	".css":   "text/css; charset=utf-8",
+	".html":  "text/html; charset=utf-8",
+	".htm":   "text/html; charset=utf-8",
+	".svg":   "image/svg+xml",
+	".json":  "application/json; charset=utf-8",
+	".map":   "application/json; charset=utf-8",
+	".wasm":  "application/wasm",
+	".png":   "image/png",
+	".jpg":   "image/jpeg",
+	".jpeg":  "image/jpeg",
+	".webp":  "image/webp",
+	".gif":   "image/gif",
+	".ico":   "image/x-icon",
+	".woff2": "font/woff2",
+	".woff":  "font/woff",
+}
+
+// ContentTypeForPath returns the canonical Content-Type for known web asset extensions.
+func ContentTypeForPath(p string) string {
+	ext := strings.ToLower(path.Ext(p))
+	return explicitContentTypes[ext]
+}
+
 // Handler serves the embedded frontend static files with SPA fallback to index.html.
 func Handler() http.Handler {
 	sub, err := fs.Sub(embeddedFS, "dist")
@@ -19,6 +47,12 @@ func Handler() http.Handler {
 			http.Error(w, "embedded UI not available", http.StatusServiceUnavailable)
 		})
 	}
+	return HandlerWithFS(sub)
+}
+
+// HandlerWithFS serves static frontend assets from the given fs.FS with explicit
+// standard MIME types and SPA fallback to index.html.
+func HandlerWithFS(sub fs.FS) http.Handler {
 	fileServer := http.FileServer(http.FS(sub))
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -36,6 +70,9 @@ func Handler() http.Handler {
 			info, statErr := f.Stat()
 			_ = f.Close()
 			if statErr == nil && !info.IsDir() {
+				if ct := ContentTypeForPath(cleanPath); ct != "" {
+					w.Header().Set("Content-Type", ct)
+				}
 				if strings.HasPrefix(cleanPath, "assets/") {
 					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 				} else {

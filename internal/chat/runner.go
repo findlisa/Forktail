@@ -412,10 +412,14 @@ func (r *Runner) executeTurn(
 					if todosJSON == "" || todosJSON == "null" {
 						todosJSON = "[]"
 					}
+					todosPayload := parsed.Todos
+					if todosPayload == nil {
+						todosPayload = []TodoItem{}
+					}
 					_ = r.store.UpdateSessionTodos(context.Background(), sess.ID, todosJSON)
 					r.emit("session.todos", map[string]any{
 						"sessionId": sess.ID,
-						"todos":     parsed.Todos,
+						"todos":     todosPayload,
 						"todosJson": todosJSON,
 					})
 				}

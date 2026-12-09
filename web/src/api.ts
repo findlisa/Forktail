@@ -83,7 +83,7 @@ export const api = {
       body: JSON.stringify(cfg),
     }),
 
-  listRepos: async () => (await request<{ repos: Repo[] }>('/api/repos')).repos,
+  listRepos: async () => (await request<{ repos?: Repo[] }>('/api/repos')).repos ?? [],
   addRepo: async (rootPath: string, name?: string) =>
     (
       await request<{ repo: Repo }>('/api/repos', {
@@ -92,12 +92,16 @@ export const api = {
       })
     ).repo,
   deleteRepo: (id: string) => request<{ deleted: boolean }>(`/api/repos/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  listBranches: (repoId: string) =>
-    request<{ branches: string[]; defaultBranch: string }>(`/api/repos/${encodeURIComponent(repoId)}/branches`),
+  listBranches: async (repoId: string) => {
+    const res = await request<{ branches?: string[]; defaultBranch?: string }>(
+      `/api/repos/${encodeURIComponent(repoId)}/branches`,
+    );
+    return { branches: res.branches ?? [], defaultBranch: res.defaultBranch ?? '' };
+  },
 
   listWorktrees: async (repoId?: string) => {
     const q = repoId ? `?repoId=${encodeURIComponent(repoId)}` : '';
-    return (await request<{ worktrees: Worktree[] }>(`/api/worktrees${q}`)).worktrees;
+    return (await request<{ worktrees?: Worktree[] }>(`/api/worktrees${q}`)).worktrees ?? [];
   },
   createWorktree: async (payload: { repoId: string; name: string; branch?: string; baseBranch?: string }) =>
     (
@@ -111,11 +115,11 @@ export const api = {
       method: 'DELETE',
     }),
   listChanges: async (worktreeId: string) =>
-    (await request<{ files: FileChange[] }>(`/api/worktrees/${encodeURIComponent(worktreeId)}/diff`)).files,
+    (await request<{ files?: FileChange[] }>(`/api/worktrees/${encodeURIComponent(worktreeId)}/diff`)).files ?? [],
   getFileDiff: (worktreeId: string, file: string) =>
     request<DiffResult>(`/api/worktrees/${encodeURIComponent(worktreeId)}/diff?file=${encodeURIComponent(file)}`),
 
-  listAdapters: async () => (await request<{ adapters: AdapterStatus[] }>('/api/adapters')).adapters,
+  listAdapters: async () => (await request<{ adapters?: AdapterStatus[] }>('/api/adapters')).adapters ?? [],
   saveAdapter: async (adapter: AdapterConfig) =>
     (
       await request<{ adapter: AdapterConfig; adapters: AdapterStatus[] }>(
@@ -142,7 +146,7 @@ export const api = {
 
   listSessions: async (worktreeId?: string) => {
     const q = worktreeId ? `?worktreeId=${encodeURIComponent(worktreeId)}` : '';
-    return (await request<{ sessions: Session[] }>(`/api/sessions${q}`)).sessions;
+    return (await request<{ sessions?: Session[] }>(`/api/sessions${q}`)).sessions ?? [];
   },
   createSession: async (payload: {
     worktreeId: string;
@@ -201,7 +205,7 @@ export const api = {
   },
 
   listMessages: async (sessionId: string) =>
-    (await request<{ messages: ChatMessage[] }>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`)).messages,
+    (await request<{ messages?: ChatMessage[] }>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`)).messages ?? [],
   sendMessage: (
     sessionId: string,
     prompt: string,

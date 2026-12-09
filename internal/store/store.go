@@ -452,11 +452,11 @@ func (s *Store) ListSessions(ctx context.Context, worktreeID string) ([]Session,
 	)
 	if worktreeID != "" {
 		rows, err = s.db.QueryContext(ctx,
-			`SELECT id, worktree_id, adapter_id, title, pid, status, mode, model, permission_mode, effort, todos_json, cli_session, exit_code, log_path, created_at, updated_at
+			`SELECT id, worktree_id, adapter_id, title, pid, status, COALESCE(mode, 'chat'), COALESCE(model, ''), COALESCE(permission_mode, 'acceptEdits'), COALESCE(effort, 'medium'), COALESCE(todos_json, '[]'), COALESCE(cli_session, ''), exit_code, COALESCE(log_path, ''), created_at, updated_at
 			 FROM sessions WHERE worktree_id = ? ORDER BY created_at ASC`, worktreeID)
 	} else {
 		rows, err = s.db.QueryContext(ctx,
-			`SELECT id, worktree_id, adapter_id, title, pid, status, mode, model, permission_mode, effort, todos_json, cli_session, exit_code, log_path, created_at, updated_at
+			`SELECT id, worktree_id, adapter_id, title, pid, status, COALESCE(mode, 'chat'), COALESCE(model, ''), COALESCE(permission_mode, 'acceptEdits'), COALESCE(effort, 'medium'), COALESCE(todos_json, '[]'), COALESCE(cli_session, ''), exit_code, COALESCE(log_path, ''), created_at, updated_at
 			 FROM sessions ORDER BY created_at ASC`)
 	}
 	if err != nil {
@@ -504,7 +504,7 @@ func (s *Store) GetSession(ctx context.Context, id string) (Session, error) {
 	var pid sql.NullInt64
 	var exitCode sql.NullInt64
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, worktree_id, adapter_id, title, pid, status, mode, model, permission_mode, effort, todos_json, cli_session, exit_code, log_path, created_at, updated_at
+		`SELECT id, worktree_id, adapter_id, title, pid, status, COALESCE(mode, 'chat'), COALESCE(model, ''), COALESCE(permission_mode, 'acceptEdits'), COALESCE(effort, 'medium'), COALESCE(todos_json, '[]'), COALESCE(cli_session, ''), exit_code, COALESCE(log_path, ''), created_at, updated_at
 		 FROM sessions WHERE id = ?`, id,
 	).Scan(
 		&sess.ID, &sess.WorktreeID, &sess.AdapterID, &sess.Title, &pid, &sess.Status,
@@ -683,7 +683,7 @@ func (s *Store) UpdateMessageFull(ctx context.Context, id, content, stepsJSON, a
 // ListMessages returns all messages for a session ordered chronologically.
 func (s *Store) ListMessages(ctx context.Context, sessionID string) ([]Message, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, session_id, role, content, steps_json, actions_json, attachments_json, usage_json, model, duration_ms, created_at
+		`SELECT id, session_id, role, content, COALESCE(steps_json, '[]'), COALESCE(actions_json, '[]'), COALESCE(attachments_json, '[]'), COALESCE(usage_json, '{}'), COALESCE(model, ''), duration_ms, created_at
 		 FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC`, sessionID)
 	if err != nil {
 		return nil, err

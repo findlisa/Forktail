@@ -88,6 +88,15 @@ func DetectAll(adapters map[string]config.AdapterConfig) []AdapterStatus {
 	result := make([]AdapterStatus, 0, len(orderedIDs))
 	for _, id := range orderedIDs {
 		ad := adapters[id]
+		if ad.DefaultArgs == nil {
+			ad.DefaultArgs = []string{}
+		}
+		if ad.Models == nil {
+			ad.Models = []string{}
+		}
+		if ad.Env == nil {
+			ad.Env = map[string]string{}
+		}
 		resolved, ok := ResolveCommand(ad)
 		result = append(result, AdapterStatus{
 			AdapterConfig: ad,

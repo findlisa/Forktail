@@ -323,7 +323,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
       {(attachments.length > 0 || uploading) && (
         <div className="px-3.5 pt-3 pb-1 flex flex-wrap items-center gap-2">
           {attachments.map((att, idx) => {
-            const isImg = att.mimeType.startsWith('image/');
+            const isImg = (att.mimeType || '').startsWith('image/');
             return (
               <div
                 key={att.id}
