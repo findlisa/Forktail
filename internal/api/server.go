@@ -1,0 +1,986 @@
+package api
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/coder/websocket"
+	"github.com/google/uuid"
+
+	"cove/internal/adapter"
+	"cove/internal/chat"
+	"cove/internal/config"
+	"cove/internal/git"
+	"cove/internal/pty"
+	"cove/internal/store"
+)
+
+// Server wires together REST endpoints, WebSockets, and embedded UI assets.
+type Server struct {
+	version   string
+	authToken string
+	cfgMgr    *config.Manager
+	store     *store.Store
+	gitMgr    *git.Manager
+	ptyMgr    *pty.Manager
+	chatRun   *chat.Runner
+	events    *EventHub
+	uiHandler http.Handler
+	mux       *http.ServeMux
+}
+
+// Options configures a new API Server.
+type Options struct {
+	Version   string
+	AuthToken string
+	Config    *config.Manager
+	Store     *store.Store
+	Git       *git.Manager
+	PTY       *pty.Manager
+	Chat      *chat.Runner
+	Events    *EventHub
+	UIHandler http.Handler
+}
+
+// NewServer constructs an HTTP handler serving all Cove APIs, WebSockets, and UI.
+func NewServer(opts Options) *Server {
+	s := &Server{
+		version:   opts.Version,
+		authToken: opts.AuthToken,
+		cfgMgr:    opts.Config,
+		store:     opts.Store,
+		gitMgr:    opts.Git,
+		ptyMgr:    opts.PTY,
+		chatRun:   opts.Chat,
+		events:    opts.Events,
+		uiHandler: opts.UIHandler,
+		mux:       http.NewServeMux(),
+	}
+	s.registerRoutes()
+	return s
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) registerRoutes() {
+	// Public / auth bootstrap endpoints
+	s.mux.HandleFunc("GET /api/health", s.handleHealth)
+	s.mux.HandleFunc("POST /api/auth/session", s.handleAuthSession)
+
+	// Config
+	s.mux.HandleFunc("GET /api/config", s.requireAuth(s.handleGetConfig))
+	s.mux.HandleFunc("PUT /api/config", s.requireAuth(s.handlePutConfig))
+
+	// Repos
+	s.mux.HandleFunc("GET /api/repos", s.requireAuth(s.handleListRepos))
+	s.mux.HandleFunc("POST /api/repos", s.requireAuth(s.handleCreateRepo))
+	s.mux.HandleFunc("DELETE /api/repos/{id}", s.requireAuth(s.handleDeleteRepo))
+	s.mux.HandleFunc("GET /api/repos/{id}/branches", s.requireAuth(s.handleListBranches))
+
+	// Worktrees
+	s.mux.HandleFunc("GET /api/worktrees", s.requireAuth(s.handleListWorktrees))
+	s.mux.HandleFunc("POST /api/worktrees", s.requireAuth(s.handleCreateWorktree))
+	s.mux.HandleFunc("DELETE /api/worktrees/{id}", s.requireAuth(s.handleDeleteWorktree))
+	s.mux.HandleFunc("GET /api/worktrees/{id}/diff", s.requireAuth(s.handleWorktreeDiff))
+
+	// Adapters
+	s.mux.HandleFunc("GET /api/adapters", s.requireAuth(s.handleGetAdapters))
+	s.mux.HandleFunc("PUT /api/adapters", s.requireAuth(s.handlePutAdapters))
+	s.mux.HandleFunc("POST /api/adapters", s.requireAuth(s.handleCreateAdapter))
+	s.mux.HandleFunc("PUT /api/adapters/{id}", s.requireAuth(s.handlePutAdapterByID))
+	s.mux.HandleFunc("DELETE /api/adapters/{id}", s.requireAuth(s.handleDeleteAdapter))
+
+	// Sessions & Chat messages
+	s.mux.HandleFunc("GET /api/sessions", s.requireAuth(s.handleListSessions))
+	s.mux.HandleFunc("POST /api/sessions", s.requireAuth(s.handleCreateSession))
+	s.mux.HandleFunc("PATCH /api/sessions/{id}", s.requireAuth(s.handlePatchSession))
+	s.mux.HandleFunc("DELETE /api/sessions/{id}", s.requireAuth(s.handleDeleteSession))
+	s.mux.HandleFunc("POST /api/sessions/{id}/stop", s.requireAuth(s.handleStopSession))
+	s.mux.HandleFunc("GET /api/sessions/{id}/messages", s.requireAuth(s.handleListMessages))
+	s.mux.HandleFunc("POST /api/sessions/{id}/messages", s.requireAuth(s.handlePostMessage))
+
+	// WebSockets
+	s.mux.HandleFunc("GET /ws/sessions/{id}", s.handleSessionWS)
+	s.mux.HandleFunc("GET /ws/events", s.handleEventsWS)
+
+	// Embedded offline frontend
+	if s.uiHandler != nil {
+		s.mux.Handle("/", s.uiHandler)
+	}
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	gitInfo := s.gitMgr.Check(ctx)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":        "ok",
+		"version":       s.version,
+		"dataDir":       s.cfgMgr.DataDir(),
+		"workspacesDir": s.cfgMgr.WorkspacesDir(),
+		"git":           gitInfo,
+		"authenticated": s.isAuthenticated(r),
+	})
+}
+
+func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"config":        s.cfgMgr.Get(),
+		"dataDir":       s.cfgMgr.DataDir(),
+		"configPath":    s.cfgMgr.ConfigPath(),
+		"workspacesDir": s.cfgMgr.WorkspacesDir(),
+	})
+}
+
+func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
+	var body config.Config
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	updated, err := s.cfgMgr.Update(body)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.events.Publish("config.updated", updated)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"config":        updated,
+		"dataDir":       s.cfgMgr.DataDir(),
+		"configPath":    s.cfgMgr.ConfigPath(),
+		"workspacesDir": s.cfgMgr.WorkspacesDir(),
+	})
+}
+
+func (s *Server) handleListRepos(w http.ResponseWriter, r *http.Request) {
+	repos, err := s.store.ListRepos(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"repos": repos})
+}
+
+func (s *Server) handleCreateRepo(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		RootPath string `json:"rootPath"`
+		Name     string `json:"name"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	info, err := s.gitMgr.ValidateRepo(r.Context(), body.RootPath)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	name := strings.TrimSpace(body.Name)
+	if name == "" {
+		name = info.Name
+	}
+	color, _ := s.store.NextRepoColor(r.Context())
+	repo := store.Repo{
+		ID:            "repo_" + uuid.NewString()[:10],
+		Name:          name,
+		RootPath:      info.RootPath,
+		DefaultBranch: info.DefaultBranch,
+		Color:         color,
+		CreatedAt:     time.Now().UnixMilli(),
+	}
+	if err := s.store.CreateRepo(r.Context(), repo); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unique") {
+			writeError(w, http.StatusConflict, "repository already exists")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.events.Publish("repo.created", repo)
+	writeJSON(w, http.StatusCreated, map[string]any{"repo": repo})
+}
+
+func (s *Server) handleDeleteRepo(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	// Stop active sessions in all worktrees belonging to this repo first.
+	wts, _ := s.store.ListWorktrees(r.Context(), id)
+	for _, wt := range wts {
+		s.stopWorktreeSessions(r.Context(), wt.ID)
+	}
+	if err := s.store.DeleteRepo(r.Context(), id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "repo not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.events.Publish("repo.deleted", map[string]any{"id": id})
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (s *Server) handleListBranches(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	repo, err := s.store.GetRepo(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "repo not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	branches, err := s.gitMgr.ListBranches(r.Context(), repo.RootPath)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"branches": branches, "defaultBranch": repo.DefaultBranch})
+}
+
+func (s *Server) handleListWorktrees(w http.ResponseWriter, r *http.Request) {
+	repoID := strings.TrimSpace(r.URL.Query().Get("repoId"))
+	wts, err := s.store.ListWorktrees(r.Context(), repoID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"worktrees": wts})
+}
+
+func (s *Server) handleCreateWorktree(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		RepoID     string `json:"repoId"`
+		Name       string `json:"name"`
+		Branch     string `json:"branch"`
+		BaseBranch string `json:"baseBranch"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	repo, err := s.store.GetRepo(r.Context(), body.RepoID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "repo not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	name := strings.TrimSpace(body.Name)
+	slug := git.SanitizeBranchSlug(name)
+	if slug == "" {
+		slug = "wt-" + uuid.NewString()[:6]
+		if name == "" {
+			name = slug
+		}
+	}
+
+	branch := strings.TrimSpace(body.Branch)
+	if branch == "" {
+		branch = "cove/" + slug
+	}
+	baseBranch := strings.TrimSpace(body.BaseBranch)
+	if baseBranch == "" {
+		baseBranch = repo.DefaultBranch
+	}
+
+	repoSlug := git.SanitizeBranchSlug(repo.Name)
+	if repoSlug == "" {
+		repoSlug = repo.ID
+	}
+	targetPath := filepath.Join(s.cfgMgr.WorkspacesDir(), repoSlug, slug)
+	if _, statErr := os.Stat(targetPath); statErr == nil {
+		targetPath = filepath.Join(s.cfgMgr.WorkspacesDir(), repoSlug, slug+"-"+uuid.NewString()[:4])
+	}
+
+	if err := s.gitMgr.CreateWorktree(r.Context(), repo.RootPath, targetPath, branch, baseBranch); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	wt := store.Worktree{
+		ID:        "wt_" + uuid.NewString()[:10],
+		RepoID:    repo.ID,
+		Name:      name,
+		Branch:    branch,
+		Path:      targetPath,
+		CreatedAt: time.Now().UnixMilli(),
+	}
+	if err := s.store.CreateWorktree(r.Context(), wt); err != nil {
+		_ = s.gitMgr.RemoveWorktree(r.Context(), repo.RootPath, targetPath, true)
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	s.events.Publish("worktree.created", wt)
+	writeJSON(w, http.StatusCreated, map[string]any{"worktree": wt})
+}
+
+func (s *Server) handleDeleteWorktree(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	force := r.URL.Query().Get("force") == "true" || r.URL.Query().Get("force") == "1"
+
+	wt, err := s.store.GetWorktree(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "worktree not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	// Stop all active PTY & Chat sessions inside this worktree so no open file handles lock Windows dirs.
+	s.stopWorktreeSessions(r.Context(), wt.ID)
+
+	repo, repoErr := s.store.GetRepo(r.Context(), wt.RepoID)
+	if repoErr == nil {
+		if err := s.gitMgr.RemoveWorktree(r.Context(), repo.RootPath, wt.Path, force); err != nil {
+			// Retry once with force if not forced and user didn't explicitly forbid? Return clear error if dirty.
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
+	if err := s.store.DeleteWorktree(r.Context(), wt.ID); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	s.events.Publish("worktree.deleted", map[string]any{"id": wt.ID, "repoId": wt.RepoID})
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (s *Server) handleWorktreeDiff(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	wt, err := s.store.GetWorktree(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "worktree not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	file := strings.TrimSpace(r.URL.Query().Get("file"))
+	if file != "" {
+		diffRes, err := s.gitMgr.FileDiff(r.Context(), wt.Path, file)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, diffRes)
+		return
+	}
+
+	files, err := s.gitMgr.ListChanges(r.Context(), wt.Path)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"worktreeId": wt.ID,
+		"files":      files,
+	})
+}
+
+func (s *Server) handleGetAdapters(w http.ResponseWriter, r *http.Request) {
+	cfg := s.cfgMgr.Get()
+	statuses := adapter.DetectAll(cfg.Adapters)
+	writeJSON(w, http.StatusOK, map[string]any{"adapters": statuses})
+}
+
+func (s *Server) handlePutAdapters(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Adapters map[string]config.AdapterConfig `json:"adapters"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if body.Adapters == nil {
+		writeError(w, http.StatusBadRequest, "adapters map is required")
+		return
+	}
+	updated, err := s.cfgMgr.ReplaceAdapters(body.Adapters)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	statuses := adapter.DetectAll(updated)
+	s.events.Publish("adapters.updated", statuses)
+	writeJSON(w, http.StatusOK, map[string]any{"adapters": statuses})
+}
+
+func (s *Server) handleCreateAdapter(w http.ResponseWriter, r *http.Request) {
+	var body config.AdapterConfig
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if strings.TrimSpace(body.ID) == "" {
+		body.ID = "custom_" + uuid.NewString()[:6]
+	}
+	saved, err := s.cfgMgr.UpsertAdapter(body)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	statuses := adapter.DetectAll(s.cfgMgr.Get().Adapters)
+	s.events.Publish("adapters.updated", statuses)
+	writeJSON(w, http.StatusCreated, map[string]any{"adapter": saved, "adapters": statuses})
+}
+
+func (s *Server) handlePutAdapterByID(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var body config.AdapterConfig
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	body.ID = id
+	saved, err := s.cfgMgr.UpsertAdapter(body)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	statuses := adapter.DetectAll(s.cfgMgr.Get().Adapters)
+	s.events.Publish("adapters.updated", statuses)
+	writeJSON(w, http.StatusOK, map[string]any{"adapter": saved, "adapters": statuses})
+}
+
+func (s *Server) handleDeleteAdapter(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.cfgMgr.DeleteAdapter(id); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeError(w, http.StatusNotFound, "adapter not found")
+			return
+		}
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	statuses := adapter.DetectAll(s.cfgMgr.Get().Adapters)
+	s.events.Publish("adapters.updated", statuses)
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "adapters": statuses})
+}
+
+func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	wtID := strings.TrimSpace(r.URL.Query().Get("worktreeId"))
+	sessions, err := s.store.ListSessions(r.Context(), wtID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
+}
+
+func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		WorktreeID string `json:"worktreeId"`
+		AdapterID  string `json:"adapterId"`
+		Title      string `json:"title"`
+		Mode       string `json:"mode"` // chat | terminal
+		Model      string `json:"model"`
+		Cols       int    `json:"cols"`
+		Rows       int    `json:"rows"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	wt, err := s.store.GetWorktree(r.Context(), body.WorktreeID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "worktree not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	ad, ok := s.cfgMgr.GetAdapter(body.AdapterID)
+	if !ok {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("unknown adapter %q", body.AdapterID))
+		return
+	}
+
+	cfg := s.cfgMgr.Get()
+	mode := strings.TrimSpace(body.Mode)
+	if mode != "chat" && mode != "terminal" {
+		mode = cfg.DefaultViewMode
+	}
+	if mode != "chat" && mode != "terminal" {
+		mode = "chat"
+	}
+
+	model := strings.TrimSpace(body.Model)
+	if model == "" {
+		model = ad.DefaultModel
+	}
+	title := strings.TrimSpace(body.Title)
+	if title == "" {
+		title = ad.Name
+	}
+
+	sessID := "sess_" + uuid.NewString()[:12]
+	logPath := filepath.Join(s.cfgMgr.LogsDir(), sessID+".log")
+	now := time.Now().UnixMilli()
+
+	sess := store.Session{
+		ID:         sessID,
+		WorktreeID: wt.ID,
+		AdapterID:  ad.ID,
+		Title:      title,
+		Status:     "idle",
+		Mode:       mode,
+		Model:      model,
+		LogPath:    logPath,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+
+	if mode == "terminal" {
+		sess.Status = "starting"
+	}
+
+	if err := s.store.CreateSession(r.Context(), sess); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	if mode == "terminal" {
+		if err := s.startSessionPTY(r.Context(), &sess, wt, ad, body.Cols, body.Rows); err != nil {
+			_ = s.store.DeleteSession(r.Context(), sess.ID)
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
+	s.events.Publish("session.created", sess)
+	writeJSON(w, http.StatusCreated, map[string]any{"session": sess})
+}
+
+func (s *Server) startSessionPTY(ctx context.Context, sess *store.Session, wt store.Worktree, ad config.AdapterConfig, cols, rows int) error {
+	spec, err := adapter.BuildInteractiveSpec(ad, wt.Path, sess.Model)
+	if err != nil {
+		return err
+	}
+	ptySess, err := s.ptyMgr.Start(pty.StartOptions{
+		SessionID:  sess.ID,
+		Executable: spec.Executable,
+		Args:       spec.Args,
+		Cwd:        spec.Cwd,
+		Env:        spec.Env,
+		LogPath:    sess.LogPath,
+		Cols:       cols,
+		Rows:       rows,
+	})
+	if err != nil {
+		return err
+	}
+	pid := ptySess.PID
+	sess.PID = &pid
+	sess.Status = "running"
+	_ = s.store.UpdateSessionStatus(ctx, sess.ID, "running", &pid, nil)
+	return nil
+}
+
+func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var body struct {
+		Title *string `json:"title"`
+		Mode  *string `json:"mode"`
+		Model *string `json:"model"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	updated, err := s.store.UpdateSessionFields(r.Context(), id, body.Title, body.Mode, body.Model, nil)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "session not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.events.Publish("session.updated", updated)
+	writeJSON(w, http.StatusOK, map[string]any{"session": updated})
+}
+
+func (s *Server) handleStopSession(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, err := s.store.GetSession(r.Context(), id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "session not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.chatRun.Stop(id)
+	_ = s.ptyMgr.Stop(id)
+	updated, _ := s.store.GetSession(r.Context(), id)
+	writeJSON(w, http.StatusOK, map[string]any{"stopped": true, "session": updated})
+}
+
+func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	sess, err := s.store.GetSession(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "session not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	s.chatRun.Stop(id)
+	_ = s.ptyMgr.Stop(id)
+
+	if err := s.store.DeleteSession(r.Context(), id); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if sess.LogPath != "" {
+		_ = os.Remove(sess.LogPath)
+	}
+	s.events.Publish("session.deleted", map[string]any{"id": id, "worktreeId": sess.WorktreeID})
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, err := s.store.GetSession(r.Context(), id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "session not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	msgs, err := s.store.ListMessages(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs})
+}
+
+func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var body struct {
+		Prompt string `json:"prompt"`
+		Model  string `json:"model"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	sess, err := s.store.GetSession(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "session not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	wt, err := s.store.GetWorktree(r.Context(), sess.WorktreeID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "worktree not found")
+		return
+	}
+
+	ad, ok := s.cfgMgr.GetAdapter(sess.AdapterID)
+	if !ok {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("adapter %q not configured", sess.AdapterID))
+		return
+	}
+
+	turn, err := s.chatRun.SendMessage(r.Context(), sess, wt, ad, body.Prompt, body.Model)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, turn)
+}
+
+func (s *Server) handleSessionWS(w http.ResponseWriter, r *http.Request) {
+	if !s.isAllowedOrigin(r) {
+		writeError(w, http.StatusForbidden, "origin not allowed")
+		return
+	}
+	if !s.isAuthenticated(r) {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	id := r.PathValue("id")
+	sess, err := s.store.GetSession(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+
+	// If the user switched to Terminal view on a Chat-created session, auto-start ConPTY on demand.
+	if _, running := s.ptyMgr.Get(id); !running && r.URL.Query().Get("autostart") == "1" {
+		if wt, wtErr := s.store.GetWorktree(r.Context(), sess.WorktreeID); wtErr == nil {
+			if ad, ok := s.cfgMgr.GetAdapter(sess.AdapterID); ok {
+				_ = s.startSessionPTY(r.Context(), &sess, wt, ad, 120, 32)
+			}
+		}
+	}
+
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		InsecureSkipVerify: true, // Origin validated explicitly via isAllowedOrigin above.
+	})
+	if err != nil {
+		return
+	}
+	defer conn.CloseNow()
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	replay, evCh, unsub, active := s.ptyMgr.Subscribe(id)
+	if !active {
+		// Session is not actively running a PTY; replay persisted log file if available.
+		logData, _ := pty.ReadLogFallback(sess.LogPath)
+		if len(logData) > 0 {
+			_ = writeWSJSON(ctx, conn, map[string]any{"type": "replay", "data": string(logData)})
+		}
+		code := 0
+		if sess.ExitCode != nil {
+			code = *sess.ExitCode
+		}
+		_ = writeWSJSON(ctx, conn, map[string]any{"type": "exit", "code": code})
+		_ = conn.Close(websocket.StatusNormalClosure, "session exited")
+		return
+	}
+	defer unsub()
+
+	if len(replay) > 0 {
+		if err := writeWSJSON(ctx, conn, map[string]any{"type": "replay", "data": string(replay)}); err != nil {
+			return
+		}
+	}
+
+	// Reader goroutine for client input & resize frames
+	go func() {
+		defer cancel()
+		for {
+			_, raw, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var frame struct {
+				Type string `json:"type"`
+				Data string `json:"data"`
+				Cols int    `json:"cols"`
+				Rows int    `json:"rows"`
+			}
+			if err := json.Unmarshal(raw, &frame); err != nil {
+				continue
+			}
+			switch frame.Type {
+			case "input":
+				if frame.Data != "" {
+					_ = s.ptyMgr.Write(id, []byte(frame.Data))
+				}
+			case "resize":
+				if frame.Cols > 0 && frame.Rows > 0 {
+					_ = s.ptyMgr.Resize(id, frame.Cols, frame.Rows)
+				}
+			}
+		}
+	}()
+
+	var pendingUTF8 []byte
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev, ok := <-evCh:
+			if !ok {
+				if len(pendingUTF8) > 0 {
+					_ = writeWSJSON(ctx, conn, map[string]any{"type": "output", "data": string(pendingUTF8)})
+				}
+				return
+			}
+			switch ev.Type {
+			case "output":
+				combined := append(pendingUTF8, ev.Data...)
+				valid, rem := splitCompleteUTF8(combined)
+				pendingUTF8 = rem
+				if len(valid) > 0 {
+					if err := writeWSJSON(ctx, conn, map[string]any{"type": "output", "data": string(valid)}); err != nil {
+						return
+					}
+				}
+			case "exit":
+				if len(pendingUTF8) > 0 {
+					_ = writeWSJSON(ctx, conn, map[string]any{"type": "output", "data": string(pendingUTF8)})
+					pendingUTF8 = nil
+				}
+				_ = writeWSJSON(ctx, conn, map[string]any{"type": "exit", "code": ev.ExitCode})
+				_ = conn.Close(websocket.StatusNormalClosure, "process exited")
+				return
+			}
+		}
+	}
+}
+
+func splitCompleteUTF8(b []byte) (valid []byte, remainder []byte) {
+	if len(b) == 0 {
+		return nil, nil
+	}
+	// Check up to the last 3 bytes for an incomplete trailing UTF-8 sequence.
+	maxCheck := 3
+	if len(b) < maxCheck {
+		maxCheck = len(b)
+	}
+	for i := 1; i <= maxCheck; i++ {
+		start := len(b) - i
+		firstByte := b[start]
+		if firstByte&0x80 == 0 {
+			// ASCII byte ends cleanly
+			return b, nil
+		}
+		if firstByte&0xC0 == 0xC0 {
+			// Leading byte of multi-byte UTF-8 sequence
+			if !utf8.FullRune(b[start:]) {
+				rem := make([]byte, len(b)-start)
+				copy(rem, b[start:])
+				return b[:start], rem
+			}
+			return b, nil
+		}
+	}
+	return b, nil
+}
+
+func (s *Server) handleEventsWS(w http.ResponseWriter, r *http.Request) {
+	if !s.isAllowedOrigin(r) {
+		writeError(w, http.StatusForbidden, "origin not allowed")
+		return
+	}
+	if !s.isAuthenticated(r) {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		InsecureSkipVerify: true,
+	})
+	if err != nil {
+		return
+	}
+	defer conn.CloseNow()
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	ch, unsub := s.events.Subscribe()
+	defer unsub()
+
+	// Drain client messages/pings so close frames are observed promptly.
+	go func() {
+		defer cancel()
+		for {
+			if _, _, err := conn.Read(ctx); err != nil {
+				return
+			}
+		}
+	}()
+
+	ticker := time.NewTicker(25 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			pingCtx, pingCancel := context.WithTimeout(ctx, 5*time.Second)
+			err := conn.Ping(pingCtx)
+			pingCancel()
+			if err != nil {
+				return
+			}
+		case payload, ok := <-ch:
+			if !ok {
+				return
+			}
+			writeCtx, writeCancel := context.WithTimeout(ctx, 5*time.Second)
+			err := conn.Write(writeCtx, websocket.MessageText, payload)
+			writeCancel()
+			if err != nil {
+				return
+			}
+		}
+	}
+}
+
+func (s *Server) stopWorktreeSessions(ctx context.Context, worktreeID string) {
+	sessions, err := s.store.ListSessions(ctx, worktreeID)
+	if err != nil {
+		return
+	}
+	for _, sess := range sessions {
+		s.chatRun.Stop(sess.ID)
+		_ = s.ptyMgr.Stop(sess.ID)
+	}
+}
+
+func writeWSJSON(ctx context.Context, conn *websocket.Conn, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return conn.Write(writeCtx, websocket.MessageText, b)
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2*1024*1024))
+	if err := dec.Decode(dst); err != nil {
+		return fmt.Errorf("invalid json payload: %w", err)
+	}
+	return nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]any{"error": msg})
+}

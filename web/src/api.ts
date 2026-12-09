@@ -1,0 +1,180 @@
+import type {
+  AdapterConfig,
+  AdapterStatus,
+  ChatMessage,
+  ConfigResponse,
+  CoveConfig,
+  DiffResult,
+  FileChange,
+  HealthInfo,
+  Repo,
+  Session,
+  ViewMode,
+  Worktree,
+} from './types';
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    credentials: 'same-origin',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers ?? {}),
+    },
+    ...init,
+  });
+
+  const text = await res.text();
+  let data: any = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = { error: text };
+    }
+  }
+  if (!res.ok) {
+    const msg = data?.error || `HTTP ${res.status}`;
+    throw new Error(msg);
+  }
+  return data as T;
+}
+
+/**
+ * Extracts `#token=<authToken>` from URL hash if present, exchanges it for an HttpOnly
+ * SameSite=Strict session cookie via POST /api/auth/session, and strips the hash.
+ */
+export async function bootstrapAuth(): Promise<HealthInfo> {
+  const hash = window.location.hash || '';
+  const match = hash.match(/token=([a-fA-F0-9]+)/);
+  if (match && match[1]) {
+    const token = match[1];
+    try {
+      await request('/api/auth/session', {
+        method: 'POST',
+        body: JSON.stringify({ token }),
+      });
+    } finally {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
+  }
+  return api.health();
+}
+
+export function wsURL(path: string): string {
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}${path}`;
+}
+
+export const api = {
+  health: () => request<HealthInfo>('/api/health'),
+
+  getConfig: () => request<ConfigResponse>('/api/config'),
+  updateConfig: (cfg: CoveConfig) =>
+    request<ConfigResponse>('/api/config', {
+      method: 'PUT',
+      body: JSON.stringify(cfg),
+    }),
+
+  listRepos: async () => (await request<{ repos: Repo[] }>('/api/repos')).repos,
+  addRepo: async (rootPath: string, name?: string) =>
+    (
+      await request<{ repo: Repo }>('/api/repos', {
+        method: 'POST',
+        body: JSON.stringify({ rootPath, name }),
+      })
+    ).repo,
+  deleteRepo: (id: string) => request<{ deleted: boolean }>(`/api/repos/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listBranches: (repoId: string) =>
+    request<{ branches: string[]; defaultBranch: string }>(`/api/repos/${encodeURIComponent(repoId)}/branches`),
+
+  listWorktrees: async (repoId?: string) => {
+    const q = repoId ? `?repoId=${encodeURIComponent(repoId)}` : '';
+    return (await request<{ worktrees: Worktree[] }>(`/api/worktrees${q}`)).worktrees;
+  },
+  createWorktree: async (payload: { repoId: string; name: string; branch?: string; baseBranch?: string }) =>
+    (
+      await request<{ worktree: Worktree }>('/api/worktrees', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      })
+    ).worktree,
+  deleteWorktree: (id: string, force = false) =>
+    request<{ deleted: boolean }>(`/api/worktrees/${encodeURIComponent(id)}?force=${force ? 'true' : 'false'}`, {
+      method: 'DELETE',
+    }),
+  listChanges: async (worktreeId: string) =>
+    (await request<{ files: FileChange[] }>(`/api/worktrees/${encodeURIComponent(worktreeId)}/diff`)).files,
+  getFileDiff: (worktreeId: string, file: string) =>
+    request<DiffResult>(`/api/worktrees/${encodeURIComponent(worktreeId)}/diff?file=${encodeURIComponent(file)}`),
+
+  listAdapters: async () => (await request<{ adapters: AdapterStatus[] }>('/api/adapters')).adapters,
+  saveAdapter: async (adapter: AdapterConfig) =>
+    (
+      await request<{ adapter: AdapterConfig; adapters: AdapterStatus[] }>(
+        `/api/adapters/${encodeURIComponent(adapter.id)}`,
+        {
+          method: 'PUT',
+          body: JSON.stringify(adapter),
+        },
+      )
+    ).adapters,
+  createAdapter: async (adapter: AdapterConfig) =>
+    (
+      await request<{ adapter: AdapterConfig; adapters: AdapterStatus[] }>('/api/adapters', {
+        method: 'POST',
+        body: JSON.stringify(adapter),
+      })
+    ).adapters,
+  deleteAdapter: async (id: string) =>
+    (
+      await request<{ deleted: boolean; adapters: AdapterStatus[] }>(`/api/adapters/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      })
+    ).adapters,
+
+  listSessions: async (worktreeId?: string) => {
+    const q = worktreeId ? `?worktreeId=${encodeURIComponent(worktreeId)}` : '';
+    return (await request<{ sessions: Session[] }>(`/api/sessions${q}`)).sessions;
+  },
+  createSession: async (payload: {
+    worktreeId: string;
+    adapterId: string;
+    title?: string;
+    mode?: ViewMode;
+    model?: string;
+    cols?: number;
+    rows?: number;
+  }) =>
+    (
+      await request<{ session: Session }>('/api/sessions', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      })
+    ).session,
+  patchSession: async (id: string, patch: { title?: string; mode?: ViewMode; model?: string }) =>
+    (
+      await request<{ session: Session }>(`/api/sessions/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      })
+    ).session,
+  stopSession: (id: string) =>
+    request<{ stopped: boolean; session: Session }>(`/api/sessions/${encodeURIComponent(id)}/stop`, {
+      method: 'POST',
+    }),
+  deleteSession: (id: string) =>
+    request<{ deleted: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  listMessages: async (sessionId: string) =>
+    (await request<{ messages: ChatMessage[] }>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`)).messages,
+  sendMessage: (sessionId: string, prompt: string, model?: string) =>
+    request<{ userMessage: ChatMessage; assistantMessage: ChatMessage }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/messages`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ prompt, model }),
+      },
+    ),
+};

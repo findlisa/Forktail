@@ -1,7 +1,8 @@
 ﻿# Build outputs
-dist/
+/dist/
 *.exe
-internal/ui/dist/
+internal/ui/dist/*
+!internal/ui/dist/.gitkeep
 
 # Portable runtime data
 data/
@@ -9,6 +10,7 @@ data/
 # Frontend
 web/node_modules/
 web/.vite/
+*.tsbuildinfo
 
 # OS & Editors
 .DS_Store

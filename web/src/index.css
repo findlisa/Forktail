@@ -1,0 +1,123 @@
+@import "tailwindcss";
+@import "@xterm/xterm/css/xterm.css";
+
+:root {
+  --bg-sidebar: #f1f3f7;
+  --bg-canvas: #ffffff;
+  --bg-surface: #f7f8fb;
+  --bg-elevated: #ffffff;
+  --bg-hover: #e8ecf4;
+  --bg-active: #e2e9f8;
+  --border: #e5e8f0;
+  --border-strong: #cdd4e3;
+  --text-primary: #141925;
+  --text-secondary: #4c566a;
+  --text-muted: #7c869a;
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-soft: #e8f0fe;
+  --user-bubble: #eef4ff;
+  --user-bubble-border: #d5e3ff;
+  --code-bg: #f4f6fa;
+  --diff-add-bg: #ecfdf3;
+  --diff-add-text: #15623a;
+  --diff-del-bg: #fef2f2;
+  --diff-del-text: #b42318;
+  --diff-hunk-bg: #eef4ff;
+  --diff-hunk-text: #1d4ed8;
+  --shadow-modal: 0 20px 50px rgba(15, 23, 42, 0.14);
+}
+
+html.dark {
+  --bg-sidebar: #141821;
+  --bg-canvas: #0e1118;
+  --bg-surface: #161b26;
+  --bg-elevated: #1c2230;
+  --bg-hover: #21293a;
+  --bg-active: #223252;
+  --border: #252d3e;
+  --border-strong: #37435c;
+  --text-primary: #edf2f9;
+  --text-secondary: #a5b1c7;
+  --text-muted: #71809b;
+  --accent: #60a5fa;
+  --accent-hover: #3b82f6;
+  --accent-soft: #1b2c4a;
+  --user-bubble: #1a2a47;
+  --user-bubble-border: #29416e;
+  --code-bg: #151b26;
+  --diff-add-bg: rgba(16, 185, 129, 0.14);
+  --diff-add-text: #6ee7b7;
+  --diff-del-bg: rgba(239, 68, 68, 0.14);
+  --diff-del-text: #fca5a5;
+  --diff-hunk-bg: rgba(96, 165, 250, 0.12);
+  --diff-hunk-text: #93c5fd;
+  --shadow-modal: 0 24px 60px rgba(0, 0, 0, 0.55);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+  font-size: 13.5px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+code,
+pre,
+.font-mono {
+  font-family: "Cascadia Mono", "Cascadia Code", "Consolas", "Courier New", monospace;
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
+
+/* Xterm container polish */
+.xterm {
+  height: 100%;
+  padding: 8px 10px;
+}
+
+.xterm-viewport {
+  overflow-y: auto !important;
+}
+
+@keyframes pulse-dot {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.4;
+  }
+}
+
+.animate-pulse-dot {
+  animation: pulse-dot 1.4s ease-in-out infinite;
+}

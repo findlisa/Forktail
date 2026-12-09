@@ -1,0 +1,517 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+// RepoColorPalette defines distinct high-contrast colors assigned to added repos.
+var RepoColorPalette = []string{
+	"#2563eb", // blue
+	"#7c3aed", // violet
+	"#059669", // emerald
+	"#d97706", // amber
+	"#e11d48", // rose
+	"#0891b2", // cyan
+	"#4f46e5", // indigo
+	"#ea580c", // orange
+}
+
+// Repo represents a registered local Git repository.
+type Repo struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	RootPath      string `json:"rootPath"`
+	DefaultBranch string `json:"defaultBranch"`
+	Color         string `json:"color"`
+	CreatedAt     int64  `json:"createdAt"`
+}
+
+// Worktree represents a managed Git worktree belonging to a Repo.
+type Worktree struct {
+	ID        string `json:"id"`
+	RepoID    string `json:"repoId"`
+	Name      string `json:"name"`
+	Branch    string `json:"branch"`
+	Path      string `json:"path"`
+	CreatedAt int64  `json:"createdAt"`
+}
+
+// Session represents an agent or terminal session bound to a Worktree.
+type Session struct {
+	ID         string `json:"id"`
+	WorktreeID string `json:"worktreeId"`
+	AdapterID  string `json:"adapterId"`
+	Title      string `json:"title"`
+	PID        *int   `json:"pid,omitempty"`
+	Status     string `json:"status"` // starting | running | waiting | idle | exited
+	Mode       string `json:"mode"`   // chat | terminal
+	Model      string `json:"model"`
+	CLISession string `json:"cliSession,omitempty"`
+	ExitCode   *int   `json:"exitCode,omitempty"`
+	LogPath    string `json:"logPath"`
+	CreatedAt  int64  `json:"createdAt"`
+	UpdatedAt  int64  `json:"updatedAt"`
+}
+
+// Message represents a persisted Chat turn message.
+type Message struct {
+	ID         string `json:"id"`
+	SessionID  string `json:"sessionId"`
+	Role       string `json:"role"` // user | assistant
+	Content    string `json:"content"`
+	StepsJSON  string `json:"stepsJson"`
+	Model      string `json:"model"`
+	DurationMs *int64 `json:"durationMs,omitempty"`
+	CreatedAt  int64  `json:"createdAt"`
+}
+
+// Store wraps pure-Go SQLite persistence for Cove.
+type Store struct {
+	db *sql.DB
+}
+
+// Open initializes the SQLite database in WAL mode with foreign keys enabled,
+// creates the schema if missing, and reconciles stale active sessions.
+func Open(dbPath string) (*Store, error) {
+	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)", dbPath)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite %s: %w", dbPath, err)
+	}
+	// SQLite handles concurrent readers best with a single writer connection pool or limited pool;
+	// limiting MaxOpenConns to 1 eliminates SQLITE_BUSY write contention in a single-user local app.
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping sqlite: %w", err)
+	}
+
+	s := &Store{db: db}
+	if err := s.migrate(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate sqlite: %w", err)
+	}
+	if err := s.ReconcileStaleSessions(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("reconcile stale sessions: %w", err)
+	}
+	return s, nil
+}
+
+// Close closes the underlying SQLite connection.
+func (s *Store) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+func (s *Store) migrate() error {
+	const schema = `
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS repos (
+  id             TEXT PRIMARY KEY,
+  name           TEXT NOT NULL,
+  root_path      TEXT NOT NULL UNIQUE,
+  default_branch TEXT NOT NULL DEFAULT 'main',
+  color          TEXT NOT NULL DEFAULT '#2563eb',
+  created_at     INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS worktrees (
+  id         TEXT PRIMARY KEY,
+  repo_id    TEXT NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+  name       TEXT NOT NULL,
+  branch     TEXT NOT NULL,
+  path       TEXT NOT NULL UNIQUE,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  id          TEXT PRIMARY KEY,
+  worktree_id TEXT NOT NULL REFERENCES worktrees(id) ON DELETE CASCADE,
+  adapter_id  TEXT NOT NULL,
+  title       TEXT NOT NULL,
+  pid         INTEGER,
+  status      TEXT NOT NULL,
+  mode        TEXT NOT NULL DEFAULT 'chat',
+  model       TEXT NOT NULL DEFAULT '',
+  cli_session TEXT NOT NULL DEFAULT '',
+  exit_code   INTEGER,
+  log_path    TEXT NOT NULL,
+  created_at  INTEGER NOT NULL,
+  updated_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+  id          TEXT PRIMARY KEY,
+  session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  role        TEXT NOT NULL,
+  content     TEXT NOT NULL,
+  steps_json  TEXT NOT NULL DEFAULT '[]',
+  model       TEXT NOT NULL DEFAULT '',
+  duration_ms INTEGER,
+  created_at  INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_worktrees_repo_id ON worktrees(repo_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_worktree_id ON sessions(worktree_id);
+CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id, created_at);
+`
+	if _, err := s.db.Exec(schema); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ReconcileStaleSessions marks any sessions left in starting/running/waiting from a prior run as exited.
+func (s *Store) ReconcileStaleSessions() error {
+	now := time.Now().UnixMilli()
+	_, err := s.db.Exec(
+		`UPDATE sessions SET status = 'exited', pid = NULL, updated_at = ? WHERE status IN ('starting', 'running', 'waiting')`,
+		now,
+	)
+	return err
+}
+
+// NextRepoColor picks the next distinct color from RepoColorPalette based on existing repo count.
+func (s *Store) NextRepoColor(ctx context.Context) (string, error) {
+	var count int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM repos`).Scan(&count); err != nil {
+		return RepoColorPalette[0], err
+	}
+	return RepoColorPalette[count%len(RepoColorPalette)], nil
+}
+
+// CreateRepo inserts a new repository.
+func (s *Store) CreateRepo(ctx context.Context, repo Repo) error {
+	if repo.CreatedAt == 0 {
+		repo.CreatedAt = time.Now().UnixMilli()
+	}
+	if repo.Color == "" {
+		c, err := s.NextRepoColor(ctx)
+		if err == nil {
+			repo.Color = c
+		} else {
+			repo.Color = RepoColorPalette[0]
+		}
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO repos (id, name, root_path, default_branch, color, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+		repo.ID, repo.Name, repo.RootPath, repo.DefaultBranch, repo.Color, repo.CreatedAt,
+	)
+	return err
+}
+
+// ListRepos returns all registered repositories ordered by creation time.
+func (s *Store) ListRepos(ctx context.Context) ([]Repo, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, name, root_path, default_branch, color, created_at FROM repos ORDER BY created_at ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []Repo{}
+	for rows.Next() {
+		var r Repo
+		if err := rows.Scan(&r.ID, &r.Name, &r.RootPath, &r.DefaultBranch, &r.Color, &r.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// GetRepo returns a single repository by ID.
+func (s *Store) GetRepo(ctx context.Context, id string) (Repo, error) {
+	var r Repo
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, name, root_path, default_branch, color, created_at FROM repos WHERE id = ?`, id,
+	).Scan(&r.ID, &r.Name, &r.RootPath, &r.DefaultBranch, &r.Color, &r.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Repo{}, sql.ErrNoRows
+	}
+	return r, err
+}
+
+// DeleteRepo removes a repository record (cascading worktrees/sessions/messages in DB).
+func (s *Store) DeleteRepo(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM repos WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+// CreateWorktree inserts a new worktree record.
+func (s *Store) CreateWorktree(ctx context.Context, wt Worktree) error {
+	if wt.CreatedAt == 0 {
+		wt.CreatedAt = time.Now().UnixMilli()
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO worktrees (id, repo_id, name, branch, path, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+		wt.ID, wt.RepoID, wt.Name, wt.Branch, wt.Path, wt.CreatedAt,
+	)
+	return err
+}
+
+// ListWorktrees lists worktrees, optionally filtered by repoID.
+func (s *Store) ListWorktrees(ctx context.Context, repoID string) ([]Worktree, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if repoID != "" {
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT id, repo_id, name, branch, path, created_at FROM worktrees WHERE repo_id = ? ORDER BY created_at ASC`, repoID)
+	} else {
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT id, repo_id, name, branch, path, created_at FROM worktrees ORDER BY created_at ASC`)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []Worktree{}
+	for rows.Next() {
+		var w Worktree
+		if err := rows.Scan(&w.ID, &w.RepoID, &w.Name, &w.Branch, &w.Path, &w.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+// GetWorktree returns a single worktree by ID.
+func (s *Store) GetWorktree(ctx context.Context, id string) (Worktree, error) {
+	var w Worktree
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, repo_id, name, branch, path, created_at FROM worktrees WHERE id = ?`, id,
+	).Scan(&w.ID, &w.RepoID, &w.Name, &w.Branch, &w.Path, &w.CreatedAt)
+	return w, err
+}
+
+// DeleteWorktree deletes a worktree record from SQLite.
+func (s *Store) DeleteWorktree(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM worktrees WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+// CreateSession inserts a session record.
+func (s *Store) CreateSession(ctx context.Context, sess Session) error {
+	now := time.Now().UnixMilli()
+	if sess.CreatedAt == 0 {
+		sess.CreatedAt = now
+	}
+	if sess.UpdatedAt == 0 {
+		sess.UpdatedAt = now
+	}
+	if sess.Mode == "" {
+		sess.Mode = "chat"
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO sessions (id, worktree_id, adapter_id, title, pid, status, mode, model, cli_session, exit_code, log_path, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		sess.ID, sess.WorktreeID, sess.AdapterID, sess.Title, sess.PID, sess.Status, sess.Mode,
+		sess.Model, sess.CLISession, sess.ExitCode, sess.LogPath, sess.CreatedAt, sess.UpdatedAt,
+	)
+	return err
+}
+
+// ListSessions returns sessions, optionally filtered by worktreeID.
+func (s *Store) ListSessions(ctx context.Context, worktreeID string) ([]Session, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if worktreeID != "" {
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT id, worktree_id, adapter_id, title, pid, status, mode, model, cli_session, exit_code, log_path, created_at, updated_at
+			 FROM sessions WHERE worktree_id = ? ORDER BY created_at ASC`, worktreeID)
+	} else {
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT id, worktree_id, adapter_id, title, pid, status, mode, model, cli_session, exit_code, log_path, created_at, updated_at
+			 FROM sessions ORDER BY created_at ASC`)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []Session{}
+	for rows.Next() {
+		var sess Session
+		var pid sql.NullInt64
+		var exitCode sql.NullInt64
+		if err := rows.Scan(
+			&sess.ID, &sess.WorktreeID, &sess.AdapterID, &sess.Title, &pid, &sess.Status,
+			&sess.Mode, &sess.Model, &sess.CLISession, &exitCode, &sess.LogPath, &sess.CreatedAt, &sess.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		if pid.Valid {
+			v := int(pid.Int64)
+			sess.PID = &v
+		}
+		if exitCode.Valid {
+			v := int(exitCode.Int64)
+			sess.ExitCode = &v
+		}
+		out = append(out, sess)
+	}
+	return out, rows.Err()
+}
+
+// GetSession returns a single session by ID.
+func (s *Store) GetSession(ctx context.Context, id string) (Session, error) {
+	var sess Session
+	var pid sql.NullInt64
+	var exitCode sql.NullInt64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, worktree_id, adapter_id, title, pid, status, mode, model, cli_session, exit_code, log_path, created_at, updated_at
+		 FROM sessions WHERE id = ?`, id,
+	).Scan(
+		&sess.ID, &sess.WorktreeID, &sess.AdapterID, &sess.Title, &pid, &sess.Status,
+		&sess.Mode, &sess.Model, &sess.CLISession, &exitCode, &sess.LogPath, &sess.CreatedAt, &sess.UpdatedAt,
+	)
+	if pid.Valid {
+		v := int(pid.Int64)
+		sess.PID = &v
+	}
+	if exitCode.Valid {
+		v := int(exitCode.Int64)
+		sess.ExitCode = &v
+	}
+	return sess, err
+}
+
+// UpdateSessionStatus updates a session's status, pid, and optional exit code.
+func (s *Store) UpdateSessionStatus(ctx context.Context, id, status string, pid *int, exitCode *int) error {
+	now := time.Now().UnixMilli()
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE sessions SET status = ?, pid = ?, exit_code = COALESCE(?, exit_code), updated_at = ? WHERE id = ?`,
+		status, pid, exitCode, now, id,
+	)
+	return err
+}
+
+// UpdateSessionFields updates mutable session metadata (title, mode, model, cli_session).
+func (s *Store) UpdateSessionFields(ctx context.Context, id string, title, mode, model, cliSession *string) (Session, error) {
+	cur, err := s.GetSession(ctx, id)
+	if err != nil {
+		return Session{}, err
+	}
+	if title != nil && *title != "" {
+		cur.Title = *title
+	}
+	if mode != nil && (*mode == "chat" || *mode == "terminal") {
+		cur.Mode = *mode
+	}
+	if model != nil {
+		cur.Model = *model
+	}
+	if cliSession != nil {
+		cur.CLISession = *cliSession
+	}
+	cur.UpdatedAt = time.Now().UnixMilli()
+
+	_, err = s.db.ExecContext(ctx,
+		`UPDATE sessions SET title = ?, mode = ?, model = ?, cli_session = ?, updated_at = ? WHERE id = ?`,
+		cur.Title, cur.Mode, cur.Model, cur.CLISession, cur.UpdatedAt, id,
+	)
+	if err != nil {
+		return Session{}, err
+	}
+	return cur, nil
+}
+
+// DeleteSession deletes a session record and its cascaded messages.
+func (s *Store) DeleteSession(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+// CreateMessage inserts a chat message.
+func (s *Store) CreateMessage(ctx context.Context, msg Message) error {
+	if msg.CreatedAt == 0 {
+		msg.CreatedAt = time.Now().UnixMilli()
+	}
+	if msg.StepsJSON == "" {
+		msg.StepsJSON = "[]"
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO messages (id, session_id, role, content, steps_json, model, duration_ms, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		msg.ID, msg.SessionID, msg.Role, msg.Content, msg.StepsJSON, msg.Model, msg.DurationMs, msg.CreatedAt,
+	)
+	return err
+}
+
+// UpdateMessage updates an assistant message's content, steps_json, model, and duration_ms.
+func (s *Store) UpdateMessage(ctx context.Context, id, content, stepsJSON, model string, durationMs *int64) error {
+	if stepsJSON == "" {
+		stepsJSON = "[]"
+	}
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE messages SET content = ?, steps_json = ?, model = ?, duration_ms = ? WHERE id = ?`,
+		content, stepsJSON, model, durationMs, id,
+	)
+	return err
+}
+
+// ListMessages returns all messages for a session ordered chronologically.
+func (s *Store) ListMessages(ctx context.Context, sessionID string) ([]Message, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, session_id, role, content, steps_json, model, duration_ms, created_at
+		 FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC`, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []Message{}
+	for rows.Next() {
+		var m Message
+		var dur sql.NullInt64
+		if err := rows.Scan(&m.ID, &m.SessionID, &m.Role, &m.Content, &m.StepsJSON, &m.Model, &dur, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		if dur.Valid {
+			v := dur.Int64
+			m.DurationMs = &v
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}

@@ -1,0 +1,363 @@
+package adapter
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+
+	"cove/internal/config"
+)
+
+// AdapterStatus enriches AdapterConfig with runtime detection info.
+type AdapterStatus struct {
+	config.AdapterConfig
+	Available    bool   `json:"available"`
+	ResolvedPath string `json:"resolvedPath,omitempty"`
+}
+
+// CommandSpec describes an isolated child process invocation.
+type CommandSpec struct {
+	Executable string
+	Args       []string
+	Env        []string
+	Cwd        string
+	Kind       string
+}
+
+// DetectAll probes all configured adapters and returns them in stable order.
+func DetectAll(adapters map[string]config.AdapterConfig) []AdapterStatus {
+	seen := make(map[string]bool, len(adapters))
+	orderedIDs := make([]string, 0, len(adapters))
+
+	for _, id := range config.BuiltinOrder {
+		if _, ok := adapters[id]; ok {
+			orderedIDs = append(orderedIDs, id)
+			seen[id] = true
+		}
+	}
+
+	customIDs := make([]string, 0, len(adapters))
+	for id := range adapters {
+		if !seen[id] {
+			customIDs = append(customIDs, id)
+		}
+	}
+	sort.Strings(customIDs)
+	orderedIDs = append(orderedIDs, customIDs...)
+
+	result := make([]AdapterStatus, 0, len(orderedIDs))
+	for _, id := range orderedIDs {
+		ad := adapters[id]
+		resolved, ok := ResolveCommand(ad)
+		result = append(result, AdapterStatus{
+			AdapterConfig: ad,
+			Available:     ok,
+			ResolvedPath:  resolved,
+		})
+	}
+	return result
+}
+
+// ResolveCommand finds the executable path for an adapter.
+func ResolveCommand(ad config.AdapterConfig) (string, bool) {
+	cmd := strings.TrimSpace(ad.Command)
+	candidates := make([]string, 0, 3)
+	if cmd != "" {
+		candidates = append(candidates, cmd)
+	}
+	kind := effectiveKind(ad)
+	if kind == "shell" {
+		lower := strings.ToLower(cmd)
+		if lower == "" || lower == "pwsh" || lower == "pwsh.exe" {
+			if lower == "" {
+				candidates = append(candidates, "pwsh.exe")
+			}
+			candidates = append(candidates, "powershell.exe")
+		}
+	}
+
+	for _, candidate := range candidates {
+		if resolved, ok := probeExecutable(candidate); ok {
+			return resolved, true
+		}
+	}
+	return "", false
+}
+
+func probeExecutable(cmd string) (string, bool) {
+	if cmd == "" {
+		return "", false
+	}
+	if filepath.IsAbs(cmd) || strings.ContainsAny(cmd, `/\`) {
+		if info, err := os.Stat(cmd); err == nil && !info.IsDir() {
+			abs, err := filepath.Abs(cmd)
+			if err == nil {
+				return abs, true
+			}
+			return cmd, true
+		}
+		if p, err := exec.LookPath(cmd); err == nil {
+			return p, true
+		}
+		return "", false
+	}
+	p, err := exec.LookPath(cmd)
+	if err != nil {
+		return "", false
+	}
+	return p, true
+}
+
+// EffectiveKind determines the CLI execution strategy for an adapter profile.
+func EffectiveKind(ad config.AdapterConfig) string {
+	return effectiveKind(ad)
+}
+
+func effectiveKind(ad config.AdapterConfig) string {
+	k := strings.ToLower(strings.TrimSpace(ad.Kind))
+	if k != "" && k != "custom" {
+		return k
+	}
+	switch strings.ToLower(ad.ID) {
+	case "trae", "claude", "claude-deepseek", "codex", "gemini", "shell":
+		return strings.ToLower(ad.ID)
+	}
+	base := strings.ToLower(filepath.Base(ad.Command))
+	base = strings.TrimSuffix(base, ".exe")
+	base = strings.TrimSuffix(base, ".cmd")
+	switch base {
+	case "trae", "trae-cli":
+		return "trae"
+	case "claude":
+		if strings.Contains(strings.ToLower(ad.ID), "deepseek") {
+			return "claude-deepseek"
+		}
+		return "claude"
+	case "codex":
+		return "codex"
+	case "gemini":
+		return "gemini"
+	case "pwsh", "powershell":
+		return "shell"
+	default:
+		return "custom"
+	}
+}
+
+// BuildEnv merges base OS environment variables with profile-specific overrides
+// without mutating the current process environment.
+func BuildEnv(base []string, overrides map[string]string, extra map[string]string) []string {
+	type entry struct {
+		key string
+		val string
+	}
+	index := make(map[string]int, len(base)+len(overrides)+len(extra))
+	entries := make([]entry, 0, len(base)+len(overrides)+len(extra))
+
+	set := func(k, v string) {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			return
+		}
+		upper := strings.ToUpper(k)
+		if idx, exists := index[upper]; exists {
+			entries[idx].val = v
+			return
+		}
+		index[upper] = len(entries)
+		entries = append(entries, entry{key: k, val: v})
+	}
+
+	for _, kv := range base {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		set(k, v)
+	}
+
+	// Deterministic application order.
+	applyMap := func(m map[string]string) {
+		if len(m) == 0 {
+			return
+		}
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			v := m[k]
+			if v == "" {
+				continue
+			}
+			set(k, v)
+		}
+	}
+	applyMap(overrides)
+	applyMap(extra)
+
+	out := make([]string, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, e.key+"="+e.val)
+	}
+	return out
+}
+
+// BuildInteractiveSpec builds the command spec for ConPTY interactive terminal mode.
+func BuildInteractiveSpec(ad config.AdapterConfig, cwd, model string) (CommandSpec, error) {
+	exe, ok := ResolveCommand(ad)
+	if !ok {
+		return CommandSpec{}, fmt.Errorf("executable %q for adapter %q was not found in PATH", ad.Command, ad.Name)
+	}
+	kind := effectiveKind(ad)
+	model = strings.TrimSpace(model)
+	args := slices.Clone(ad.DefaultArgs)
+	extraEnv := map[string]string{}
+
+	switch kind {
+	case "trae":
+		if len(args) == 0 {
+			args = append(args, "interactive")
+		}
+		if !containsArg(args, "--working-dir") && cwd != "" {
+			args = append(args, "--working-dir", cwd)
+		}
+		if model != "" && !containsArg(args, "--model") {
+			args = append(args, "--model", model)
+		}
+	case "claude":
+		if model != "" && !containsArg(args, "--model") {
+			args = append(args, "--model", model)
+		}
+	case "claude-deepseek":
+		if model != "" {
+			extraEnv["ANTHROPIC_MODEL"] = model
+			extraEnv["ANTHROPIC_SMALL_FAST_MODEL"] = model
+		}
+	case "codex", "gemini":
+		if model != "" && !containsArg(args, "--model") {
+			args = append(args, "--model", model)
+		}
+	case "shell":
+		if len(args) == 0 {
+			args = []string{"-NoLogo"}
+		}
+	}
+
+	return CommandSpec{
+		Executable: exe,
+		Args:       args,
+		Env:        BuildEnv(os.Environ(), ad.Env, extraEnv),
+		Cwd:        cwd,
+		Kind:       kind,
+	}, nil
+}
+
+// BuildChatSpec builds the command spec for one structured Chat turn.
+func BuildChatSpec(ad config.AdapterConfig, cwd, prompt, model, cliSession string) (CommandSpec, error) {
+	exe, ok := ResolveCommand(ad)
+	if !ok {
+		return CommandSpec{}, fmt.Errorf("executable %q for adapter %q was not found in PATH", ad.Command, ad.Name)
+	}
+	kind := effectiveKind(ad)
+	model = strings.TrimSpace(model)
+	cliSession = strings.TrimSpace(cliSession)
+	extraEnv := map[string]string{}
+	var args []string
+
+	switch kind {
+	case "claude":
+		args = append(args, "-p", prompt, "--output-format", "stream-json", "--verbose")
+		if cliSession != "" {
+			args = append(args, "--resume", cliSession)
+		}
+		if model != "" {
+			args = append(args, "--model", model)
+		}
+		args = append(args, filterExtraArgs(ad.DefaultArgs, []string{"-p", "--output-format", "--verbose", "--resume", "--model"})...)
+	case "claude-deepseek":
+		args = append(args, "-p", prompt, "--output-format", "stream-json", "--verbose")
+		if cliSession != "" {
+			args = append(args, "--resume", cliSession)
+		}
+		if model != "" {
+			extraEnv["ANTHROPIC_MODEL"] = model
+			extraEnv["ANTHROPIC_SMALL_FAST_MODEL"] = model
+		}
+		args = append(args, filterExtraArgs(ad.DefaultArgs, []string{"-p", "--output-format", "--verbose", "--resume"})...)
+	case "trae":
+		args = append(args, "run", prompt)
+		if cwd != "" {
+			args = append(args, "--working-dir", cwd)
+		}
+		if model != "" {
+			args = append(args, "--model", model)
+		}
+		for _, a := range ad.DefaultArgs {
+			if a == "interactive" || a == "run" {
+				continue
+			}
+			args = append(args, a)
+		}
+	case "codex":
+		args = append(args, "exec", "--json")
+		if model != "" {
+			args = append(args, "--model", model)
+		}
+		args = append(args, filterExtraArgs(ad.DefaultArgs, []string{"exec", "--json", "--model"})...)
+		args = append(args, prompt)
+	case "gemini":
+		args = append(args, "-p", prompt, "--output-format", "stream-json")
+		if model != "" {
+			args = append(args, "--model", model)
+		}
+		args = append(args, filterExtraArgs(ad.DefaultArgs, []string{"-p", "--output-format", "--model"})...)
+	case "shell":
+		args = append(args, "-NoLogo", "-NoProfile", "-Command", prompt)
+	default:
+		args = append(args, ad.DefaultArgs...)
+		if model != "" && !containsArg(args, "--model") {
+			args = append(args, "--model", model)
+		}
+		args = append(args, prompt)
+	}
+
+	return CommandSpec{
+		Executable: exe,
+		Args:       args,
+		Env:        BuildEnv(os.Environ(), ad.Env, extraEnv),
+		Cwd:        cwd,
+		Kind:       kind,
+	}, nil
+}
+
+func containsArg(args []string, flag string) bool {
+	for _, a := range args {
+		if a == flag || strings.HasPrefix(a, flag+"=") {
+			return true
+		}
+	}
+	return false
+}
+
+func filterExtraArgs(args []string, skipFlags []string) []string {
+	out := make([]string, 0, len(args))
+	for _, a := range args {
+		skip := false
+		for _, f := range skipFlags {
+			if a == f || strings.HasPrefix(a, f+"=") {
+				skip = true
+				break
+			}
+		}
+		if !skip {
+			out = append(out, a)
+		}
+	}
+	return out
+}
