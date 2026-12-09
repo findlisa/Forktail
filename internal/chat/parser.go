@@ -3,6 +3,8 @@ package chat
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -16,25 +18,88 @@ type Step struct {
 	Status string `json:"status"` // running | done | error
 }
 
+// Action represents a clickable option or permission-approval card attached to an assistant message.
+type Action struct {
+	ID             string `json:"id"`
+	Label          string `json:"label"`
+	Description    string `json:"description,omitempty"`
+	Style          string `json:"style"` // primary | secondary | ghost
+	Kind           string `json:"kind"`  // set_permission_and_reply | reply | switch_terminal
+	PermissionMode string `json:"permissionMode,omitempty"`
+	ReplyText      string `json:"replyText,omitempty"`
+}
+
+// TodoItem represents one item in the session's collapsible task checklist panel.
+type TodoItem struct {
+	ID         string `json:"id"`
+	Content    string `json:"content"`
+	Status     string `json:"status"` // pending | in_progress | completed
+	ActiveForm string `json:"activeForm,omitempty"`
+}
+
+// Usage captures token consumption and optional context window size for a turn.
+type Usage struct {
+	InputTokens         int `json:"inputTokens"`
+	OutputTokens        int `json:"outputTokens"`
+	CacheReadTokens     int `json:"cacheReadTokens,omitempty"`
+	CacheCreationTokens int `json:"cacheCreationTokens,omitempty"`
+	ContextWindow       int `json:"contextWindow,omitempty"`
+}
+
+// Attachment represents a portable local image or file attached to a user message.
+type Attachment struct {
+	ID        string `json:"id"`
+	SessionID string `json:"sessionId"`
+	Name      string `json:"name"`
+	Filename  string `json:"filename"`
+	MimeType  string `json:"mimeType"`
+	Size      int64  `json:"size"`
+	URL       string `json:"url"`
+	LocalPath string `json:"-"`
+}
+
 // ParseResult captures structured state extracted from one stdout line.
 type ParseResult struct {
-	TextDelta    string
-	ReplaceText  string
-	CLISessionID string
-	StepUpsert   *Step
-	UsageNote    string
+	TextDelta        string
+	ReplaceText      string
+	CLISessionID     string
+	StepUpsert       *Step
+	StepsUpsert      []Step
+	UsageNote        string
+	Usage            *Usage
+	PermissionDenied bool
+	Actions          []Action
+	TodosUpdated     bool
+	Todos            []TodoItem
 }
 
 // StreamParser incrementally parses CLI JSON-lines or plain text lines into Chat cards.
 type StreamParser struct {
 	kind           string
 	stepSeq        int
+	taskSeq        int
 	seenTextStream bool
+	todos          []TodoItem
 }
 
 // NewStreamParser creates a line parser for the given adapter kind.
 func NewStreamParser(kind string) *StreamParser {
-	return &StreamParser{kind: kind}
+	return NewStreamParserWithTodos(kind, nil)
+}
+
+// NewStreamParserWithTodos creates a line parser seeded with the session's existing todos.
+func NewStreamParserWithTodos(kind string, initialTodos []TodoItem) *StreamParser {
+	p := &StreamParser{
+		kind:    kind,
+		taskSeq: len(initialTodos),
+		todos:   cloneTodos(initialTodos),
+	}
+	for _, t := range initialTodos {
+		if n, err := strconv.Atoi(t.ID); err == nil && n > p.taskSeq {
+			p.taskSeq = n
+		}
+	}
+	return p
 }
 
 // ParseLine parses one line of CLI stdout and returns incremental updates.
@@ -61,10 +126,16 @@ func (p *StreamParser) ParseLine(line string) ParseResult {
 	// Fallback: raw line streaming (e.g. trae-cli text output, custom CLIs, non-JSON fallback).
 	if p.kind == "trae" {
 		if step := parseTraeStepLine(trimmed, &p.stepSeq); step != nil {
-			return ParseResult{StepUpsert: step}
+			return ParseResult{StepUpsert: step, StepsUpsert: []Step{*step}}
 		}
 	}
 	return ParseResult{TextDelta: line + "\n"}
+}
+
+func (p *StreamParser) addStep(res *ParseResult, st Step) {
+	cp := st
+	res.StepUpsert = &cp
+	res.StepsUpsert = append(res.StepsUpsert, cp)
 }
 
 func (p *StreamParser) parseJSONEvent(obj map[string]any) (ParseResult, bool) {
@@ -94,13 +165,13 @@ func (p *StreamParser) parseJSONEvent(obj map[string]any) (ParseResult, bool) {
 			case "thinking_delta":
 				if th, _ := delta["thinking"].(string); th != "" {
 					p.stepSeq++
-					res.StepUpsert = &Step{
+					p.addStep(&res, Step{
 						ID:     "thinking",
 						Kind:   "thought",
 						Name:   "Thinking",
 						Output: truncateStr(th, 1500),
 						Status: "done",
-					}
+					})
 				}
 			}
 		}
@@ -114,6 +185,11 @@ func (p *StreamParser) parseJSONEvent(obj map[string]any) (ParseResult, bool) {
 				return res, true
 			}
 			return res, true
+		}
+		if usageObj, ok := msg["usage"].(map[string]any); ok {
+			if u := extractUsageMap(usageObj); u != nil {
+				res.Usage = u
+			}
 		}
 		content, _ := msg["content"].([]any)
 		var textParts []string
@@ -131,13 +207,13 @@ func (p *StreamParser) parseJSONEvent(obj map[string]any) (ParseResult, bool) {
 			case "thinking":
 				if th, _ := blk["thinking"].(string); th != "" {
 					p.stepSeq++
-					res.StepUpsert = &Step{
+					p.addStep(&res, Step{
 						ID:     fmt.Sprintf("thought-%d", p.stepSeq),
 						Kind:   "thought",
 						Name:   "Thinking",
 						Output: truncateStr(th, 2000),
 						Status: "done",
-					}
+					})
 				}
 			case "tool_use":
 				id, _ := blk["id"].(string)
@@ -149,14 +225,16 @@ func (p *StreamParser) parseJSONEvent(obj map[string]any) (ParseResult, bool) {
 				if name == "" {
 					name = "Tool"
 				}
-				inputStr := summarizeAny(blk["input"], 1000)
-				res.StepUpsert = &Step{
+				inputAny := blk["input"]
+				inputStr := summarizeAny(inputAny, 1000)
+				p.addStep(&res, Step{
 					ID:     id,
 					Kind:   "tool",
 					Name:   name,
 					Input:  inputStr,
 					Status: "running",
-				}
+				})
+				p.handleToolUseSpecial(name, inputAny, &res)
 			}
 		}
 		if len(textParts) > 0 && !p.seenTextStream {
@@ -182,11 +260,15 @@ func (p *StreamParser) parseJSONEvent(obj map[string]any) (ParseResult, bool) {
 				if isErr {
 					status = "error"
 				}
-				res.StepUpsert = &Step{
+				outStr := summarizeAny(blk["content"], 2000)
+				p.addStep(&res, Step{
 					ID:     id,
 					Kind:   "tool",
-					Output: summarizeAny(blk["content"], 2000),
+					Output: outStr,
 					Status: status,
+				})
+				if isErr && isPermissionErrorText(outStr) {
+					res.PermissionDenied = true
 				}
 			}
 		}
@@ -206,27 +288,38 @@ func (p *StreamParser) parseJSONEvent(obj map[string]any) (ParseResult, bool) {
 		if name == "" {
 			name = "Tool"
 		}
-		res.StepUpsert = &Step{
+		params := obj["parameters"]
+		if params == nil {
+			params = obj["input"]
+		}
+		p.addStep(&res, Step{
 			ID:     id,
 			Kind:   "tool",
 			Name:   name,
-			Input:  summarizeAny(obj["parameters"], 1000),
+			Input:  summarizeAny(params, 1000),
 			Status: "running",
-		}
+		})
+		p.handleToolUseSpecial(name, params, &res)
 		return res, true
 
 	case "tool_result":
 		// Gemini CLI stream-json tool_result
 		id, _ := obj["tool_id"].(string)
 		status := "done"
+		isErr := false
 		if st, _ := obj["status"].(string); strings.EqualFold(st, "error") {
 			status = "error"
+			isErr = true
 		}
-		res.StepUpsert = &Step{
+		outStr := summarizeAny(obj["output"], 2000)
+		p.addStep(&res, Step{
 			ID:     id,
 			Kind:   "tool",
-			Output: summarizeAny(obj["output"], 2000),
+			Output: outStr,
 			Status: status,
+		})
+		if isErr && isPermissionErrorText(outStr) {
+			res.PermissionDenied = true
 		}
 		return res, true
 
@@ -267,31 +360,35 @@ func (p *StreamParser) parseJSONEvent(obj map[string]any) (ParseResult, bool) {
 					st = "error"
 				}
 			}
-			res.StepUpsert = &Step{
+			p.addStep(&res, Step{
 				ID:     itemID,
 				Kind:   "command",
 				Name:   "Bash",
 				Input:  truncateStr(cmdStr, 800),
 				Output: truncateStr(outStr, 2000),
 				Status: st,
-			}
+			})
 		case "reasoning":
 			if txt, _ := item["text"].(string); txt != "" {
-				res.StepUpsert = &Step{
+				p.addStep(&res, Step{
 					ID:     itemID,
 					Kind:   "thought",
 					Name:   "Reasoning",
 					Output: truncateStr(txt, 1500),
 					Status: "done",
-				}
+				})
 			}
 		case "file_change":
-			res.StepUpsert = &Step{
+			p.addStep(&res, Step{
 				ID:     itemID,
 				Kind:   "tool",
 				Name:   "FileChange",
 				Output: summarizeAny(item["changes"], 1500),
 				Status: "done",
+			})
+		case "todo_list":
+			if items, ok := item["items"].([]any); ok {
+				p.replaceTodosFromList(items, &res)
 			}
 		}
 		return res, true
@@ -300,12 +397,45 @@ func (p *StreamParser) parseJSONEvent(obj map[string]any) (ParseResult, bool) {
 		if r, _ := obj["result"].(string); r != "" {
 			res.ReplaceText = r
 		}
-		if usage, ok := obj["usage"].(map[string]any); ok {
-			inTok, _ := usage["input_tokens"].(float64)
-			outTok, _ := usage["output_tokens"].(float64)
-			if inTok > 0 || outTok > 0 {
-				res.UsageNote = fmt.Sprintf("tokens: %d in / %d out", int(inTok), int(outTok))
+		if denials, ok := obj["permission_denials"].([]any); ok && len(denials) > 0 {
+			res.PermissionDenied = true
+		}
+		var u *Usage
+		if usageMap, ok := obj["usage"].(map[string]any); ok {
+			u = extractUsageMap(usageMap)
+		}
+		if modelUsage, ok := obj["modelUsage"].(map[string]any); ok {
+			for _, v := range modelUsage {
+				if mu, ok := v.(map[string]any); ok {
+					if cw := intFromAny(mu["contextWindow"]); cw > 0 {
+						if u == nil {
+							u = &Usage{}
+						}
+						if cw > u.ContextWindow {
+							u.ContextWindow = cw
+						}
+					}
+					if u == nil || (u.InputTokens == 0 && u.OutputTokens == 0) {
+						inT := intFromAny(mu["inputTokens"])
+						outT := intFromAny(mu["outputTokens"])
+						cacheR := intFromAny(mu["cacheReadInputTokens"])
+						cacheC := intFromAny(mu["cacheCreationInputTokens"])
+						if inT > 0 || outT > 0 || cacheR > 0 {
+							if u == nil {
+								u = &Usage{}
+							}
+							u.InputTokens += inT
+							u.OutputTokens += outT
+							u.CacheReadTokens += cacheR
+							u.CacheCreationTokens += cacheC
+						}
+					}
+				}
 			}
+		}
+		if u != nil && (u.InputTokens > 0 || u.OutputTokens > 0 || u.CacheReadTokens > 0) {
+			res.Usage = u
+			res.UsageNote = fmt.Sprintf("tokens: %d in / %d out", u.InputTokens+u.CacheReadTokens, u.OutputTokens)
 		}
 		return res, true
 
@@ -316,18 +446,509 @@ func (p *StreamParser) parseJSONEvent(obj map[string]any) (ParseResult, bool) {
 		}
 		if msg != "" {
 			p.stepSeq++
-			res.StepUpsert = &Step{
+			p.addStep(&res, Step{
 				ID:     fmt.Sprintf("err-%d", p.stepSeq),
 				Kind:   "error",
 				Name:   "Error",
 				Output: msg,
 				Status: "error",
+			})
+			if isPermissionErrorText(msg) {
+				res.PermissionDenied = true
 			}
 		}
 		return res, true
 	}
 
 	return ParseResult{}, false
+}
+
+func (p *StreamParser) handleToolUseSpecial(name string, inputAny any, res *ParseResult) {
+	input, ok := inputAny.(map[string]any)
+	if !ok {
+		return
+	}
+	lowerName := strings.ToLower(strings.TrimSpace(name))
+	switch lowerName {
+	case "todowrite", "todo_write":
+		if list, ok := input["todos"].([]any); ok {
+			p.replaceTodosFromList(list, res)
+		}
+	case "taskcreate", "task_create":
+		subject := firstNonEmptyStr(input, "subject", "title", "content")
+		if subject != "" {
+			p.taskSeq++
+			id := firstNonEmptyStr(input, "id", "taskId")
+			if id == "" {
+				id = strconv.Itoa(p.taskSeq)
+			}
+			activeForm := firstNonEmptyStr(input, "activeForm", "active_form")
+			status := normalizeTodoStatus(firstNonEmptyStr(input, "status"))
+			p.todos = append(p.todos, TodoItem{
+				ID:         id,
+				Content:    subject,
+				Status:     status,
+				ActiveForm: activeForm,
+			})
+			res.TodosUpdated = true
+			res.Todos = cloneTodos(p.todos)
+		}
+	case "taskupdate", "task_update":
+		taskID := stringFromAny(input["taskId"])
+		if taskID == "" {
+			taskID = stringFromAny(input["id"])
+		}
+		if taskID == "" {
+			return
+		}
+		rawStatus := strings.ToLower(strings.TrimSpace(firstNonEmptyStr(input, "status")))
+		if rawStatus == "deleted" || rawStatus == "delete" || rawStatus == "removed" {
+			filtered := make([]TodoItem, 0, len(p.todos))
+			for _, t := range p.todos {
+				if t.ID != taskID {
+					filtered = append(filtered, t)
+				}
+			}
+			p.todos = filtered
+			res.TodosUpdated = true
+			res.Todos = cloneTodos(p.todos)
+			return
+		}
+		found := false
+		for i := range p.todos {
+			if p.todos[i].ID == taskID {
+				found = true
+				if rawStatus != "" {
+					p.todos[i].Status = normalizeTodoStatus(rawStatus)
+				}
+				if sub := firstNonEmptyStr(input, "subject", "title", "content"); sub != "" {
+					p.todos[i].Content = sub
+				}
+				if af := firstNonEmptyStr(input, "activeForm", "active_form"); af != "" {
+					p.todos[i].ActiveForm = af
+				}
+				break
+			}
+		}
+		if !found {
+			if sub := firstNonEmptyStr(input, "subject", "title", "content"); sub != "" {
+				p.todos = append(p.todos, TodoItem{
+					ID:         taskID,
+					Content:    sub,
+					Status:     normalizeTodoStatus(rawStatus),
+					ActiveForm: firstNonEmptyStr(input, "activeForm", "active_form"),
+				})
+			}
+		}
+		res.TodosUpdated = true
+		res.Todos = cloneTodos(p.todos)
+
+	case "askuserquestion", "ask_user_question":
+		actions := parseAskUserQuestionActions(input)
+		if len(actions) > 0 {
+			res.Actions = append(res.Actions, actions...)
+		}
+	}
+}
+
+func (p *StreamParser) replaceTodosFromList(list []any, res *ParseResult) {
+	next := make([]TodoItem, 0, len(list))
+	for i, raw := range list {
+		item, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		content := firstNonEmptyStr(item, "content", "subject", "text", "title")
+		if content == "" {
+			continue
+		}
+		id := stringFromAny(item["id"])
+		if id == "" {
+			id = strconv.Itoa(i + 1)
+		}
+		status := normalizeTodoStatus(firstNonEmptyStr(item, "status"))
+		if completed, ok := item["completed"].(bool); ok && completed {
+			status = "completed"
+		}
+		next = append(next, TodoItem{
+			ID:         id,
+			Content:    content,
+			Status:     status,
+			ActiveForm: firstNonEmptyStr(item, "activeForm", "active_form"),
+		})
+	}
+	p.todos = next
+	if len(next) > p.taskSeq {
+		p.taskSeq = len(next)
+	}
+	res.TodosUpdated = true
+	res.Todos = cloneTodos(p.todos)
+}
+
+func parseAskUserQuestionActions(input map[string]any) []Action {
+	var out []Action
+	addOpts := func(qIdx int, opts []any) {
+		for oIdx, rawOpt := range opts {
+			opt, ok := rawOpt.(map[string]any)
+			if !ok {
+				if s, ok := rawOpt.(string); ok && strings.TrimSpace(s) != "" {
+					label := strings.TrimSpace(s)
+					style := "secondary"
+					if len(out) == 0 {
+						style = "primary"
+					}
+					out = append(out, Action{
+						ID:        fmt.Sprintf("ask-%d-%d", qIdx, oIdx),
+						Label:     label,
+						Style:     style,
+						Kind:      "reply",
+						ReplyText: label,
+					})
+				}
+				continue
+			}
+			label := firstNonEmptyStr(opt, "label", "title", "value")
+			if label == "" {
+				continue
+			}
+			desc := firstNonEmptyStr(opt, "description")
+			style := "secondary"
+			if len(out) == 0 {
+				style = "primary"
+			}
+			out = append(out, Action{
+				ID:          fmt.Sprintf("ask-%d-%d", qIdx, oIdx),
+				Label:       label,
+				Description: desc,
+				Style:       style,
+				Kind:        "reply",
+				ReplyText:   label,
+			})
+		}
+	}
+
+	if questions, ok := input["questions"].([]any); ok {
+		for qIdx, rawQ := range questions {
+			qMap, ok := rawQ.(map[string]any)
+			if !ok {
+				continue
+			}
+			if opts, ok := qMap["options"].([]any); ok {
+				addOpts(qIdx, opts)
+			}
+		}
+	} else if opts, ok := input["options"].([]any); ok {
+		addOpts(0, opts)
+	}
+	return out
+}
+
+// PermissionDenialActions returns the canonical approval & fallback cards when a CLI
+// blocks a tool or Bash command due to the active permission mode.
+func PermissionDenialActions() []Action {
+	return []Action{
+		{
+			ID:             "allow-bash-continue",
+			Label:          "允许执行命令 (Bash) 并继续",
+			Style:          "primary",
+			Kind:           "set_permission_and_reply",
+			PermissionMode: "bypassPermissions",
+			ReplyText:      "已将权限模式切换为允许执行命令（含 Bash），请立即继续执行刚才被拦截的操作。",
+		},
+		{
+			ID:             "allow-edits-continue",
+			Label:          "仅允许编辑文件并继续",
+			Style:          "secondary",
+			Kind:           "set_permission_and_reply",
+			PermissionMode: "acceptEdits",
+			ReplyText:      "已允许编辑文件，请继续（暂不执行危险命令）。",
+		},
+		{
+			ID:    "open-terminal",
+			Label: "切到原始终端手动运行",
+			Style: "ghost",
+			Kind:  "switch_terminal",
+		},
+	}
+}
+
+func isPermissionErrorText(s string) bool {
+	lower := strings.ToLower(s)
+	phrases := []string{
+		"permission_denial",
+		"permission denied",
+		"requested permissions",
+		"haven't granted",
+		"not allowed in",
+		"requires approval",
+		"approval required",
+		"bypasspermissions",
+		"blocked by permission",
+		"bash permission",
+		"没有权限",
+		"权限被拒",
+		"权限不足",
+		"未授予",
+		"需要授权",
+		"被拦截",
+	}
+	for _, p := range phrases {
+		if strings.Contains(lower, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// DetectPermissionDeniedText inspects final assistant output and stderr to catch cases
+// where a CLI stopped due to permission restrictions without emitting permission_denials.
+func DetectPermissionDeniedText(content, stderr, currentPermissionMode string) bool {
+	if currentPermissionMode == "bypassPermissions" {
+		return false
+	}
+	if isPermissionErrorText(stderr) {
+		return true
+	}
+	lower := strings.ToLower(content)
+	if strings.Contains(lower, "haven't granted") ||
+		strings.Contains(lower, "requested permissions") ||
+		strings.Contains(lower, "permission_denial") ||
+		strings.Contains(lower, "requires approval") ||
+		strings.Contains(lower, "没有执行命令权限") ||
+		strings.Contains(lower, "没有 bash 权限") ||
+		strings.Contains(lower, "缺少 bash 权限") ||
+		strings.Contains(lower, "权限被拦截") ||
+		strings.Contains(lower, "权限被拒绝") ||
+		strings.Contains(lower, "无法直接执行命令") {
+		return true
+	}
+	// Heuristic: mentions both permission/授权 AND bash/命令 + blocked/无法/需要
+	hasPerm := strings.Contains(lower, "权限") || strings.Contains(lower, "授权") || strings.Contains(lower, "permission")
+	hasTool := strings.Contains(lower, "bash") || strings.Contains(lower, "命令") || strings.Contains(lower, "终端") || strings.Contains(lower, "工具")
+	hasBlock := strings.Contains(lower, "无法") || strings.Contains(lower, "未能") || strings.Contains(lower, "拒绝") || strings.Contains(lower, "拦截") || strings.Contains(lower, "需要你") || strings.Contains(lower, "denied") || strings.Contains(lower, "blocked")
+	return hasPerm && hasTool && hasBlock
+}
+
+var (
+	choiceCueRe  = regexp.MustCompile(`(?i)(需要你操作|任选其一|请选择|你可以选择|请确认|选择以下|以下方案|以下选项|供你选择|你希望|你想让我|choose one|select one|pick one|please choose|please select|which option|how would you like to proceed|next step.*choose|options\s*[:：])`)
+	numberedRe   = regexp.MustCompile(`^(\d+)[.)、]\s+(.+)$`)
+	markdownBold = regexp.MustCompile(`\*\*([^*]+)\*\*`)
+)
+
+// ExtractChoiceActions scans an assistant response for a structured prompt asking the user
+// to choose among numbered options (e.g., "需要你操作（任选其一）：\n1. ...\n2. ...") and returns
+// clickable Action buttons.
+func ExtractChoiceActions(content string) []Action {
+	if strings.TrimSpace(content) == "" {
+		return nil
+	}
+
+	type parsedItem struct {
+		num   int
+		raw   string
+		label string
+	}
+
+	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+	inFence := false
+	lastCueLine := -1
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") {
+			inFence = !inFence
+			continue
+		}
+		if inFence {
+			continue
+		}
+		if choiceCueRe.MatchString(trimmed) {
+			lastCueLine = i
+		}
+	}
+	if lastCueLine < 0 {
+		return nil
+	}
+
+	var items []parsedItem
+	inFence = false
+	for i := lastCueLine + 1; i < len(lines); i++ {
+		rawLine := lines[i]
+		trimmed := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(trimmed, "```") {
+			inFence = !inFence
+			continue
+		}
+		if inFence {
+			continue
+		}
+		// Only consider top-level numbered lines (no deep indentation).
+		indent := len(rawLine) - len(strings.TrimLeft(rawLine, " \t"))
+		if indent >= 2 {
+			continue
+		}
+		m := numberedRe.FindStringSubmatch(trimmed)
+		if m == nil {
+			// Stop if we already collected items and hit a new section heading.
+			if len(items) >= 2 && (strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "---")) {
+				break
+			}
+			continue
+		}
+		num, err := strconv.Atoi(m[1])
+		if err != nil {
+			continue
+		}
+		if len(items) == 0 && num != 1 {
+			continue
+		}
+		if len(items) > 0 && num != items[len(items)-1].num+1 {
+			break
+		}
+		text := strings.TrimSpace(m[2])
+		label := cleanChoiceLabel(text)
+		if label == "" {
+			continue
+		}
+		items = append(items, parsedItem{num: num, raw: text, label: label})
+	}
+
+	if len(items) < 2 || len(items) > 6 {
+		return nil
+	}
+
+	actions := make([]Action, 0, len(items))
+	for idx, it := range items {
+		lower := strings.ToLower(it.raw)
+		act := Action{
+			ID:        fmt.Sprintf("choice-%d", it.num),
+			Label:     fmt.Sprintf("%d. %s", it.num, it.label),
+			Style:     "secondary",
+			Kind:      "reply",
+			ReplyText: fmt.Sprintf("我选择第 %d 项：%s", it.num, it.label),
+		}
+		if strings.Contains(lower, "原始终端") || (strings.Contains(lower, "终端") && strings.Contains(lower, "手动")) || strings.Contains(lower, "run manually") {
+			act.Kind = "switch_terminal"
+			act.Style = "ghost"
+			act.ReplyText = ""
+		} else if (strings.Contains(lower, "允许") || strings.Contains(lower, "授予") || strings.Contains(lower, "放行") || strings.Contains(lower, "allow")) &&
+			(strings.Contains(lower, "bash") || strings.Contains(lower, "命令") || strings.Contains(lower, "权限") || strings.Contains(lower, "bypass")) {
+			act.Kind = "set_permission_and_reply"
+			act.PermissionMode = "bypassPermissions"
+			act.Style = "primary"
+			act.ReplyText = "已将权限模式切换为允许执行命令（含 Bash），请立即继续执行刚才被拦截的操作。"
+		} else if idx == 0 {
+			act.Style = "secondary"
+		}
+		actions = append(actions, act)
+	}
+	return actions
+}
+
+func cleanChoiceLabel(s string) string {
+	// Prefer the bold headline if item starts with **Headline**：detail
+	if m := markdownBold.FindStringSubmatch(s); m != nil && strings.HasPrefix(strings.TrimSpace(s), "**") {
+		s = strings.TrimSpace(m[1])
+	} else {
+		s = markdownBold.ReplaceAllString(s, "$1")
+		s = strings.ReplaceAll(s, "`", "")
+		// Trim trailing explanation after Chinese/ASCII colon if headline is already descriptive
+		for _, sep := range []string{"：", ": "} {
+			if head, _, ok := strings.Cut(s, sep); ok && len([]rune(strings.TrimSpace(head))) >= 4 {
+				s = strings.TrimSpace(head)
+				break
+			}
+		}
+	}
+	s = strings.TrimRight(strings.TrimSpace(s), "：:，,。.")
+	runes := []rune(s)
+	if len(runes) > 48 {
+		return string(runes[:48]) + "…"
+	}
+	return s
+}
+
+func extractUsageMap(m map[string]any) *Usage {
+	if m == nil {
+		return nil
+	}
+	inT := intFromAny(m["input_tokens"])
+	outT := intFromAny(m["output_tokens"])
+	cacheR := intFromAny(m["cache_read_input_tokens"])
+	cacheC := intFromAny(m["cache_creation_input_tokens"])
+	cw := intFromAny(m["context_window"])
+	if inT == 0 && outT == 0 && cacheR == 0 && cacheC == 0 && cw == 0 {
+		return nil
+	}
+	return &Usage{
+		InputTokens:         inT,
+		OutputTokens:        outT,
+		CacheReadTokens:     cacheR,
+		CacheCreationTokens: cacheC,
+		ContextWindow:       cw,
+	}
+}
+
+func intFromAny(v any) int {
+	switch x := v.(type) {
+	case float64:
+		return int(x)
+	case int:
+		return x
+	case int64:
+		return int(x)
+	case json.Number:
+		n, _ := x.Int64()
+		return int(n)
+	default:
+		return 0
+	}
+}
+
+func stringFromAny(v any) string {
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x)
+	case float64:
+		if x == float64(int64(x)) {
+			return strconv.FormatInt(int64(x), 10)
+		}
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	case int:
+		return strconv.Itoa(x)
+	case int64:
+		return strconv.FormatInt(x, 10)
+	default:
+		return ""
+	}
+}
+
+func firstNonEmptyStr(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if s := stringFromAny(m[k]); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func normalizeTodoStatus(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "completed", "done", "finished":
+		return "completed"
+	case "in_progress", "in-progress", "running", "active":
+		return "in_progress"
+	default:
+		return "pending"
+	}
+}
+
+func cloneTodos(in []TodoItem) []TodoItem {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]TodoItem, len(in))
+	copy(out, in)
+	return out
 }
 
 func parseTraeStepLine(line string, seq *int) *Step {

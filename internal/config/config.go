@@ -303,6 +303,11 @@ func (m *Manager) LogsDir() string {
 	return filepath.Join(m.dataDir, "logs")
 }
 
+// AttachmentsDir returns the absolute path to the portable attachments directory.
+func (m *Manager) AttachmentsDir() string {
+	return filepath.Join(m.dataDir, "attachments")
+}
+
 // DBPath returns the absolute path to cove.db.
 func (m *Manager) DBPath() string {
 	return filepath.Join(m.dataDir, "cove.db")

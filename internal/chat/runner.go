@@ -50,6 +50,15 @@ func NewRunner(st *store.Store, publish EventPublisher) *Runner {
 	}
 }
 
+// SendOptions configures a single Chat turn with optional overrides and attachments.
+type SendOptions struct {
+	Prompt         string
+	Model          string
+	PermissionMode string
+	Effort         string
+	Attachments    []Attachment
+}
+
 // TurnResult returns the initial user and placeholder assistant messages created for a turn.
 type TurnResult struct {
 	UserMessage      store.Message `json:"userMessage"`
@@ -66,12 +75,27 @@ func (r *Runner) SendMessage(
 	prompt string,
 	modelOverride string,
 ) (TurnResult, error) {
-	prompt = strings.TrimSpace(prompt)
-	if prompt == "" {
-		return TurnResult{}, errors.New("prompt cannot be empty")
+	return r.SendTurn(ctx, sess, wt, ad, SendOptions{
+		Prompt: prompt,
+		Model:  modelOverride,
+	})
+}
+
+// SendTurn executes a structured Chat turn with full support for permission mode,
+// effort level, and local file/image attachments.
+func (r *Runner) SendTurn(
+	ctx context.Context,
+	sess store.Session,
+	wt store.Worktree,
+	ad config.AdapterConfig,
+	opts SendOptions,
+) (TurnResult, error) {
+	displayPrompt := strings.TrimSpace(opts.Prompt)
+	if displayPrompt == "" && len(opts.Attachments) == 0 {
+		return TurnResult{}, errors.New("prompt or attachments cannot both be empty")
 	}
 
-	model := strings.TrimSpace(modelOverride)
+	model := strings.TrimSpace(opts.Model)
 	if model == "" {
 		model = strings.TrimSpace(sess.Model)
 	}
@@ -79,7 +103,43 @@ func (r *Runner) SendMessage(
 		model = strings.TrimSpace(ad.DefaultModel)
 	}
 
-	spec, err := adapter.BuildChatSpec(ad, wt.Path, prompt, model, sess.CLISession)
+	permMode := strings.TrimSpace(opts.PermissionMode)
+	if !store.IsValidPermissionMode(permMode) {
+		permMode = sess.PermissionMode
+	}
+	permMode = adapter.NormalizePermissionMode(permMode)
+
+	effort := strings.TrimSpace(opts.Effort)
+	if !store.IsValidEffort(effort) {
+		effort = sess.Effort
+	}
+	effort = adapter.NormalizeEffort(effort)
+
+	// Build prompt passed to CLI (appending local attachment paths cleanly for AI agents).
+	cliPrompt := displayPrompt
+	if cliPrompt == "" && len(opts.Attachments) > 0 {
+		cliPrompt = "请查看以下附件并协助处理。"
+	}
+	if len(opts.Attachments) > 0 && adapter.EffectiveKind(ad) != "shell" {
+		var sb strings.Builder
+		sb.WriteString(cliPrompt)
+		sb.WriteString("\n\n[Attached images/files — inspect directly at these local paths:\n")
+		for idx, att := range opts.Attachments {
+			if att.LocalPath != "" {
+				sb.WriteString(fmt.Sprintf("- #%d: %s\n", idx+1, att.LocalPath))
+			}
+		}
+		sb.WriteString("]")
+		cliPrompt = sb.String()
+	}
+
+	spec, err := adapter.BuildChatSpecWithOptions(ad, wt.Path, adapter.ChatOptions{
+		Prompt:         cliPrompt,
+		Model:          model,
+		CLISession:     sess.CLISession,
+		PermissionMode: permMode,
+		Effort:         effort,
+	})
 	if err != nil {
 		return TurnResult{}, err
 	}
@@ -87,37 +147,65 @@ func (r *Runner) SendMessage(
 	// Ensure no previous turn is still running on this session.
 	r.Stop(sess.ID)
 
+	attachmentsJSON := "[]"
+	if len(opts.Attachments) > 0 {
+		if b, err := json.Marshal(opts.Attachments); err == nil && len(b) > 0 {
+			attachmentsJSON = string(b)
+		}
+	}
+
 	now := time.Now().UnixMilli()
 	userMsg := store.Message{
-		ID:        "msg_" + uuid.NewString()[:12],
-		SessionID: sess.ID,
-		Role:      "user",
-		Content:   prompt,
-		StepsJSON: "[]",
-		Model:     model,
-		CreatedAt: now,
+		ID:              "msg_" + uuid.NewString()[:12],
+		SessionID:       sess.ID,
+		Role:            "user",
+		Content:         displayPrompt,
+		StepsJSON:       "[]",
+		ActionsJSON:     "[]",
+		AttachmentsJSON: attachmentsJSON,
+		UsageJSON:       "{}",
+		Model:           model,
+		CreatedAt:       now,
 	}
 	if err := r.store.CreateMessage(ctx, userMsg); err != nil {
 		return TurnResult{}, fmt.Errorf("save user message: %w", err)
 	}
 
 	assistantMsg := store.Message{
-		ID:        "msg_" + uuid.NewString()[:12],
-		SessionID: sess.ID,
-		Role:      "assistant",
-		Content:   "",
-		StepsJSON: "[]",
-		Model:     model,
-		CreatedAt: now + 1,
+		ID:              "msg_" + uuid.NewString()[:12],
+		SessionID:       sess.ID,
+		Role:            "assistant",
+		Content:         "",
+		StepsJSON:       "[]",
+		ActionsJSON:     "[]",
+		AttachmentsJSON: "[]",
+		UsageJSON:       "{}",
+		Model:           model,
+		CreatedAt:       now + 1,
 	}
 	if err := r.store.CreateMessage(ctx, assistantMsg); err != nil {
 		return TurnResult{}, fmt.Errorf("save assistant message: %w", err)
 	}
 
-	// Persist selected model on session if updated.
-	if model != sess.Model {
-		m := model
-		_, _ = r.store.UpdateSessionFields(ctx, sess.ID, nil, nil, &m, nil)
+	// Persist model / permissionMode / effort overrides on session if changed.
+	if model != sess.Model || permMode != sess.PermissionMode || effort != sess.Effort {
+		patch := store.SessionPatch{}
+		if model != sess.Model {
+			m := model
+			patch.Model = &m
+		}
+		if permMode != sess.PermissionMode {
+			pm := permMode
+			patch.PermissionMode = &pm
+		}
+		if effort != sess.Effort {
+			ef := effort
+			patch.Effort = &ef
+		}
+		if updated, err := r.store.UpdateSession(ctx, sess.ID, patch); err == nil {
+			sess = updated
+			r.emit("session.updated", updated)
+		}
 	}
 
 	r.emit("chat.message", userMsg)
@@ -133,7 +221,7 @@ func (r *Runner) SendMessage(
 	r.active[sess.ID] = ar
 	r.mu.Unlock()
 
-	go r.executeTurn(runCtx, ar, sess, spec, assistantMsg, model)
+	go r.executeTurn(runCtx, ar, sess, spec, assistantMsg, model, permMode)
 
 	return TurnResult{
 		UserMessage:      userMsg,
@@ -148,6 +236,7 @@ func (r *Runner) executeTurn(
 	spec adapter.CommandSpec,
 	assistantMsg store.Message,
 	model string,
+	permMode string,
 ) {
 	defer close(ar.done)
 	defer func() {
@@ -203,13 +292,21 @@ func (r *Runner) executeTurn(
 		}
 	}
 
+	var initialTodos []TodoItem
+	if sess.TodosJSON != "" && sess.TodosJSON != "[]" {
+		_ = json.Unmarshal([]byte(sess.TodosJSON), &initialTodos)
+	}
+
 	var (
-		mu         sync.Mutex
-		contentBuf strings.Builder
-		stderrBuf  strings.Builder
-		steps      []Step
-		cliSessID  string
-		usageNote  string
+		mu               sync.Mutex
+		contentBuf       strings.Builder
+		stderrBuf        strings.Builder
+		steps            []Step
+		cliSessID        string
+		usageNote        string
+		lastUsage        *Usage
+		permissionDenied bool
+		streamActions    []Action
 	)
 
 	upsertStep := func(st Step) {
@@ -254,7 +351,7 @@ func (r *Runner) executeTurn(
 	// Read stdout line by line
 	go func() {
 		defer wg.Done()
-		parser := NewStreamParser(spec.Kind)
+		parser := NewStreamParserWithTodos(spec.Kind, initialTodos)
 		reader := bufio.NewReaderSize(stdoutPipe, 64*1024)
 		for {
 			line, readErr := reader.ReadString('\n')
@@ -275,7 +372,58 @@ func (r *Runner) executeTurn(
 					usageNote = parsed.UsageNote
 					mu.Unlock()
 				}
-				if parsed.StepUpsert != nil {
+				if parsed.Usage != nil {
+					mu.Lock()
+					if lastUsage == nil {
+						uCopy := *parsed.Usage
+						lastUsage = &uCopy
+					} else {
+						if parsed.Usage.InputTokens > 0 {
+							lastUsage.InputTokens = parsed.Usage.InputTokens
+						}
+						if parsed.Usage.OutputTokens > 0 {
+							lastUsage.OutputTokens = parsed.Usage.OutputTokens
+						}
+						if parsed.Usage.CacheReadTokens > 0 {
+							lastUsage.CacheReadTokens = parsed.Usage.CacheReadTokens
+						}
+						if parsed.Usage.CacheCreationTokens > 0 {
+							lastUsage.CacheCreationTokens = parsed.Usage.CacheCreationTokens
+						}
+						if parsed.Usage.ContextWindow > 0 {
+							lastUsage.ContextWindow = parsed.Usage.ContextWindow
+						}
+					}
+					mu.Unlock()
+				}
+				if parsed.PermissionDenied {
+					mu.Lock()
+					permissionDenied = true
+					mu.Unlock()
+				}
+				if len(parsed.Actions) > 0 {
+					mu.Lock()
+					streamActions = append(streamActions, parsed.Actions...)
+					mu.Unlock()
+				}
+				if parsed.TodosUpdated {
+					todosBytes, _ := json.Marshal(parsed.Todos)
+					todosJSON := string(todosBytes)
+					if todosJSON == "" || todosJSON == "null" {
+						todosJSON = "[]"
+					}
+					_ = r.store.UpdateSessionTodos(context.Background(), sess.ID, todosJSON)
+					r.emit("session.todos", map[string]any{
+						"sessionId": sess.ID,
+						"todos":     parsed.Todos,
+						"todosJson": todosJSON,
+					})
+				}
+				if len(parsed.StepsUpsert) > 0 {
+					for _, st := range parsed.StepsUpsert {
+						upsertStep(st)
+					}
+				} else if parsed.StepUpsert != nil {
 					upsertStep(*parsed.StepUpsert)
 				}
 				if parsed.TextDelta != "" {
@@ -342,6 +490,9 @@ func (r *Runner) executeTurn(
 	finalSteps := append([]Step(nil), steps...)
 	finalCLISess := cliSessID
 	note := usageNote
+	finalUsage := lastUsage
+	permDenied := permissionDenied
+	finalActions := append([]Action(nil), streamActions...)
 	mu.Unlock()
 
 	if spec.Kind == "shell" {
@@ -401,13 +552,40 @@ func (r *Runner) executeTurn(
 		})
 	}
 
+	// Determine clickable actions for this assistant turn.
+	if spec.Kind != "shell" && ctx.Err() == nil {
+		if !permDenied && DetectPermissionDeniedText(finalContent, errText, permMode) {
+			permDenied = true
+		}
+		if permDenied {
+			finalActions = PermissionDenialActions()
+		} else if len(finalActions) == 0 {
+			if choices := ExtractChoiceActions(finalContent); len(choices) > 0 {
+				finalActions = choices
+			}
+		}
+	}
+
 	stepsBytes, _ := json.Marshal(finalSteps)
 	stepsJSON := string(stepsBytes)
 	if stepsJSON == "" || stepsJSON == "null" {
 		stepsJSON = "[]"
 	}
 
-	_ = r.store.UpdateMessage(context.Background(), assistantMsg.ID, finalContent, stepsJSON, model, &durationMs)
+	actionsBytes, _ := json.Marshal(finalActions)
+	actionsJSON := string(actionsBytes)
+	if actionsJSON == "" || actionsJSON == "null" {
+		actionsJSON = "[]"
+	}
+
+	usageJSON := "{}"
+	if finalUsage != nil {
+		if ub, err := json.Marshal(finalUsage); err == nil && len(ub) > 0 {
+			usageJSON = string(ub)
+		}
+	}
+
+	_ = r.store.UpdateMessageFull(context.Background(), assistantMsg.ID, finalContent, stepsJSON, actionsJSON, usageJSON, model, &durationMs)
 	if finalCLISess != "" {
 		cs := finalCLISess
 		_, _ = r.store.UpdateSessionFields(context.Background(), sess.ID, nil, nil, nil, &cs)
@@ -417,6 +595,8 @@ func (r *Runner) executeTurn(
 
 	assistantMsg.Content = finalContent
 	assistantMsg.StepsJSON = stepsJSON
+	assistantMsg.ActionsJSON = actionsJSON
+	assistantMsg.UsageJSON = usageJSON
 	assistantMsg.Model = model
 	assistantMsg.DurationMs = &durationMs
 	r.emit("chat.done", map[string]any{
@@ -434,10 +614,12 @@ func (r *Runner) finishWithError(sess store.Session, msg store.Message, model st
 	stepsBytes, _ := json.Marshal(steps)
 	msg.Content = fmt.Sprintf("**Error:** %s", errText)
 	msg.StepsJSON = string(stepsBytes)
+	msg.ActionsJSON = "[]"
+	msg.UsageJSON = "{}"
 	msg.Model = model
 	msg.DurationMs = &dur
 
-	_ = r.store.UpdateMessage(context.Background(), msg.ID, msg.Content, msg.StepsJSON, model, &dur)
+	_ = r.store.UpdateMessageFull(context.Background(), msg.ID, msg.Content, msg.StepsJSON, msg.ActionsJSON, msg.UsageJSON, model, &dur)
 	r.setSessionStatus(sess.ID, "idle", nil)
 	r.emit("chat.error", map[string]any{
 		"sessionId": sess.ID,

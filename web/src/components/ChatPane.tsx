@@ -1,6 +1,29 @@
-import React, { useEffect, useRef } from 'react';
-import { Bot, ChevronRight, Clock, Cpu, Loader2, Square, Terminal as TermIcon, User, Wrench } from 'lucide-react';
-import type { AdapterStatus, ChatMessage, Session, Step } from '../types';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Bot,
+  Check,
+  ChevronRight,
+  Clock,
+  CornerDownRight,
+  Cpu,
+  FileText,
+  Loader2,
+  ShieldCheck,
+  Square,
+  Terminal as TermIcon,
+  User,
+  Wrench,
+  X,
+} from 'lucide-react';
+import type {
+  AdapterStatus,
+  AttachmentItem,
+  ChatMessage,
+  MessageAction,
+  MessageUsage,
+  Session,
+  Step,
+} from '../types';
 import { MarkdownView } from './MarkdownView';
 import { ModelSelector } from './ModelSelector';
 
@@ -14,15 +37,29 @@ interface ChatPaneProps {
   onSelectSession?: (sessionId: string) => void;
   onModelChange: (sessionId: string, model: string) => void;
   onStop: (sessionId: string) => void;
+  onActionClick?: (session: Session, message: ChatMessage, action: MessageAction) => Promise<void> | void;
 }
 
-function parseSteps(stepsJson: string): Step[] {
-  if (!stepsJson || stepsJson === '[]') return [];
+function parseJSONArray<T>(raw?: string): T[] {
+  if (!raw || raw === '[]') return [];
   try {
-    const parsed = JSON.parse(stepsJson);
+    const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : [];
   } catch {
     return [];
+  }
+}
+
+function parseUsage(raw?: string): MessageUsage | null {
+  if (!raw || raw === '{}') return null;
+  try {
+    const u = JSON.parse(raw);
+    if (u && ((u.inputTokens || 0) > 0 || (u.outputTokens || 0) > 0 || (u.cacheReadTokens || 0) > 0)) {
+      return u;
+    }
+    return null;
+  } catch {
+    return null;
   }
 }
 
@@ -30,6 +67,11 @@ function formatDuration(ms?: number): string {
   if (ms === undefined || ms === null) return '';
   if (ms < 1000) return `${ms}ms`;
   return `${(ms / 1000).toFixed(1)}s`;
+}
+
+function formatTokShort(n: number): string {
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
+  return String(n);
 }
 
 export const ChatPane: React.FC<ChatPaneProps> = ({
@@ -42,13 +84,36 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   onSelectSession,
   onModelChange,
   onStop,
+  onActionClick,
 }) => {
   const bottomRef = useRef<HTMLDivElement>(null);
+  const [clickedActions, setClickedActions] = useState<Record<string, string>>({});
+  const [previewImg, setPreviewImg] = useState<AttachmentItem | null>(null);
   const isRunning = session.status === 'running' || session.status === 'starting';
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [messages.length, messages[messages.length - 1]?.content, messages[messages.length - 1]?.stepsJson]);
+  }, [
+    messages.length,
+    messages[messages.length - 1]?.content,
+    messages[messages.length - 1]?.stepsJson,
+    messages[messages.length - 1]?.actionsJson,
+  ]);
+
+  const handleActionTrigger = async (msg: ChatMessage, act: MessageAction) => {
+    if (clickedActions[msg.id] || isRunning) return;
+    setClickedActions((prev) => ({ ...prev, [msg.id]: act.id }));
+    try {
+      await onActionClick?.(session, msg, act);
+    } catch {
+      // Allow retry if request failed
+      setClickedActions((prev) => {
+        const next = { ...prev };
+        delete next[msg.id];
+        return next;
+      });
+    }
+  };
 
   return (
     <div className="flex-1 min-w-0 min-h-0 flex flex-col" style={{ background: 'var(--bg-canvas)' }}>
@@ -128,15 +193,20 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                 : `未检测到命令 "${adapter?.command ?? session.adapterId}"，可在「⚙ 设置」中配置绝对路径或环境变量`}
             </div>
             <div className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
-              在下方输入指令，Enter 发送 · Shift+Enter 换行
+              在下方输入指令或粘贴截图，Enter 发送 · Shift+Enter 换行
             </div>
           </div>
         ) : (
           <div className="max-w-3xl mx-auto space-y-4">
             {messages.map((msg, idx) => {
               const isUser = msg.role === 'user';
-              const steps = parseSteps(msg.stepsJson);
+              const steps = parseJSONArray<Step>(msg.stepsJson);
+              const actions = parseJSONArray<MessageAction>(msg.actionsJson);
+              const attachments = parseJSONArray<AttachmentItem>(msg.attachmentsJson);
+              const usage = parseUsage(msg.usageJson);
               const isLastStreaming = !isUser && idx === messages.length - 1 && isRunning;
+              const chosenActionId = clickedActions[msg.id];
+              const hasLaterUserReply = idx < messages.length - 1;
 
               if (isUser) {
                 return (
@@ -153,7 +223,64 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                         <User size={11} />
                         <span>你</span>
                       </div>
-                      <div className="whitespace-pre-wrap text-[13.5px] leading-[1.55] break-words">{msg.content}</div>
+
+                      {attachments.length > 0 && (
+                        <div className="flex flex-wrap gap-2 mb-2">
+                          {attachments.map((att, aIdx) => {
+                            const isImg = att.mimeType.startsWith('image/');
+                            if (isImg) {
+                              return (
+                                <button
+                                  key={att.id || aIdx}
+                                  type="button"
+                                  onClick={() => setPreviewImg(att)}
+                                  className="relative rounded-xl overflow-hidden border cursor-pointer hover:opacity-90 transition-opacity block"
+                                  style={{ borderColor: 'var(--border-strong)' }}
+                                  title={`点击预览 ${att.name}`}
+                                >
+                                  <img
+                                    src={att.url}
+                                    alt={att.name}
+                                    className="w-20 h-20 object-cover block"
+                                  />
+                                  <span
+                                    className="absolute bottom-1 left-1 px-1 rounded text-[10px] font-mono font-semibold"
+                                    style={{ background: 'rgba(15, 23, 42, 0.72)', color: '#ffffff' }}
+                                  >
+                                    #{aIdx + 1}
+                                  </span>
+                                </button>
+                              );
+                            }
+                            return (
+                              <a
+                                key={att.id || aIdx}
+                                href={att.url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[12px] hover:opacity-85"
+                                style={{
+                                  background: 'var(--bg-elevated)',
+                                  borderColor: 'var(--border-strong)',
+                                  color: 'var(--text-primary)',
+                                }}
+                              >
+                                <FileText size={13} style={{ color: 'var(--accent)' }} />
+                                <span className="max-w-[160px] truncate">{att.name}</span>
+                                <span className="text-[10.5px] font-mono" style={{ color: 'var(--text-muted)' }}>
+                                  #{aIdx + 1}
+                                </span>
+                              </a>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {msg.content && (
+                        <div className="whitespace-pre-wrap text-[13.5px] leading-[1.55] break-words">
+                          {msg.content}
+                        </div>
+                      )}
                     </div>
                   </div>
                 );
@@ -265,9 +392,74 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                       </div>
                     ) : null}
 
-                    {(msg.durationMs !== undefined || msg.model) && !isLastStreaming && (
+                    {/* Clickable Option Cards & Permission Approval Actions */}
+                    {actions.length > 0 && !isLastStreaming && (
+                      <div className="mt-3 pt-2.5 border-t flex flex-wrap gap-2" style={{ borderColor: 'var(--border)' }}>
+                        {actions.map((act) => {
+                          const isSelected = chosenActionId === act.id;
+                          const isDisabled = !!chosenActionId || isRunning || hasLaterUserReply;
+                          const isPrimary = act.style === 'primary';
+                          const isGhost = act.style === 'ghost';
+
+                          return (
+                            <button
+                              key={act.id}
+                              type="button"
+                              disabled={isDisabled}
+                              onClick={() => handleActionTrigger(msg, act)}
+                              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-[12.5px] font-medium border transition-all text-left ${
+                                isDisabled ? 'cursor-default' : 'cursor-pointer hover:-translate-y-[0.5px]'
+                              }`}
+                              style={
+                                isSelected
+                                  ? {
+                                      background: 'var(--accent-soft)',
+                                      borderColor: 'var(--accent)',
+                                      color: 'var(--accent)',
+                                    }
+                                  : isPrimary
+                                    ? {
+                                        background: 'var(--accent)',
+                                        borderColor: 'var(--accent)',
+                                        color: '#ffffff',
+                                        opacity: isDisabled ? 0.55 : 1,
+                                        boxShadow: isDisabled ? 'none' : '0 2px 6px rgba(37, 99, 235, 0.22)',
+                                      }
+                                    : isGhost
+                                      ? {
+                                          background: 'transparent',
+                                          borderColor: 'var(--border)',
+                                          color: 'var(--text-secondary)',
+                                          opacity: isDisabled ? 0.5 : 1,
+                                        }
+                                      : {
+                                          background: 'var(--bg-elevated)',
+                                          borderColor: 'var(--border-strong)',
+                                          color: 'var(--text-primary)',
+                                          opacity: isDisabled ? 0.55 : 1,
+                                        }
+                              }
+                              title={act.description || act.replyText || act.label}
+                            >
+                              {isSelected ? (
+                                <Check size={14} className="shrink-0" />
+                              ) : act.kind === 'set_permission_and_reply' ? (
+                                <ShieldCheck size={14} className="shrink-0" />
+                              ) : act.kind === 'switch_terminal' ? (
+                                <TermIcon size={14} className="shrink-0" />
+                              ) : (
+                                <CornerDownRight size={13} className="shrink-0 opacity-75" />
+                              )}
+                              <span>{act.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {(msg.durationMs !== undefined || msg.model || usage) && !isLastStreaming && (
                       <div
-                        className="mt-2.5 pt-2 border-t flex items-center gap-3 text-[11px]"
+                        className="mt-2.5 pt-2 border-t flex flex-wrap items-center gap-3 text-[11px]"
                         style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
                       >
                         {msg.model && (
@@ -282,6 +474,12 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                             {formatDuration(msg.durationMs)}
                           </span>
                         )}
+                        {usage && (
+                          <span className="font-mono">
+                            {formatTokShort((usage.inputTokens || 0) + (usage.cacheReadTokens || 0))} in /{' '}
+                            {formatTokShort(usage.outputTokens || 0)} out
+                          </span>
+                        )}
                       </div>
                     )}
                   </div>
@@ -292,6 +490,41 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           </div>
         )}
       </div>
+
+      {/* Lightbox preview for attached images */}
+      {previewImg && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-6"
+          style={{ background: 'rgba(15, 23, 42, 0.72)' }}
+          onMouseDown={() => setPreviewImg(null)}
+        >
+          <div
+            className="relative max-w-[90vw] max-h-[88vh] rounded-2xl overflow-hidden border"
+            style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <div
+              className="px-3.5 py-2 flex items-center justify-between gap-4 border-b text-[12.5px]"
+              style={{ borderColor: 'var(--border)' }}
+            >
+              <span className="font-medium truncate">{previewImg.name}</span>
+              <button
+                type="button"
+                onClick={() => setPreviewImg(null)}
+                className="p-1 rounded-md hover:bg-[var(--bg-hover)] cursor-pointer"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <img
+              src={previewImg.url}
+              alt={previewImg.name}
+              className="max-w-[85vw] max-h-[80vh] object-contain block"
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -7,6 +7,14 @@ interface Block {
   content: string;
 }
 
+interface ListItemNode {
+  ordered: boolean;
+  num?: number;
+  text: string;
+  subItems: string[];
+  extraParagraphs: string[];
+}
+
 function splitCodeBlocks(src: string): Block[] {
   const blocks: Block[] = [];
   const regex = /```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```/g;
@@ -111,6 +119,16 @@ function CodeBlock({ lang, content }: { lang: string; content: string }) {
   );
 }
 
+function countIndent(line: string): number {
+  let n = 0;
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === ' ') n += 1;
+    else if (line[i] === '\t') n += 2;
+    else break;
+  }
+  return n;
+}
+
 export const MarkdownView: React.FC<{ content: string }> = ({ content }) => {
   const blocks = splitCodeBlocks(content);
 
@@ -123,45 +141,127 @@ export const MarkdownView: React.FC<{ content: string }> = ({ content }) => {
 
         const lines = blk.content.split('\n');
         const elements: React.ReactNode[] = [];
-        let listItems: { ordered: boolean; text: string }[] = [];
+        let listItems: ListItemNode[] = [];
 
         const flushList = (keyBase: string) => {
           if (listItems.length === 0) return;
           const ordered = listItems[0].ordered;
-          const Tag = ordered ? 'ol' : 'ul';
-          elements.push(
-            <Tag
-              key={keyBase}
-              className={`${ordered ? 'list-decimal' : 'list-disc'} pl-5 space-y-1 my-1`}
-            >
-              {listItems.map((it, idx) => (
-                <li key={idx}>{renderInline(it.text)}</li>
-              ))}
-            </Tag>,
-          );
+          if (ordered) {
+            const startNum = listItems[0].num ?? 1;
+            elements.push(
+              <ol key={keyBase} start={startNum} className="list-decimal pl-5 space-y-1.5 my-1.5">
+                {listItems.map((it, idx) => (
+                  <li key={idx} value={it.num} className="space-y-1">
+                    <div>{renderInline(it.text)}</div>
+                    {it.extraParagraphs.map((p, pIdx) => (
+                      <div key={pIdx} className="text-[13px]" style={{ color: 'var(--text-secondary)' }}>
+                        {renderInline(p)}
+                      </div>
+                    ))}
+                    {it.subItems.length > 0 && (
+                      <ul className="list-disc pl-5 space-y-0.5 mt-1">
+                        {it.subItems.map((sub, subIdx) => (
+                          <li key={subIdx}>{renderInline(sub)}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </li>
+                ))}
+              </ol>,
+            );
+          } else {
+            elements.push(
+              <ul key={keyBase} className="list-disc pl-5 space-y-1 my-1.5">
+                {listItems.map((it, idx) => (
+                  <li key={idx} className="space-y-1">
+                    <div>{renderInline(it.text)}</div>
+                    {it.subItems.length > 0 && (
+                      <ul className="list-disc pl-5 space-y-0.5 mt-1">
+                        {it.subItems.map((sub, subIdx) => (
+                          <li key={subIdx}>{renderInline(sub)}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </li>
+                ))}
+              </ul>,
+            );
+          }
           listItems = [];
+        };
+
+        // Helper: look ahead past blank lines to see if the next non-empty line continues
+        // an ordered list (e.g. "2. ..." or an indented sublist item).
+        const peekNextNonEmpty = (fromIdx: number): string | null => {
+          for (let j = fromIdx + 1; j < lines.length; j++) {
+            const t = lines[j].trim();
+            if (t !== '') return lines[j];
+          }
+          return null;
         };
 
         lines.forEach((rawLine, idx) => {
           const line = rawLine.trimEnd();
           const trimmed = line.trim();
+          const indent = countIndent(line);
           const key = `${i}-${idx}`;
 
           if (trimmed === '') {
+            // Keep an active ordered list open across a single blank line if the next item
+            // is a sequential ordered item or an indented sublist belonging to this list.
+            if (listItems.length > 0 && listItems[0].ordered) {
+              const nextRaw = peekNextNonEmpty(idx);
+              if (nextRaw) {
+                const nextTrimmed = nextRaw.trim();
+                const nextIndent = countIndent(nextRaw);
+                if (
+                  /^\d+\.\s+/.test(nextTrimmed) ||
+                  (nextIndent >= 2 && /^[-*•]\s+/.test(nextTrimmed))
+                ) {
+                  return;
+                }
+              }
+            }
             flushList(`${key}-flush`);
             return;
           }
 
           const ulMatch = trimmed.match(/^[-*•]\s+(.*)$/);
-          const olMatch = trimmed.match(/^\d+\.\s+(.*)$/);
+          const olMatch = trimmed.match(/^(\d+)\.\s+(.*)$/);
+
           if (ulMatch) {
-            if (listItems.length > 0 && listItems[0].ordered) flushList(`${key}-f1`);
-            listItems.push({ ordered: false, text: ulMatch[1] });
+            // If currently inside an ordered list, nest unordered bullets under the active
+            // ordered item (handles both indented "   - sub" and unindented "- sub" between 1. and 2.)
+            // so ordered list numbering never resets back to 1.!
+            if (listItems.length > 0 && listItems[0].ordered) {
+              const nextRaw = peekNextNonEmpty(idx);
+              const followedByOrdered = nextRaw ? /^\d+\.\s+/.test(nextRaw.trim()) : false;
+              const followedByUl = nextRaw ? /^[-*•]\s+/.test(nextRaw.trim()) : false;
+              if (indent >= 2 || followedByOrdered || followedByUl) {
+                listItems[listItems.length - 1].subItems.push(ulMatch[1]);
+                return;
+              }
+              flushList(`${key}-f1`);
+            } else if (listItems.length > 0 && !listItems[0].ordered && indent >= 2) {
+              listItems[listItems.length - 1].subItems.push(ulMatch[1]);
+              return;
+            }
+            listItems.push({ ordered: false, text: ulMatch[1], subItems: [], extraParagraphs: [] });
             return;
           }
+
           if (olMatch) {
-            if (listItems.length > 0 && !listItems[0].ordered) flushList(`${key}-f2`);
-            listItems.push({ ordered: true, text: olMatch[1] });
+            const num = Number.parseInt(olMatch[1], 10);
+            if (listItems.length > 0 && !listItems[0].ordered) {
+              flushList(`${key}-f2`);
+            }
+            listItems.push({ ordered: true, num, text: olMatch[2], subItems: [], extraParagraphs: [] });
+            return;
+          }
+
+          // Indented continuation paragraph inside an ordered list item
+          if (listItems.length > 0 && listItems[0].ordered && indent >= 2) {
+            listItems[listItems.length - 1].extraParagraphs.push(trimmed);
             return;
           }
 

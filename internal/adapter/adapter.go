@@ -28,6 +28,42 @@ type CommandSpec struct {
 	Kind       string
 }
 
+// ChatOptions configures one structured Chat turn invocation.
+type ChatOptions struct {
+	Prompt         string
+	Model          string
+	CLISession     string
+	PermissionMode string // plan | default | acceptEdits | bypassPermissions
+	Effort         string // low | medium | high
+}
+
+// InteractiveOptions configures an interactive ConPTY session invocation.
+type InteractiveOptions struct {
+	Model          string
+	PermissionMode string
+	Effort         string
+}
+
+// NormalizePermissionMode validates and defaults permission mode to "acceptEdits".
+func NormalizePermissionMode(mode string) string {
+	switch strings.TrimSpace(mode) {
+	case "plan", "default", "acceptEdits", "bypassPermissions":
+		return strings.TrimSpace(mode)
+	default:
+		return "acceptEdits"
+	}
+}
+
+// NormalizeEffort validates and defaults effort level to "medium".
+func NormalizeEffort(effort string) string {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "low", "medium", "high":
+		return strings.ToLower(strings.TrimSpace(effort))
+	default:
+		return "medium"
+	}
+}
+
 // DetectAll probes all configured adapters and returns them in stable order.
 func DetectAll(adapters map[string]config.AdapterConfig) []AdapterStatus {
 	seen := make(map[string]bool, len(adapters))
@@ -210,12 +246,20 @@ func BuildEnv(base []string, overrides map[string]string, extra map[string]strin
 
 // BuildInteractiveSpec builds the command spec for ConPTY interactive terminal mode.
 func BuildInteractiveSpec(ad config.AdapterConfig, cwd, model string) (CommandSpec, error) {
+	return BuildInteractiveSpecWithOptions(ad, cwd, InteractiveOptions{Model: model})
+}
+
+// BuildInteractiveSpecWithOptions builds the command spec for ConPTY interactive mode
+// with permission mode and effort propagation.
+func BuildInteractiveSpecWithOptions(ad config.AdapterConfig, cwd string, opts InteractiveOptions) (CommandSpec, error) {
 	exe, ok := ResolveCommand(ad)
 	if !ok {
 		return CommandSpec{}, fmt.Errorf("executable %q for adapter %q was not found in PATH", ad.Command, ad.Name)
 	}
 	kind := effectiveKind(ad)
-	model = strings.TrimSpace(model)
+	model := strings.TrimSpace(opts.Model)
+	perm := NormalizePermissionMode(opts.PermissionMode)
+	effort := NormalizeEffort(opts.Effort)
 	args := slices.Clone(ad.DefaultArgs)
 	extraEnv := map[string]string{}
 
@@ -234,14 +278,36 @@ func BuildInteractiveSpec(ad config.AdapterConfig, cwd, model string) (CommandSp
 		if model != "" && !containsArg(args, "--model") {
 			args = append(args, "--model", model)
 		}
+		if opts.PermissionMode != "" && !containsArg(args, "--permission-mode") {
+			args = append(args, "--permission-mode", perm)
+		}
+		if opts.Effort != "" && !containsArg(args, "--effort") {
+			args = append(args, "--effort", effort)
+		}
 	case "claude-deepseek":
 		if model != "" {
 			extraEnv["ANTHROPIC_MODEL"] = model
 			extraEnv["ANTHROPIC_SMALL_FAST_MODEL"] = model
 		}
-	case "codex", "gemini":
+		if opts.PermissionMode != "" && !containsArg(args, "--permission-mode") {
+			args = append(args, "--permission-mode", perm)
+		}
+		if opts.Effort != "" && supportsClaudeEffort(kind, model) && !containsArg(args, "--effort") {
+			args = append(args, "--effort", effort)
+		}
+	case "codex":
 		if model != "" && !containsArg(args, "--model") {
 			args = append(args, "--model", model)
+		}
+		if opts.PermissionMode != "" {
+			args = appendCodexPermissionArgs(args, perm)
+		}
+	case "gemini":
+		if model != "" && !containsArg(args, "--model") {
+			args = append(args, "--model", model)
+		}
+		if perm == "bypassPermissions" && !containsArg(args, "--yolo") {
+			args = append(args, "--yolo")
 		}
 	case "shell":
 		if len(args) == 0 {
@@ -258,15 +324,30 @@ func BuildInteractiveSpec(ad config.AdapterConfig, cwd, model string) (CommandSp
 	}, nil
 }
 
-// BuildChatSpec builds the command spec for one structured Chat turn.
+// BuildChatSpec builds the command spec for one structured Chat turn using default permission & effort.
 func BuildChatSpec(ad config.AdapterConfig, cwd, prompt, model, cliSession string) (CommandSpec, error) {
+	return BuildChatSpecWithOptions(ad, cwd, ChatOptions{
+		Prompt:         prompt,
+		Model:          model,
+		CLISession:     cliSession,
+		PermissionMode: "acceptEdits",
+		Effort:         "medium",
+	})
+}
+
+// BuildChatSpecWithOptions builds the command spec for one structured Chat turn with full
+// permission mode and effort propagation.
+func BuildChatSpecWithOptions(ad config.AdapterConfig, cwd string, opts ChatOptions) (CommandSpec, error) {
 	exe, ok := ResolveCommand(ad)
 	if !ok {
 		return CommandSpec{}, fmt.Errorf("executable %q for adapter %q was not found in PATH", ad.Command, ad.Name)
 	}
 	kind := effectiveKind(ad)
-	model = strings.TrimSpace(model)
-	cliSession = strings.TrimSpace(cliSession)
+	prompt := opts.Prompt
+	model := strings.TrimSpace(opts.Model)
+	cliSession := strings.TrimSpace(opts.CLISession)
+	perm := NormalizePermissionMode(opts.PermissionMode)
+	effort := NormalizeEffort(opts.Effort)
 	extraEnv := map[string]string{}
 	var args []string
 
@@ -279,7 +360,11 @@ func BuildChatSpec(ad config.AdapterConfig, cwd, prompt, model, cliSession strin
 		if model != "" {
 			args = append(args, "--model", model)
 		}
-		args = append(args, filterExtraArgs(ad.DefaultArgs, []string{"-p", "--output-format", "--verbose", "--resume", "--model"})...)
+		args = append(args, "--permission-mode", perm)
+		if supportsClaudeEffort(kind, model) {
+			args = append(args, "--effort", effort)
+		}
+		args = append(args, filterExtraArgs(ad.DefaultArgs, []string{"-p", "--output-format", "--verbose", "--resume", "--model", "--permission-mode", "--effort"})...)
 	case "claude-deepseek":
 		args = append(args, "-p", prompt, "--output-format", "stream-json", "--verbose")
 		if cliSession != "" {
@@ -289,7 +374,11 @@ func BuildChatSpec(ad config.AdapterConfig, cwd, prompt, model, cliSession strin
 			extraEnv["ANTHROPIC_MODEL"] = model
 			extraEnv["ANTHROPIC_SMALL_FAST_MODEL"] = model
 		}
-		args = append(args, filterExtraArgs(ad.DefaultArgs, []string{"-p", "--output-format", "--verbose", "--resume"})...)
+		args = append(args, "--permission-mode", perm)
+		if supportsClaudeEffort(kind, model) {
+			args = append(args, "--effort", effort)
+		}
+		args = append(args, filterExtraArgs(ad.DefaultArgs, []string{"-p", "--output-format", "--verbose", "--resume", "--permission-mode", "--effort"})...)
 	case "trae":
 		args = append(args, "run", prompt)
 		if cwd != "" {
@@ -309,14 +398,18 @@ func BuildChatSpec(ad config.AdapterConfig, cwd, prompt, model, cliSession strin
 		if model != "" {
 			args = append(args, "--model", model)
 		}
-		args = append(args, filterExtraArgs(ad.DefaultArgs, []string{"exec", "--json", "--model"})...)
+		args = appendCodexPermissionArgs(args, perm)
+		args = append(args, filterExtraArgs(ad.DefaultArgs, []string{"exec", "--json", "--model", "--sandbox", "--full-auto"})...)
 		args = append(args, prompt)
 	case "gemini":
 		args = append(args, "-p", prompt, "--output-format", "stream-json")
 		if model != "" {
 			args = append(args, "--model", model)
 		}
-		args = append(args, filterExtraArgs(ad.DefaultArgs, []string{"-p", "--output-format", "--model"})...)
+		if perm == "bypassPermissions" {
+			args = append(args, "--yolo")
+		}
+		args = append(args, filterExtraArgs(ad.DefaultArgs, []string{"-p", "--output-format", "--model", "--yolo"})...)
 	case "shell":
 		args = append(args, "-NoLogo", "-NoProfile", "-Command", prompt)
 	default:
@@ -336,6 +429,37 @@ func BuildChatSpec(ad config.AdapterConfig, cwd, prompt, model, cliSession strin
 	}, nil
 }
 
+func supportsClaudeEffort(kind, model string) bool {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	if kind == "claude-deepseek" {
+		// DeepSeek's Anthropic compatibility endpoint does not use Anthropic effort tiers;
+		// only pass --effort if the user explicitly picked a Claude model on this profile.
+		return strings.HasPrefix(lower, "claude-") || lower == "sonnet" || lower == "opus" || lower == "haiku"
+	}
+	if strings.Contains(lower, "deepseek") {
+		return false
+	}
+	return true
+}
+
+func appendCodexPermissionArgs(args []string, perm string) []string {
+	switch perm {
+	case "plan":
+		if !containsArg(args, "--sandbox") {
+			args = append(args, "--sandbox", "read-only")
+		}
+	case "acceptEdits":
+		if !containsArg(args, "--sandbox") {
+			args = append(args, "--sandbox", "workspace-write")
+		}
+	case "bypassPermissions":
+		if !containsArg(args, "--full-auto") {
+			args = append(args, "--full-auto")
+		}
+	}
+	return args
+}
+
 func containsArg(args []string, flag string) bool {
 	for _, a := range args {
 		if a == flag || strings.HasPrefix(a, flag+"=") {
@@ -347,10 +471,22 @@ func containsArg(args []string, flag string) bool {
 
 func filterExtraArgs(args []string, skipFlags []string) []string {
 	out := make([]string, 0, len(args))
-	for _, a := range args {
+	valueFlags := map[string]bool{
+		"-p": true, "--output-format": true, "--resume": true, "--model": true,
+		"--permission-mode": true, "--effort": true, "--sandbox": true,
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
 		skip := false
 		for _, f := range skipFlags {
-			if a == f || strings.HasPrefix(a, f+"=") {
+			if a == f {
+				skip = true
+				if valueFlags[f] && i+1 < len(args) {
+					i++
+				}
+				break
+			}
+			if strings.HasPrefix(a, f+"=") {
 				skip = true
 				break
 			}

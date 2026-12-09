@@ -1,12 +1,15 @@
 import type {
   AdapterConfig,
   AdapterStatus,
+  AttachmentItem,
   ChatMessage,
   ConfigResponse,
   CoveConfig,
   DiffResult,
+  EffortLevel,
   FileChange,
   HealthInfo,
+  PermissionMode,
   Repo,
   Session,
   ViewMode,
@@ -14,13 +17,18 @@ import type {
 } from './types';
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const isFormData = typeof FormData !== 'undefined' && init?.body instanceof FormData;
+  const headers: Record<string, string> = isFormData
+    ? { ...(init?.headers as Record<string, string> | undefined) }
+    : {
+        'Content-Type': 'application/json',
+        ...(init?.headers as Record<string, string> | undefined),
+      };
+
   const res = await fetch(path, {
     credentials: 'same-origin',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(init?.headers ?? {}),
-    },
     ...init,
+    headers,
   });
 
   const text = await res.text();
@@ -142,6 +150,8 @@ export const api = {
     title?: string;
     mode?: ViewMode;
     model?: string;
+    permissionMode?: PermissionMode;
+    effort?: EffortLevel;
     cols?: number;
     rows?: number;
   }) =>
@@ -151,7 +161,17 @@ export const api = {
         body: JSON.stringify(payload),
       })
     ).session,
-  patchSession: async (id: string, patch: { title?: string; mode?: ViewMode; model?: string }) =>
+  patchSession: async (
+    id: string,
+    patch: {
+      adapterId?: string;
+      title?: string;
+      mode?: ViewMode;
+      model?: string;
+      permissionMode?: PermissionMode;
+      effort?: EffortLevel;
+    },
+  ) =>
     (
       await request<{ session: Session }>(`/api/sessions/${encodeURIComponent(id)}`, {
         method: 'PATCH',
@@ -167,14 +187,42 @@ export const api = {
       method: 'DELETE',
     }),
 
+  uploadAttachment: async (sessionId: string, file: File): Promise<AttachmentItem> => {
+    const form = new FormData();
+    form.append('file', file, file.name || 'attachment.png');
+    const res = await request<{ attachment: AttachmentItem }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/attachments`,
+      {
+        method: 'POST',
+        body: form,
+      },
+    );
+    return res.attachment;
+  },
+
   listMessages: async (sessionId: string) =>
     (await request<{ messages: ChatMessage[] }>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`)).messages,
-  sendMessage: (sessionId: string, prompt: string, model?: string) =>
+  sendMessage: (
+    sessionId: string,
+    prompt: string,
+    opts?: {
+      model?: string;
+      permissionMode?: PermissionMode;
+      effort?: EffortLevel;
+      attachments?: AttachmentItem[];
+    },
+  ) =>
     request<{ userMessage: ChatMessage; assistantMessage: ChatMessage }>(
       `/api/sessions/${encodeURIComponent(sessionId)}/messages`,
       {
         method: 'POST',
-        body: JSON.stringify({ prompt, model }),
+        body: JSON.stringify({
+          prompt,
+          model: opts?.model,
+          permissionMode: opts?.permissionMode,
+          effort: opts?.effort,
+          attachments: opts?.attachments,
+        }),
       },
     ),
 };

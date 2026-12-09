@@ -44,31 +44,49 @@ type Worktree struct {
 
 // Session represents an agent or terminal session bound to a Worktree.
 type Session struct {
-	ID         string `json:"id"`
-	WorktreeID string `json:"worktreeId"`
-	AdapterID  string `json:"adapterId"`
-	Title      string `json:"title"`
-	PID        *int   `json:"pid,omitempty"`
-	Status     string `json:"status"` // starting | running | waiting | idle | exited
-	Mode       string `json:"mode"`   // chat | terminal
-	Model      string `json:"model"`
-	CLISession string `json:"cliSession,omitempty"`
-	ExitCode   *int   `json:"exitCode,omitempty"`
-	LogPath    string `json:"logPath"`
-	CreatedAt  int64  `json:"createdAt"`
-	UpdatedAt  int64  `json:"updatedAt"`
+	ID             string `json:"id"`
+	WorktreeID     string `json:"worktreeId"`
+	AdapterID      string `json:"adapterId"`
+	Title          string `json:"title"`
+	PID            *int   `json:"pid,omitempty"`
+	Status         string `json:"status"`         // starting | running | waiting | idle | exited
+	Mode           string `json:"mode"`           // chat | terminal
+	Model          string `json:"model"`
+	PermissionMode string `json:"permissionMode"` // plan | default | acceptEdits | bypassPermissions
+	Effort         string `json:"effort"`         // low | medium | high
+	TodosJSON      string `json:"todosJson"`
+	CLISession     string `json:"cliSession,omitempty"`
+	ExitCode       *int   `json:"exitCode,omitempty"`
+	LogPath        string `json:"logPath"`
+	CreatedAt      int64  `json:"createdAt"`
+	UpdatedAt      int64  `json:"updatedAt"`
+}
+
+// SessionPatch holds optional fields to update on an existing session.
+type SessionPatch struct {
+	AdapterID      *string
+	Title          *string
+	Mode           *string
+	Model          *string
+	PermissionMode *string
+	Effort         *string
+	TodosJSON      *string
+	CLISession     *string
 }
 
 // Message represents a persisted Chat turn message.
 type Message struct {
-	ID         string `json:"id"`
-	SessionID  string `json:"sessionId"`
-	Role       string `json:"role"` // user | assistant
-	Content    string `json:"content"`
-	StepsJSON  string `json:"stepsJson"`
-	Model      string `json:"model"`
-	DurationMs *int64 `json:"durationMs,omitempty"`
-	CreatedAt  int64  `json:"createdAt"`
+	ID              string `json:"id"`
+	SessionID       string `json:"sessionId"`
+	Role            string `json:"role"` // user | assistant
+	Content         string `json:"content"`
+	StepsJSON       string `json:"stepsJson"`
+	ActionsJSON     string `json:"actionsJson"`
+	AttachmentsJSON string `json:"attachmentsJson"`
+	UsageJSON       string `json:"usageJson"`
+	Model           string `json:"model"`
+	DurationMs      *int64 `json:"durationMs,omitempty"`
+	CreatedAt       int64  `json:"createdAt"`
 }
 
 // Store wraps pure-Go SQLite persistence for Cove.
@@ -138,30 +156,36 @@ CREATE TABLE IF NOT EXISTS worktrees (
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
-  id          TEXT PRIMARY KEY,
-  worktree_id TEXT NOT NULL REFERENCES worktrees(id) ON DELETE CASCADE,
-  adapter_id  TEXT NOT NULL,
-  title       TEXT NOT NULL,
-  pid         INTEGER,
-  status      TEXT NOT NULL,
-  mode        TEXT NOT NULL DEFAULT 'chat',
-  model       TEXT NOT NULL DEFAULT '',
-  cli_session TEXT NOT NULL DEFAULT '',
-  exit_code   INTEGER,
-  log_path    TEXT NOT NULL,
-  created_at  INTEGER NOT NULL,
-  updated_at  INTEGER NOT NULL
+  id              TEXT PRIMARY KEY,
+  worktree_id     TEXT NOT NULL REFERENCES worktrees(id) ON DELETE CASCADE,
+  adapter_id      TEXT NOT NULL,
+  title           TEXT NOT NULL,
+  pid             INTEGER,
+  status          TEXT NOT NULL,
+  mode            TEXT NOT NULL DEFAULT 'chat',
+  model           TEXT NOT NULL DEFAULT '',
+  permission_mode TEXT NOT NULL DEFAULT 'acceptEdits',
+  effort          TEXT NOT NULL DEFAULT 'medium',
+  todos_json      TEXT NOT NULL DEFAULT '[]',
+  cli_session     TEXT NOT NULL DEFAULT '',
+  exit_code       INTEGER,
+  log_path        TEXT NOT NULL,
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS messages (
-  id          TEXT PRIMARY KEY,
-  session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-  role        TEXT NOT NULL,
-  content     TEXT NOT NULL,
-  steps_json  TEXT NOT NULL DEFAULT '[]',
-  model       TEXT NOT NULL DEFAULT '',
-  duration_ms INTEGER,
-  created_at  INTEGER NOT NULL
+  id               TEXT PRIMARY KEY,
+  session_id       TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  role             TEXT NOT NULL,
+  content          TEXT NOT NULL,
+  steps_json       TEXT NOT NULL DEFAULT '[]',
+  actions_json     TEXT NOT NULL DEFAULT '[]',
+  attachments_json TEXT NOT NULL DEFAULT '[]',
+  usage_json       TEXT NOT NULL DEFAULT '{}',
+  model            TEXT NOT NULL DEFAULT '',
+  duration_ms      INTEGER,
+  created_at       INTEGER NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_worktrees_repo_id ON worktrees(repo_id);
@@ -171,7 +195,56 @@ CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id, creat
 	if _, err := s.db.Exec(schema); err != nil {
 		return err
 	}
+
+	// Safe incremental migrations for existing v0.1 databases.
+	migrations := []struct {
+		table string
+		col   string
+		def   string
+	}{
+		{"sessions", "permission_mode", "TEXT NOT NULL DEFAULT 'acceptEdits'"},
+		{"sessions", "effort", "TEXT NOT NULL DEFAULT 'medium'"},
+		{"sessions", "todos_json", "TEXT NOT NULL DEFAULT '[]'"},
+		{"messages", "actions_json", "TEXT NOT NULL DEFAULT '[]'"},
+		{"messages", "attachments_json", "TEXT NOT NULL DEFAULT '[]'"},
+		{"messages", "usage_json", "TEXT NOT NULL DEFAULT '{}'"},
+	}
+	for _, m := range migrations {
+		if err := s.ensureColumn(m.table, m.col, m.def); err != nil {
+			return fmt.Errorf("ensure column %s.%s: %w", m.table, m.col, err)
+		}
+	}
 	return nil
+}
+
+func (s *Store) ensureColumn(table, column, colDef string) error {
+	rows, err := s.db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			return err
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = s.db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, colDef))
+	return err
 }
 
 // ReconcileStaleSessions marks any sessions left in starting/running/waiting from a prior run as exited.
@@ -321,6 +394,26 @@ func (s *Store) DeleteWorktree(ctx context.Context, id string) error {
 	return nil
 }
 
+// IsValidPermissionMode checks whether a permission mode string is supported.
+func IsValidPermissionMode(mode string) bool {
+	switch mode {
+	case "plan", "default", "acceptEdits", "bypassPermissions":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidEffort checks whether an effort level string is supported.
+func IsValidEffort(effort string) bool {
+	switch effort {
+	case "low", "medium", "high":
+		return true
+	default:
+		return false
+	}
+}
+
 // CreateSession inserts a session record.
 func (s *Store) CreateSession(ctx context.Context, sess Session) error {
 	now := time.Now().UnixMilli()
@@ -333,11 +426,20 @@ func (s *Store) CreateSession(ctx context.Context, sess Session) error {
 	if sess.Mode == "" {
 		sess.Mode = "chat"
 	}
+	if !IsValidPermissionMode(sess.PermissionMode) {
+		sess.PermissionMode = "acceptEdits"
+	}
+	if !IsValidEffort(sess.Effort) {
+		sess.Effort = "medium"
+	}
+	if sess.TodosJSON == "" {
+		sess.TodosJSON = "[]"
+	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO sessions (id, worktree_id, adapter_id, title, pid, status, mode, model, cli_session, exit_code, log_path, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO sessions (id, worktree_id, adapter_id, title, pid, status, mode, model, permission_mode, effort, todos_json, cli_session, exit_code, log_path, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sess.ID, sess.WorktreeID, sess.AdapterID, sess.Title, sess.PID, sess.Status, sess.Mode,
-		sess.Model, sess.CLISession, sess.ExitCode, sess.LogPath, sess.CreatedAt, sess.UpdatedAt,
+		sess.Model, sess.PermissionMode, sess.Effort, sess.TodosJSON, sess.CLISession, sess.ExitCode, sess.LogPath, sess.CreatedAt, sess.UpdatedAt,
 	)
 	return err
 }
@@ -350,11 +452,11 @@ func (s *Store) ListSessions(ctx context.Context, worktreeID string) ([]Session,
 	)
 	if worktreeID != "" {
 		rows, err = s.db.QueryContext(ctx,
-			`SELECT id, worktree_id, adapter_id, title, pid, status, mode, model, cli_session, exit_code, log_path, created_at, updated_at
+			`SELECT id, worktree_id, adapter_id, title, pid, status, mode, model, permission_mode, effort, todos_json, cli_session, exit_code, log_path, created_at, updated_at
 			 FROM sessions WHERE worktree_id = ? ORDER BY created_at ASC`, worktreeID)
 	} else {
 		rows, err = s.db.QueryContext(ctx,
-			`SELECT id, worktree_id, adapter_id, title, pid, status, mode, model, cli_session, exit_code, log_path, created_at, updated_at
+			`SELECT id, worktree_id, adapter_id, title, pid, status, mode, model, permission_mode, effort, todos_json, cli_session, exit_code, log_path, created_at, updated_at
 			 FROM sessions ORDER BY created_at ASC`)
 	}
 	if err != nil {
@@ -369,7 +471,8 @@ func (s *Store) ListSessions(ctx context.Context, worktreeID string) ([]Session,
 		var exitCode sql.NullInt64
 		if err := rows.Scan(
 			&sess.ID, &sess.WorktreeID, &sess.AdapterID, &sess.Title, &pid, &sess.Status,
-			&sess.Mode, &sess.Model, &sess.CLISession, &exitCode, &sess.LogPath, &sess.CreatedAt, &sess.UpdatedAt,
+			&sess.Mode, &sess.Model, &sess.PermissionMode, &sess.Effort, &sess.TodosJSON,
+			&sess.CLISession, &exitCode, &sess.LogPath, &sess.CreatedAt, &sess.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -380,6 +483,15 @@ func (s *Store) ListSessions(ctx context.Context, worktreeID string) ([]Session,
 		if exitCode.Valid {
 			v := int(exitCode.Int64)
 			sess.ExitCode = &v
+		}
+		if !IsValidPermissionMode(sess.PermissionMode) {
+			sess.PermissionMode = "acceptEdits"
+		}
+		if !IsValidEffort(sess.Effort) {
+			sess.Effort = "medium"
+		}
+		if sess.TodosJSON == "" {
+			sess.TodosJSON = "[]"
 		}
 		out = append(out, sess)
 	}
@@ -392,11 +504,12 @@ func (s *Store) GetSession(ctx context.Context, id string) (Session, error) {
 	var pid sql.NullInt64
 	var exitCode sql.NullInt64
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, worktree_id, adapter_id, title, pid, status, mode, model, cli_session, exit_code, log_path, created_at, updated_at
+		`SELECT id, worktree_id, adapter_id, title, pid, status, mode, model, permission_mode, effort, todos_json, cli_session, exit_code, log_path, created_at, updated_at
 		 FROM sessions WHERE id = ?`, id,
 	).Scan(
 		&sess.ID, &sess.WorktreeID, &sess.AdapterID, &sess.Title, &pid, &sess.Status,
-		&sess.Mode, &sess.Model, &sess.CLISession, &exitCode, &sess.LogPath, &sess.CreatedAt, &sess.UpdatedAt,
+		&sess.Mode, &sess.Model, &sess.PermissionMode, &sess.Effort, &sess.TodosJSON,
+		&sess.CLISession, &exitCode, &sess.LogPath, &sess.CreatedAt, &sess.UpdatedAt,
 	)
 	if pid.Valid {
 		v := int(pid.Int64)
@@ -405,6 +518,17 @@ func (s *Store) GetSession(ctx context.Context, id string) (Session, error) {
 	if exitCode.Valid {
 		v := int(exitCode.Int64)
 		sess.ExitCode = &v
+	}
+	if err == nil {
+		if !IsValidPermissionMode(sess.PermissionMode) {
+			sess.PermissionMode = "acceptEdits"
+		}
+		if !IsValidEffort(sess.Effort) {
+			sess.Effort = "medium"
+		}
+		if sess.TodosJSON == "" {
+			sess.TodosJSON = "[]"
+		}
 	}
 	return sess, err
 }
@@ -419,34 +543,73 @@ func (s *Store) UpdateSessionStatus(ctx context.Context, id, status string, pid 
 	return err
 }
 
-// UpdateSessionFields updates mutable session metadata (title, mode, model, cli_session).
-func (s *Store) UpdateSessionFields(ctx context.Context, id string, title, mode, model, cliSession *string) (Session, error) {
+// UpdateSession applies a partial metadata patch to an existing session.
+func (s *Store) UpdateSession(ctx context.Context, id string, patch SessionPatch) (Session, error) {
 	cur, err := s.GetSession(ctx, id)
 	if err != nil {
 		return Session{}, err
 	}
-	if title != nil && *title != "" {
-		cur.Title = *title
+	if patch.AdapterID != nil && *patch.AdapterID != "" {
+		cur.AdapterID = *patch.AdapterID
 	}
-	if mode != nil && (*mode == "chat" || *mode == "terminal") {
-		cur.Mode = *mode
+	if patch.Title != nil && *patch.Title != "" {
+		cur.Title = *patch.Title
 	}
-	if model != nil {
-		cur.Model = *model
+	if patch.Mode != nil && (*patch.Mode == "chat" || *patch.Mode == "terminal") {
+		cur.Mode = *patch.Mode
 	}
-	if cliSession != nil {
-		cur.CLISession = *cliSession
+	if patch.Model != nil {
+		cur.Model = *patch.Model
+	}
+	if patch.PermissionMode != nil && IsValidPermissionMode(*patch.PermissionMode) {
+		cur.PermissionMode = *patch.PermissionMode
+	}
+	if patch.Effort != nil && IsValidEffort(*patch.Effort) {
+		cur.Effort = *patch.Effort
+	}
+	if patch.TodosJSON != nil {
+		if *patch.TodosJSON == "" {
+			cur.TodosJSON = "[]"
+		} else {
+			cur.TodosJSON = *patch.TodosJSON
+		}
+	}
+	if patch.CLISession != nil {
+		cur.CLISession = *patch.CLISession
 	}
 	cur.UpdatedAt = time.Now().UnixMilli()
 
 	_, err = s.db.ExecContext(ctx,
-		`UPDATE sessions SET title = ?, mode = ?, model = ?, cli_session = ?, updated_at = ? WHERE id = ?`,
-		cur.Title, cur.Mode, cur.Model, cur.CLISession, cur.UpdatedAt, id,
+		`UPDATE sessions SET adapter_id = ?, title = ?, mode = ?, model = ?, permission_mode = ?, effort = ?, todos_json = ?, cli_session = ?, updated_at = ? WHERE id = ?`,
+		cur.AdapterID, cur.Title, cur.Mode, cur.Model, cur.PermissionMode, cur.Effort, cur.TodosJSON, cur.CLISession, cur.UpdatedAt, id,
 	)
 	if err != nil {
 		return Session{}, err
 	}
 	return cur, nil
+}
+
+// UpdateSessionFields updates mutable session metadata (title, mode, model, cli_session).
+func (s *Store) UpdateSessionFields(ctx context.Context, id string, title, mode, model, cliSession *string) (Session, error) {
+	return s.UpdateSession(ctx, id, SessionPatch{
+		Title:      title,
+		Mode:       mode,
+		Model:      model,
+		CLISession: cliSession,
+	})
+}
+
+// UpdateSessionTodos updates a session's persisted todos_json checklist.
+func (s *Store) UpdateSessionTodos(ctx context.Context, id, todosJSON string) error {
+	if todosJSON == "" {
+		todosJSON = "[]"
+	}
+	now := time.Now().UnixMilli()
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE sessions SET todos_json = ?, updated_at = ? WHERE id = ?`,
+		todosJSON, now, id,
+	)
+	return err
 }
 
 // DeleteSession deletes a session record and its cascaded messages.
@@ -470,10 +633,19 @@ func (s *Store) CreateMessage(ctx context.Context, msg Message) error {
 	if msg.StepsJSON == "" {
 		msg.StepsJSON = "[]"
 	}
+	if msg.ActionsJSON == "" {
+		msg.ActionsJSON = "[]"
+	}
+	if msg.AttachmentsJSON == "" {
+		msg.AttachmentsJSON = "[]"
+	}
+	if msg.UsageJSON == "" {
+		msg.UsageJSON = "{}"
+	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO messages (id, session_id, role, content, steps_json, model, duration_ms, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		msg.ID, msg.SessionID, msg.Role, msg.Content, msg.StepsJSON, msg.Model, msg.DurationMs, msg.CreatedAt,
+		`INSERT INTO messages (id, session_id, role, content, steps_json, actions_json, attachments_json, usage_json, model, duration_ms, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		msg.ID, msg.SessionID, msg.Role, msg.Content, msg.StepsJSON, msg.ActionsJSON, msg.AttachmentsJSON, msg.UsageJSON, msg.Model, msg.DurationMs, msg.CreatedAt,
 	)
 	return err
 }
@@ -490,10 +662,28 @@ func (s *Store) UpdateMessage(ctx context.Context, id, content, stepsJSON, model
 	return err
 }
 
+// UpdateMessageFull updates an assistant message including structured actions and token usage.
+func (s *Store) UpdateMessageFull(ctx context.Context, id, content, stepsJSON, actionsJSON, usageJSON, model string, durationMs *int64) error {
+	if stepsJSON == "" {
+		stepsJSON = "[]"
+	}
+	if actionsJSON == "" {
+		actionsJSON = "[]"
+	}
+	if usageJSON == "" {
+		usageJSON = "{}"
+	}
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE messages SET content = ?, steps_json = ?, actions_json = ?, usage_json = ?, model = ?, duration_ms = ? WHERE id = ?`,
+		content, stepsJSON, actionsJSON, usageJSON, model, durationMs, id,
+	)
+	return err
+}
+
 // ListMessages returns all messages for a session ordered chronologically.
 func (s *Store) ListMessages(ctx context.Context, sessionID string) ([]Message, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, session_id, role, content, steps_json, model, duration_ms, created_at
+		`SELECT id, session_id, role, content, steps_json, actions_json, attachments_json, usage_json, model, duration_ms, created_at
 		 FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC`, sessionID)
 	if err != nil {
 		return nil, err
@@ -504,12 +694,28 @@ func (s *Store) ListMessages(ctx context.Context, sessionID string) ([]Message, 
 	for rows.Next() {
 		var m Message
 		var dur sql.NullInt64
-		if err := rows.Scan(&m.ID, &m.SessionID, &m.Role, &m.Content, &m.StepsJSON, &m.Model, &dur, &m.CreatedAt); err != nil {
+		if err := rows.Scan(
+			&m.ID, &m.SessionID, &m.Role, &m.Content,
+			&m.StepsJSON, &m.ActionsJSON, &m.AttachmentsJSON, &m.UsageJSON,
+			&m.Model, &dur, &m.CreatedAt,
+		); err != nil {
 			return nil, err
 		}
 		if dur.Valid {
 			v := dur.Int64
 			m.DurationMs = &v
+		}
+		if m.StepsJSON == "" {
+			m.StepsJSON = "[]"
+		}
+		if m.ActionsJSON == "" {
+			m.ActionsJSON = "[]"
+		}
+		if m.AttachmentsJSON == "" {
+			m.AttachmentsJSON = "[]"
+		}
+		if m.UsageJSON == "" {
+			m.UsageJSON = "{}"
 		}
 		out = append(out, m)
 	}

@@ -101,7 +101,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/adapters/{id}", s.requireAuth(s.handlePutAdapterByID))
 	s.mux.HandleFunc("DELETE /api/adapters/{id}", s.requireAuth(s.handleDeleteAdapter))
 
-	// Sessions & Chat messages
+	// Sessions & Chat messages & Attachments
 	s.mux.HandleFunc("GET /api/sessions", s.requireAuth(s.handleListSessions))
 	s.mux.HandleFunc("POST /api/sessions", s.requireAuth(s.handleCreateSession))
 	s.mux.HandleFunc("PATCH /api/sessions/{id}", s.requireAuth(s.handlePatchSession))
@@ -109,6 +109,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/sessions/{id}/stop", s.requireAuth(s.handleStopSession))
 	s.mux.HandleFunc("GET /api/sessions/{id}/messages", s.requireAuth(s.handleListMessages))
 	s.mux.HandleFunc("POST /api/sessions/{id}/messages", s.requireAuth(s.handlePostMessage))
+	s.mux.HandleFunc("POST /api/sessions/{id}/attachments", s.requireAuth(s.handleUploadAttachment))
+	s.mux.HandleFunc("GET /api/attachments/{sessionId}/{filename}", s.requireAuth(s.handleServeAttachment))
 
 	// WebSockets
 	s.mux.HandleFunc("GET /ws/sessions/{id}", s.handleSessionWS)
@@ -494,13 +496,15 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		WorktreeID string `json:"worktreeId"`
-		AdapterID  string `json:"adapterId"`
-		Title      string `json:"title"`
-		Mode       string `json:"mode"` // chat | terminal
-		Model      string `json:"model"`
-		Cols       int    `json:"cols"`
-		Rows       int    `json:"rows"`
+		WorktreeID     string `json:"worktreeId"`
+		AdapterID      string `json:"adapterId"`
+		Title          string `json:"title"`
+		Mode           string `json:"mode"` // chat | terminal
+		Model          string `json:"model"`
+		PermissionMode string `json:"permissionMode"` // plan | default | acceptEdits | bypassPermissions
+		Effort         string `json:"effort"`         // low | medium | high
+		Cols           int    `json:"cols"`
+		Rows           int    `json:"rows"`
 	}
 	if err := decodeJSON(w, r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -541,21 +545,33 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		title = ad.Name
 	}
 
+	permMode := strings.TrimSpace(body.PermissionMode)
+	if !store.IsValidPermissionMode(permMode) {
+		permMode = "acceptEdits"
+	}
+	effort := strings.TrimSpace(body.Effort)
+	if !store.IsValidEffort(effort) {
+		effort = "medium"
+	}
+
 	sessID := "sess_" + uuid.NewString()[:12]
 	logPath := filepath.Join(s.cfgMgr.LogsDir(), sessID+".log")
 	now := time.Now().UnixMilli()
 
 	sess := store.Session{
-		ID:         sessID,
-		WorktreeID: wt.ID,
-		AdapterID:  ad.ID,
-		Title:      title,
-		Status:     "idle",
-		Mode:       mode,
-		Model:      model,
-		LogPath:    logPath,
-		CreatedAt:  now,
-		UpdatedAt:  now,
+		ID:             sessID,
+		WorktreeID:     wt.ID,
+		AdapterID:      ad.ID,
+		Title:          title,
+		Status:         "idle",
+		Mode:           mode,
+		Model:          model,
+		PermissionMode: permMode,
+		Effort:         effort,
+		TodosJSON:      "[]",
+		LogPath:        logPath,
+		CreatedAt:      now,
+		UpdatedAt:      now,
 	}
 
 	if mode == "terminal" {
@@ -580,7 +596,11 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) startSessionPTY(ctx context.Context, sess *store.Session, wt store.Worktree, ad config.AdapterConfig, cols, rows int) error {
-	spec, err := adapter.BuildInteractiveSpec(ad, wt.Path, sess.Model)
+	spec, err := adapter.BuildInteractiveSpecWithOptions(ad, wt.Path, adapter.InteractiveOptions{
+		Model:          sess.Model,
+		PermissionMode: sess.PermissionMode,
+		Effort:         sess.Effort,
+	})
 	if err != nil {
 		return err
 	}
@@ -607,15 +627,68 @@ func (s *Server) startSessionPTY(ctx context.Context, sess *store.Session, wt st
 func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var body struct {
-		Title *string `json:"title"`
-		Mode  *string `json:"mode"`
-		Model *string `json:"model"`
+		AdapterID      *string `json:"adapterId"`
+		Title          *string `json:"title"`
+		Mode           *string `json:"mode"`
+		Model          *string `json:"model"`
+		PermissionMode *string `json:"permissionMode"`
+		Effort         *string `json:"effort"`
 	}
 	if err := decodeJSON(w, r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	updated, err := s.store.UpdateSessionFields(r.Context(), id, body.Title, body.Mode, body.Model, nil)
+
+	if body.PermissionMode != nil && !store.IsValidPermissionMode(*body.PermissionMode) {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid permissionMode %q", *body.PermissionMode))
+		return
+	}
+	if body.Effort != nil && !store.IsValidEffort(*body.Effort) {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid effort %q", *body.Effort))
+		return
+	}
+
+	cur, err := s.store.GetSession(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "session not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	patch := store.SessionPatch{
+		AdapterID:      body.AdapterID,
+		Title:          body.Title,
+		Mode:           body.Mode,
+		Model:          body.Model,
+		PermissionMode: body.PermissionMode,
+		Effort:         body.Effort,
+	}
+
+	if body.AdapterID != nil && *body.AdapterID != "" && *body.AdapterID != cur.AdapterID {
+		newAd, ok := s.cfgMgr.GetAdapter(*body.AdapterID)
+		if !ok {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("unknown adapter %q", *body.AdapterID))
+			return
+		}
+		// Reset CLI session resume ID when switching adapters so we never pass one CLI's session ID to another.
+		emptyCLI := ""
+		patch.CLISession = &emptyCLI
+		if patch.Model == nil {
+			dm := newAd.DefaultModel
+			patch.Model = &dm
+		}
+		if patch.Title == nil {
+			if oldAd, ok := s.cfgMgr.GetAdapter(cur.AdapterID); !ok || cur.Title == oldAd.Name {
+				nt := newAd.Name
+				patch.Title = &nt
+			}
+		}
+	}
+
+	updated, err := s.store.UpdateSession(r.Context(), id, patch)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "session not found")
@@ -666,6 +739,9 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	if sess.LogPath != "" {
 		_ = os.Remove(sess.LogPath)
 	}
+	if attDir, err := safeJoinUnder(s.cfgMgr.AttachmentsDir(), id); err == nil {
+		_ = os.RemoveAll(attDir)
+	}
 	s.events.Publish("session.deleted", map[string]any{"id": id, "worktreeId": sess.WorktreeID})
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }
@@ -691,11 +767,23 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var body struct {
-		Prompt string `json:"prompt"`
-		Model  string `json:"model"`
+		Prompt         string            `json:"prompt"`
+		Model          string            `json:"model"`
+		PermissionMode string            `json:"permissionMode"`
+		Effort         string            `json:"effort"`
+		Attachments    []chat.Attachment `json:"attachments"`
 	}
 	if err := decodeJSON(w, r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if body.PermissionMode != "" && !store.IsValidPermissionMode(body.PermissionMode) {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid permissionMode %q", body.PermissionMode))
+		return
+	}
+	if body.Effort != "" && !store.IsValidEffort(body.Effort) {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid effort %q", body.Effort))
 		return
 	}
 
@@ -721,7 +809,19 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	turn, err := s.chatRun.SendMessage(r.Context(), sess, wt, ad, body.Prompt, body.Model)
+	resolvedAttachments, err := s.resolveSessionAttachments(sess.ID, body.Attachments)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	turn, err := s.chatRun.SendTurn(r.Context(), sess, wt, ad, chat.SendOptions{
+		Prompt:         body.Prompt,
+		Model:          body.Model,
+		PermissionMode: body.PermissionMode,
+		Effort:         body.Effort,
+		Attachments:    resolvedAttachments,
+	})
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -967,7 +1067,11 @@ func writeWSJSON(ctx context.Context, conn *websocket.Conn, v any) error {
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2*1024*1024))
+	return decodeJSONLimited(w, r, dst, 2*1024*1024)
+}
+
+func decodeJSONLimited(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64) error {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBytes))
 	if err := dec.Decode(dst); err != nil {
 		return fmt.Errorf("invalid json payload: %w", err)
 	}

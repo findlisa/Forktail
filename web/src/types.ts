@@ -1,5 +1,7 @@
 export type ViewMode = 'chat' | 'terminal';
 export type ThemeMode = 'light' | 'dark';
+export type PermissionMode = 'plan' | 'default' | 'acceptEdits' | 'bypassPermissions';
+export type EffortLevel = 'low' | 'medium' | 'high';
 
 export interface AdapterConfig {
   id: string;
@@ -66,6 +68,13 @@ export interface Worktree {
   createdAt: number;
 }
 
+export interface TodoItem {
+  id: string;
+  content: string;
+  status: 'pending' | 'in_progress' | 'completed' | string;
+  activeForm?: string;
+}
+
 export interface Session {
   id: string;
   worktreeId: string;
@@ -75,6 +84,9 @@ export interface Session {
   status: 'starting' | 'running' | 'waiting' | 'idle' | 'exited' | string;
   mode: ViewMode;
   model: string;
+  permissionMode: PermissionMode;
+  effort: EffortLevel;
+  todosJson: string;
   cliSession?: string;
   exitCode?: number;
   logPath: string;
@@ -91,12 +103,43 @@ export interface Step {
   status: 'running' | 'done' | 'error' | string;
 }
 
+export interface MessageAction {
+  id: string;
+  label: string;
+  description?: string;
+  style: 'primary' | 'secondary' | 'ghost' | string;
+  kind: 'set_permission_and_reply' | 'reply' | 'switch_terminal' | string;
+  permissionMode?: PermissionMode;
+  replyText?: string;
+}
+
+export interface AttachmentItem {
+  id: string;
+  sessionId: string;
+  name: string;
+  filename: string;
+  mimeType: string;
+  size: number;
+  url: string;
+}
+
+export interface MessageUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheCreationTokens?: number;
+  contextWindow?: number;
+}
+
 export interface ChatMessage {
   id: string;
   sessionId: string;
   role: 'user' | 'assistant';
   content: string;
   stepsJson: string;
+  actionsJson?: string;
+  attachmentsJson?: string;
+  usageJson?: string;
   model: string;
   durationMs?: number;
   createdAt: number;

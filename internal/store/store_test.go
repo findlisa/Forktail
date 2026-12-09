@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"testing"
 )
@@ -111,5 +112,93 @@ func TestStoreLifecycleAndReconciliation(t *testing.T) {
 	sessions, _ := st2.ListSessions(ctx, "")
 	if len(sessions) != 0 {
 		t.Fatalf("expected cascade delete of sessions, got %d", len(sessions))
+	}
+}
+
+func TestStoreSchemaMigrationAndChatUXFields(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy_v01.db")
+
+	// Simulate an existing v0.1 database lacking the new columns.
+	rawDB, err := sql.Open("sqlite", "file:"+dbPath)
+	if err != nil {
+		t.Fatalf("raw open: %v", err)
+	}
+	legacySchema := `
+CREATE TABLE repos (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, root_path TEXT NOT NULL UNIQUE,
+  default_branch TEXT NOT NULL DEFAULT 'main', color TEXT NOT NULL DEFAULT '#2563eb', created_at INTEGER NOT NULL
+);
+CREATE TABLE worktrees (
+  id TEXT PRIMARY KEY, repo_id TEXT NOT NULL, name TEXT NOT NULL, branch TEXT NOT NULL,
+  path TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL
+);
+CREATE TABLE sessions (
+  id TEXT PRIMARY KEY, worktree_id TEXT NOT NULL, adapter_id TEXT NOT NULL, title TEXT NOT NULL,
+  pid INTEGER, status TEXT NOT NULL, mode TEXT NOT NULL DEFAULT 'chat', model TEXT NOT NULL DEFAULT '',
+  cli_session TEXT NOT NULL DEFAULT '', exit_code INTEGER, log_path TEXT NOT NULL,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE TABLE messages (
+  id TEXT PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL,
+  steps_json TEXT NOT NULL DEFAULT '[]', model TEXT NOT NULL DEFAULT '', duration_ms INTEGER, created_at INTEGER NOT NULL
+);
+INSERT INTO repos VALUES ('r1','demo','C:\demo','main','#2563eb',1000);
+INSERT INTO worktrees VALUES ('w1','r1','wt','cove/wt','C:\wt',1000);
+INSERT INTO sessions VALUES ('s1','w1','claude','Claude',NULL,'idle','chat','claude-sonnet-4-6','',NULL,'s1.log',1000,1000);
+INSERT INTO messages VALUES ('m1','s1','assistant','hi','[]','claude-sonnet-4-6',50,1000);
+`
+	if _, err := rawDB.Exec(legacySchema); err != nil {
+		t.Fatalf("seed legacy schema: %v", err)
+	}
+	_ = rawDB.Close()
+
+	// Re-open via store.Open to trigger safe ALTER TABLE migrations.
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open migrated db: %v", err)
+	}
+	defer st.Close()
+
+	sess, err := st.GetSession(ctx, "s1")
+	if err != nil {
+		t.Fatalf("GetSession migrated: %v", err)
+	}
+	if sess.PermissionMode != "acceptEdits" || sess.Effort != "medium" || sess.TodosJSON != "[]" {
+		t.Fatalf("unexpected migrated defaults: %+v", sess)
+	}
+
+	perm := "bypassPermissions"
+	eff := "high"
+	updated, err := st.UpdateSession(ctx, "s1", SessionPatch{PermissionMode: &perm, Effort: &eff})
+	if err != nil {
+		t.Fatalf("UpdateSession: %v", err)
+	}
+	if updated.PermissionMode != "bypassPermissions" || updated.Effort != "high" {
+		t.Fatalf("expected updated permissionMode/effort, got %+v", updated)
+	}
+
+	todosJSON := `[{"id":"1","content":"Run tests","status":"completed"}]`
+	if err := st.UpdateSessionTodos(ctx, "s1", todosJSON); err != nil {
+		t.Fatalf("UpdateSessionTodos: %v", err)
+	}
+	sessAfter, _ := st.GetSession(ctx, "s1")
+	if sessAfter.TodosJSON != todosJSON {
+		t.Fatalf("expected persisted todosJson %s, got %s", todosJSON, sessAfter.TodosJSON)
+	}
+
+	dur := int64(250)
+	actionsJSON := `[{"id":"allow-bash-continue","label":"允许执行命令","style":"primary","kind":"set_permission_and_reply"}]`
+	usageJSON := `{"inputTokens":500,"outputTokens":120}`
+	if err := st.UpdateMessageFull(ctx, "m1", "updated", "[]", actionsJSON, usageJSON, "claude-sonnet-4-6", &dur); err != nil {
+		t.Fatalf("UpdateMessageFull: %v", err)
+	}
+
+	msgs, err := st.ListMessages(ctx, "s1")
+	if err != nil || len(msgs) != 1 {
+		t.Fatalf("ListMessages: %+v err=%v", msgs, err)
+	}
+	if msgs[0].ActionsJSON != actionsJSON || msgs[0].UsageJSON != usageJSON || msgs[0].AttachmentsJSON != "[]" {
+		t.Fatalf("unexpected migrated message fields: %+v", msgs[0])
 	}
 }

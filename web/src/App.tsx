@@ -10,9 +10,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
-  Send,
   Settings,
-  Square,
   Sun,
   X,
 } from 'lucide-react';
@@ -20,26 +18,32 @@ import { api, bootstrapAuth, wsURL } from './api';
 import type {
   AdapterConfig,
   AdapterStatus,
+  AttachmentItem,
   ChatMessage,
   ConfigResponse,
   CoveConfig,
+  EffortLevel,
   FileChange,
+  MessageAction,
+  PermissionMode,
   Repo,
   ServerEvent,
   Session,
   ThemeMode,
+  TodoItem,
   ViewMode,
   Worktree,
 } from './types';
 import { Sidebar } from './components/Sidebar';
 import { ChatPane } from './components/ChatPane';
+import { ChatComposer } from './components/ChatComposer';
+import { TaskChecklist } from './components/TaskChecklist';
 import { TerminalPane } from './components/TerminalPane';
 import { DiffDrawer } from './components/DiffDrawer';
 import { NewAgentModal } from './components/NewAgentModal';
 import { SettingsModal } from './components/SettingsModal';
 import { CommandPalette } from './components/CommandPalette';
 import { AddRepoModal, NewWorktreeModal } from './components/RepoModals';
-import { ModelSelector } from './components/ModelSelector';
 
 export const App: React.FC = () => {
   const [booting, setBooting] = useState(true);
@@ -78,6 +82,8 @@ export const App: React.FC = () => {
   // Composer
   const [prompt, setPrompt] = useState('');
   const [sending, setSending] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [attachmentsBySession, setAttachmentsBySession] = useState<Record<string, AttachmentItem[]>>({});
   const [toast, setToast] = useState<string | null>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -218,6 +224,18 @@ export const App: React.FC = () => {
                     status: p.status,
                     pid: p.pid ?? s.pid,
                     exitCode: p.exitCode ?? s.exitCode,
+                  }
+                : s,
+            ),
+          );
+          break;
+        case 'session.todos':
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.id === p.sessionId
+                ? {
+                    ...s,
+                    todosJson: p.todosJson ?? JSON.stringify(p.todos || []),
                   }
                 : s,
             ),
@@ -526,6 +544,101 @@ export const App: React.FC = () => {
     }
   };
 
+  const handlePermissionChange = async (sessionId: string, permissionMode: PermissionMode) => {
+    try {
+      const updated = await api.patchSession(sessionId, { permissionMode });
+      setSessions((prev) => prev.map((s) => (s.id === sessionId ? updated : s)));
+    } catch (err: any) {
+      showToast(`切换权限模式失败: ${err.message}`);
+    }
+  };
+
+  const handleEffortChange = async (sessionId: string, effort: EffortLevel) => {
+    try {
+      const updated = await api.patchSession(sessionId, { effort });
+      setSessions((prev) => prev.map((s) => (s.id === sessionId ? updated : s)));
+    } catch (err: any) {
+      showToast(`切换推理强度失败: ${err.message}`);
+    }
+  };
+
+  const handleAdapterChange = async (sessionId: string, adapterId: string) => {
+    try {
+      const updated = await api.patchSession(sessionId, { adapterId });
+      setSessions((prev) => prev.map((s) => (s.id === sessionId ? updated : s)));
+      showToast(`已切换为 ${updated.title}`);
+    } catch (err: any) {
+      showToast(`切换 CLI 预设失败: ${err.message}`);
+    }
+  };
+
+  const handleUploadFiles = async (files: File[]) => {
+    if (!activeSession || files.length === 0) return;
+    setUploading(true);
+    try {
+      const uploaded: AttachmentItem[] = [];
+      for (const f of files) {
+        if (f.size > 10 * 1024 * 1024) {
+          showToast(`文件 ${f.name} 超过 10MB 限制`);
+          continue;
+        }
+        const att = await api.uploadAttachment(activeSession.id, f);
+        uploaded.push(att);
+      }
+      if (uploaded.length > 0) {
+        setAttachmentsBySession((prev) => ({
+          ...prev,
+          [activeSession.id]: [...(prev[activeSession.id] || []), ...uploaded],
+        }));
+      }
+    } catch (err: any) {
+      showToast(`上传附件失败: ${err.message}`);
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleRemoveAttachment = (sessionId: string, attId: string) => {
+    setAttachmentsBySession((prev) => ({
+      ...prev,
+      [sessionId]: (prev[sessionId] || []).filter((a) => a.id !== attId),
+    }));
+  };
+
+  const handleActionClick = async (sess: Session, _msg: ChatMessage, action: MessageAction) => {
+    if (action.kind === 'switch_terminal') {
+      if (configRes) {
+        await saveConfig({ ...configRes.config, defaultViewMode: 'terminal' });
+        showToast('已切换到原始终端视图，可手动运行命令');
+      }
+      return;
+    }
+
+    if (action.kind === 'set_permission_and_reply') {
+      const targetPerm: PermissionMode = action.permissionMode || 'bypassPermissions';
+      const updated = await api.patchSession(sess.id, { permissionMode: targetPerm });
+      setSessions((prev) => prev.map((s) => (s.id === sess.id ? updated : s)));
+      const replyText = action.replyText || '请继续执行刚才的操作。';
+      await api.sendMessage(sess.id, replyText, {
+        model: updated.model,
+        permissionMode: targetPerm,
+        effort: updated.effort,
+      });
+      setTimeout(() => refreshDiff(activeWorktreeId), 1200);
+      return;
+    }
+
+    if (action.kind === 'reply') {
+      const replyText = action.replyText || action.label;
+      await api.sendMessage(sess.id, replyText, {
+        model: sess.model,
+        permissionMode: sess.permissionMode,
+        effort: sess.effort,
+      });
+      setTimeout(() => refreshDiff(activeWorktreeId), 1200);
+    }
+  };
+
   const handleStopSession = async (sessionId: string) => {
     try {
       await api.stopSession(sessionId);
@@ -536,7 +649,8 @@ export const App: React.FC = () => {
 
   const handleSendPrompt = async () => {
     const text = prompt.trim();
-    if (!text || sending) return;
+    const pendingAttachments = activeSession ? attachmentsBySession[activeSession.id] || [] : [];
+    if ((!text && pendingAttachments.length === 0) || sending || uploading) return;
     if (!activeSession) {
       showToast('请先新建一个 Agent 会话');
       return;
@@ -549,12 +663,27 @@ export const App: React.FC = () => {
 
     setSending(true);
     setPrompt('');
+    if (pendingAttachments.length > 0) {
+      setAttachmentsBySession((prev) => ({ ...prev, [activeSession.id]: [] }));
+    }
     try {
-      await Promise.all(targets.map((s) => api.sendMessage(s.id, text, s.model)));
+      await Promise.all(
+        targets.map((s) =>
+          api.sendMessage(s.id, text, {
+            model: s.model,
+            permissionMode: s.permissionMode,
+            effort: s.effort,
+            attachments: s.id === activeSession.id && pendingAttachments.length > 0 ? pendingAttachments : undefined,
+          }),
+        ),
+      );
       setTimeout(() => refreshDiff(activeWorktreeId), 1200);
     } catch (err: any) {
       showToast(`发送失败: ${err.message}`);
       setPrompt(text);
+      if (pendingAttachments.length > 0) {
+        setAttachmentsBySession((prev) => ({ ...prev, [activeSession.id]: pendingAttachments }));
+      }
     } finally {
       setSending(false);
       textareaRef.current?.focus();
@@ -632,6 +761,15 @@ export const App: React.FC = () => {
 
   const activeAdapter = activeSession ? adapterMap.get(activeSession.adapterId) : undefined;
   const secondaryAdapter = secondarySession ? adapterMap.get(secondarySession.adapterId) : undefined;
+  const activeTodos = useMemo<TodoItem[]>(() => {
+    if (!activeSession?.todosJson || activeSession.todosJson === '[]') return [];
+    try {
+      const parsed = JSON.parse(activeSession.todosJson);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }, [activeSession?.todosJson]);
   const anyActiveRunning =
     activeSession?.status === 'running' ||
     activeSession?.status === 'starting' ||
@@ -943,6 +1081,7 @@ export const App: React.FC = () => {
                       onSelectSession={(id) => setActiveSessionId(id)}
                       onModelChange={handleModelChange}
                       onStop={handleStopSession}
+                      onActionClick={handleActionClick}
                     />
 
                     {splitMode && (
@@ -961,6 +1100,7 @@ export const App: React.FC = () => {
                             onSelectSession={(id) => setSecondarySessionId(id)}
                             onModelChange={handleModelChange}
                             onStop={handleStopSession}
+                            onActionClick={handleActionClick}
                           />
                         ) : (
                           <div className="flex-1 flex flex-col items-center justify-center p-6 text-center">
@@ -983,96 +1123,40 @@ export const App: React.FC = () => {
                     )}
                   </div>
 
-                  {/* Bottom Chat Composer */}
+                  {/* Bottom Task Checklist + Sleek Minimalist Composer */}
                   <div
-                    className="px-4 py-3 border-t shrink-0"
-                    style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
+                    className="px-4 pt-2 pb-3.5 shrink-0"
+                    style={{ background: 'var(--bg-canvas)' }}
                   >
-                    <div
-                      className="max-w-4xl mx-auto rounded-xl border transition-colors"
-                      style={{ background: 'var(--bg-canvas)', borderColor: 'var(--border-strong)' }}
-                    >
-                      <textarea
-                        ref={textareaRef}
-                        rows={2}
-                        value={prompt}
-                        onChange={(e) => setPrompt(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' && !e.shiftKey) {
-                            e.preventDefault();
-                            handleSendPrompt();
-                          }
-                        }}
-                        placeholder={
-                          splitMode && broadcastSplit && secondarySession
-                            ? `同时发送给「${activeSession.title}」与「${secondarySession.title}」... (Enter 发送，Shift+Enter 换行)`
-                            : `向 ${activeSession.title} 发送任务或指令... (Enter 发送，Shift+Enter 换行)`
-                        }
-                        className="w-full px-3.5 pt-2.5 pb-1.5 bg-transparent outline-none resize-none text-[13.5px] leading-[1.5]"
-                        style={{ color: 'var(--text-primary)' }}
-                      />
-
-                      <div className="px-3 pb-2.5 pt-1 flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span
-                            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[11.5px] font-medium"
-                            style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
-                          >
-                            <Bot size={12} />
-                            <span>{activeSession.title}</span>
-                          </span>
-
-                          <ModelSelector
-                            value={activeSession.model}
-                            models={activeAdapter?.models || []}
-                            placeholder={activeAdapter?.defaultModel || '默认模型'}
-                            onChange={(m) => handleModelChange(activeSession.id, m)}
-                          />
-
-                          {splitMode && secondarySession && (
-                            <label
-                              className="inline-flex items-center gap-1.5 text-[12px] cursor-pointer ml-1 select-none"
-                              style={{ color: 'var(--text-secondary)' }}
-                            >
-                              <input
-                                type="checkbox"
-                                checked={broadcastSplit}
-                                onChange={(e) => setBroadcastSplit(e.target.checked)}
-                                className="w-3.5 h-3.5 accent-[var(--accent)]"
-                              />
-                              <span>同步发给双屏做 A/B 对比</span>
-                            </label>
-                          )}
-                        </div>
-
-                        <div className="flex items-center gap-1.5">
-                          {anyActiveRunning && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                if (activeSession) handleStopSession(activeSession.id);
-                                if (splitMode && secondarySession) handleStopSession(secondarySession.id);
-                              }}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium text-white cursor-pointer"
-                              style={{ background: '#dc2626' }}
-                            >
-                              <Square size={11} fill="currentColor" />
-                              <span>停止</span>
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            disabled={!prompt.trim() || sending}
-                            onClick={handleSendPrompt}
-                            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-[12.5px] font-medium text-white cursor-pointer disabled:opacity-45"
-                            style={{ background: 'var(--accent)' }}
-                          >
-                            <Send size={13} />
-                            <span>发送</span>
-                          </button>
-                        </div>
-                      </div>
-                    </div>
+                    <TaskChecklist todos={activeTodos} />
+                    <ChatComposer
+                      session={activeSession}
+                      secondarySession={secondarySession}
+                      splitMode={splitMode}
+                      broadcastSplit={broadcastSplit}
+                      onToggleBroadcast={setBroadcastSplit}
+                      adapters={adapters}
+                      activeAdapter={activeAdapter}
+                      messages={messagesBySession[activeSession.id] || []}
+                      prompt={prompt}
+                      onPromptChange={setPrompt}
+                      attachments={attachmentsBySession[activeSession.id] || []}
+                      uploading={uploading}
+                      onUploadFiles={handleUploadFiles}
+                      onRemoveAttachment={(attId) => handleRemoveAttachment(activeSession.id, attId)}
+                      onPermissionChange={(pm) => handlePermissionChange(activeSession.id, pm)}
+                      onEffortChange={(ef) => handleEffortChange(activeSession.id, ef)}
+                      onModelChange={(m) => handleModelChange(activeSession.id, m)}
+                      onAdapterChange={(adId) => handleAdapterChange(activeSession.id, adId)}
+                      sending={sending}
+                      isRunning={!!anyActiveRunning}
+                      onSend={handleSendPrompt}
+                      onStop={() => {
+                        if (activeSession) handleStopSession(activeSession.id);
+                        if (splitMode && secondarySession) handleStopSession(secondarySession.id);
+                      }}
+                      textareaRef={textareaRef}
+                    />
                   </div>
                 </>
               )}

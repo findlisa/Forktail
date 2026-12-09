@@ -3,7 +3,10 @@ package api
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -213,4 +216,139 @@ func TestAPIAuthOriginAndEndpoints(t *testing.T) {
 	if rs.StatusCode != http.StatusOK {
 		t.Fatalf("DELETE /api/worktrees failed: %d", rs.StatusCode)
 	}
+}
+
+func TestAttachmentsAndSessionPermissionPatchAPI(t *testing.T) {
+	ts, token, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	doReq := func(method, path string, body []byte, contentType string, authed bool) *http.Response {
+		req, err := http.NewRequest(method, ts.URL+path, bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("new req: %v", err)
+		}
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		if authed {
+			req.Header.Set("X-Cove-Token", token)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		return resp
+	}
+
+	// Setup repo + worktree + chat session
+	repoDir := initTempGitRepo(t)
+	rRepo := doReq(http.MethodPost, "/api/repos", []byte(`{"rootPath":`+mustJSON(repoDir)+`}`), "application/json", true)
+	var repoOut map[string]any
+	_ = json.NewDecoder(rRepo.Body).Decode(&repoOut)
+	rRepo.Body.Close()
+	repoID := repoOut["repo"].(map[string]any)["id"].(string)
+
+	rWt := doReq(http.MethodPost, "/api/worktrees", []byte(`{"repoId":"`+repoID+`","name":"att-test"}`), "application/json", true)
+	var wtOut map[string]any
+	_ = json.NewDecoder(rWt.Body).Decode(&wtOut)
+	rWt.Body.Close()
+	wtID := wtOut["worktree"].(map[string]any)["id"].(string)
+
+	rSess := doReq(http.MethodPost, "/api/sessions", []byte(`{"worktreeId":"`+wtID+`","adapterId":"shell","mode":"chat","permissionMode":"plan","effort":"high"}`), "application/json", true)
+	var sessOut map[string]any
+	_ = json.NewDecoder(rSess.Body).Decode(&sessOut)
+	rSess.Body.Close()
+	if rSess.StatusCode != http.StatusCreated {
+		t.Fatalf("create session status=%d body=%+v", rSess.StatusCode, sessOut)
+	}
+	sessObj := sessOut["session"].(map[string]any)
+	sessID := sessObj["id"].(string)
+	if sessObj["permissionMode"] != "plan" || sessObj["effort"] != "high" {
+		t.Fatalf("expected plan/high on created session, got %+v", sessObj)
+	}
+
+	// PATCH permissionMode and effort
+	rPatch := doReq(http.MethodPatch, "/api/sessions/"+sessID, []byte(`{"permissionMode":"bypassPermissions","effort":"low"}`), "application/json", true)
+	var patchOut map[string]any
+	_ = json.NewDecoder(rPatch.Body).Decode(&patchOut)
+	rPatch.Body.Close()
+	if rPatch.StatusCode != http.StatusOK {
+		t.Fatalf("patch session status=%d body=%+v", rPatch.StatusCode, patchOut)
+	}
+	patched := patchOut["session"].(map[string]any)
+	if patched["permissionMode"] != "bypassPermissions" || patched["effort"] != "low" {
+		t.Fatalf("unexpected patched session: %+v", patched)
+	}
+
+	// 1x1 valid PNG bytes
+	pngBytes, _ := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+
+	// Upload via multipart/form-data
+	var mpBuf bytes.Buffer
+	mpWriter := multipart.NewWriter(&mpBuf)
+	part, err := mpWriter.CreateFormFile("file", "screen.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = part.Write(pngBytes)
+	_ = mpWriter.Close()
+
+	rUp := doReq(http.MethodPost, "/api/sessions/"+sessID+"/attachments", mpBuf.Bytes(), mpWriter.FormDataContentType(), true)
+	var upOut map[string]any
+	_ = json.NewDecoder(rUp.Body).Decode(&upOut)
+	rUp.Body.Close()
+	if rUp.StatusCode != http.StatusCreated {
+		t.Fatalf("multipart upload status=%d body=%+v", rUp.StatusCode, upOut)
+	}
+	att := upOut["attachment"].(map[string]any)
+	attURL := att["url"].(string)
+	if !strings.HasPrefix(attURL, "/api/attachments/"+sessID+"/") {
+		t.Fatalf("unexpected attachment url: %s", attURL)
+	}
+
+	// Unauthenticated GET -> 401
+	rUnauth := doReq(http.MethodGet, attURL, nil, "", false)
+	rUnauth.Body.Close()
+	if rUnauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated attachment fetch, got %d", rUnauth.StatusCode)
+	}
+
+	// Authenticated GET -> 200 with exact PNG bytes
+	rGet := doReq(http.MethodGet, attURL, nil, "", true)
+	gotBytes, _ := io.ReadAll(rGet.Body)
+	rGet.Body.Close()
+	if rGet.StatusCode != http.StatusOK || !bytes.Equal(gotBytes, pngBytes) {
+		t.Fatalf("expected exact PNG bytes (status %d, len %d)", rGet.StatusCode, len(gotBytes))
+	}
+
+	// Base64 JSON upload for .txt attachment
+	b64Txt := base64.StdEncoding.EncodeToString([]byte("hello attachment"))
+	rJsonUp := doReq(http.MethodPost, "/api/sessions/"+sessID+"/attachments", []byte(`{"name":"notes.txt","mimeType":"text/plain","data":"`+b64Txt+`"}`), "application/json", true)
+	rJsonUp.Body.Close()
+	if rJsonUp.StatusCode != http.StatusCreated {
+		t.Fatalf("base64 txt upload failed with status %d", rJsonUp.StatusCode)
+	}
+
+	// Reject unsupported extension (.exe)
+	rBad := doReq(http.MethodPost, "/api/sessions/"+sessID+"/attachments", []byte(`{"name":"evil.exe","data":"`+b64Txt+`"}`), "application/json", true)
+	rBad.Body.Close()
+	if rBad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for .exe upload, got %d", rBad.StatusCode)
+	}
+
+	// Reject path traversal
+	rTrav := doReq(http.MethodGet, "/api/attachments/"+sessID+"/..%2Fcove.db", nil, "", true)
+	rTrav.Body.Close()
+	if rTrav.StatusCode != http.StatusBadRequest && rTrav.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 400/404 for traversal, got %d", rTrav.StatusCode)
+	}
+
+	// Cleanup worktree
+	rDel := doReq(http.MethodDelete, "/api/worktrees/"+wtID+"?force=true", nil, "", true)
+	rDel.Body.Close()
+}
+
+func mustJSON(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
 }
