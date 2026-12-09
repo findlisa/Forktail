@@ -26,6 +26,7 @@ import type {
   CoveConfig,
   EffortLevel,
   FileChange,
+  LiveProgress,
   MessageAction,
   PermissionMode,
   Repo,
@@ -62,6 +63,7 @@ export const App: React.FC = () => {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [messagesBySession, setMessagesBySession] = useState<Record<string, ChatMessage[]>>({});
   const [streamingMsgBySession, setStreamingMsgBySession] = useState<Record<string, string>>({});
+  const [liveProgressBySession, setLiveProgressBySession] = useState<Record<string, LiveProgress>>({});
 
   // UI state
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -315,8 +317,20 @@ export const App: React.FC = () => {
                 : s,
             ),
           );
-          if (p.status !== 'running' && p.status !== 'starting') {
+          if (p.status === 'running' || p.status === 'starting') {
+            setLiveProgressBySession((prev) => {
+              if (prev[p.sessionId]) return prev;
+              const now = Date.now();
+              return { ...prev, [p.sessionId]: { startedAt: now, updatedAt: now } };
+            });
+          } else {
             setStreamingMsgBySession((prev) => {
+              if (!prev[p.sessionId]) return prev;
+              const next = { ...prev };
+              delete next[p.sessionId];
+              return next;
+            });
+            setLiveProgressBySession((prev) => {
               if (!prev[p.sessionId]) return prev;
               const next = { ...prev };
               delete next[p.sessionId];
@@ -354,12 +368,37 @@ export const App: React.FC = () => {
         case 'chat.message':
           if (p.role === 'assistant' && p.model !== 'worker-report' && !p.content) {
             setStreamingMsgBySession((prev) => ({ ...prev, [p.sessionId]: p.id }));
+            const started = typeof p.createdAt === 'number' && p.createdAt > 0 ? p.createdAt : Date.now();
+            setLiveProgressBySession((prev) => ({
+              ...prev,
+              [p.sessionId]: { messageId: p.id, startedAt: started, updatedAt: Date.now() },
+            }));
           }
           setMessagesBySession((prev) => {
             const list = prev[p.sessionId] || [];
             if (list.some((m) => m.id === p.id)) return prev;
             return { ...prev, [p.sessionId]: [...list, p] };
           });
+          break;
+        case 'chat.progress':
+          if (p.sessionId) {
+            setLiveProgressBySession((prev) => {
+              const cur = prev[p.sessionId];
+              const now = Date.now();
+              return {
+                ...prev,
+                [p.sessionId]: {
+                  messageId: p.messageId || cur?.messageId,
+                  toolUseId: p.toolUseId || cur?.toolUseId,
+                  toolName: p.toolName || cur?.toolName,
+                  elapsedSeconds: typeof p.elapsedSeconds === 'number' ? p.elapsedSeconds : cur?.elapsedSeconds,
+                  heartbeat: typeof p.heartbeat === 'boolean' ? p.heartbeat : cur?.heartbeat,
+                  startedAt: cur?.startedAt || now,
+                  updatedAt: now,
+                },
+              };
+            });
+          }
           break;
         case 'chat.delta':
           if (p.messageId) {
@@ -397,6 +436,12 @@ export const App: React.FC = () => {
         case 'chat.done':
         case 'chat.error':
           setStreamingMsgBySession((prev) => {
+            if (!prev[p.sessionId]) return prev;
+            const next = { ...prev };
+            delete next[p.sessionId];
+            return next;
+          });
+          setLiveProgressBySession((prev) => {
             if (!prev[p.sessionId]) return prev;
             const next = { ...prev };
             delete next[p.sessionId];
@@ -1333,6 +1378,7 @@ export const App: React.FC = () => {
                       messages={messagesBySession[activeSession.id] || []}
                       diffFiles={diffFiles}
                       streamingMessageId={streamingMsgBySession[activeSession.id] || null}
+                      liveProgress={liveProgressBySession[activeSession.id] || null}
                       onActionClick={handleActionClick}
                       onOpenFile={(relPath) => setPreviewFilePath(relPath)}
                       onOpenDiff={() => setDiffOpen(true)}

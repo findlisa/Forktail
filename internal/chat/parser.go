@@ -84,20 +84,29 @@ type Attachment struct {
 	LocalPath string `json:"-"`
 }
 
+// ToolProgress captures heartbeat / elapsed progress emitted by streaming CLIs (e.g. Claude tool_progress).
+type ToolProgress struct {
+	ToolUseID      string  `json:"toolUseId,omitempty"`
+	ToolName       string  `json:"toolName,omitempty"`
+	ElapsedSeconds float64 `json:"elapsedSeconds,omitempty"`
+	Heartbeat      bool    `json:"heartbeat,omitempty"`
+}
+
 // ParseResult captures structured state extracted from one stdout line.
 type ParseResult struct {
-	TextDelta        string
-	ReplaceText      string
-	CLISessionID     string
-	StepUpsert       *Step
-	StepsUpsert      []Step
+	TextDelta         string
+	ReplaceText       string
+	CLISessionID      string
+	StepUpsert        *Step
+	StepsUpsert       []Step
+	Progress          *ToolProgress
 	UsageNote         string
 	Usage             *Usage
 	UsageIsCumulative bool
 	PermissionDenied  bool
-	Actions          []Action
-	TodosUpdated     bool
-	Todos            []TodoItem
+	Actions           []Action
+	TodosUpdated      bool
+	Todos             []TodoItem
 }
 
 // StreamParser incrementally parses CLI JSON-lines or plain text lines into Chat cards.
@@ -178,6 +187,33 @@ func (p *StreamParser) parseJSONEvent(obj map[string]any) (ParseResult, bool) {
 
 	switch evType {
 	case "system", "init", "thread.started":
+		return res, true
+
+	case "tool_progress":
+		toolUseID, _ := obj["tool_use_id"].(string)
+		toolName, _ := obj["tool_name"].(string)
+		if toolName == "" {
+			toolName, _ = obj["name"].(string)
+		}
+		elapsed := floatFromAny(obj["elapsed_time_seconds"])
+		if elapsed == 0 {
+			elapsed = floatFromAny(obj["elapsedSeconds"])
+		}
+		heartbeat, _ := obj["heartbeat"].(bool)
+		res.Progress = &ToolProgress{
+			ToolUseID:      toolUseID,
+			ToolName:       toolName,
+			ElapsedSeconds: elapsed,
+			Heartbeat:      heartbeat,
+		}
+		if toolUseID != "" {
+			p.addStep(&res, Step{
+				ID:     toolUseID,
+				Kind:   "tool",
+				Name:   toolName,
+				Status: "running",
+			})
+		}
 		return res, true
 
 	case "message_start":
@@ -480,6 +516,12 @@ func (p *StreamParser) parseJSONEvent(obj map[string]any) (ParseResult, bool) {
 				res.PermissionDenied = true
 			}
 		}
+		return res, true
+	}
+
+	// Never leak unrecognized structured stream-json protocol events (any JSON object with a "type" field)
+	// into assistant TextDelta for Claude/Codex/Gemini CLIs.
+	if evType != "" && (p.kind == "claude" || p.kind == "claude-deepseek" || p.kind == "codex" || p.kind == "gemini") {
 		return res, true
 	}
 
@@ -1027,6 +1069,24 @@ func intFromAny(v any) int {
 	case json.Number:
 		n, _ := x.Int64()
 		return int(n)
+	default:
+		return 0
+	}
+}
+
+func floatFromAny(v any) float64 {
+	switch x := v.(type) {
+	case float64:
+		return x
+	case float32:
+		return float64(x)
+	case int:
+		return float64(x)
+	case int64:
+		return float64(x)
+	case json.Number:
+		f, _ := x.Float64()
+		return f
 	default:
 		return 0
 	}

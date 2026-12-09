@@ -206,3 +206,13 @@ export interface ServerEvent {
   type: string;
   payload: any;
 }
+
+export interface LiveProgress {
+  messageId?: string;
+  toolUseId?: string;
+  toolName?: string;
+  elapsedSeconds?: number;
+  heartbeat?: boolean;
+  startedAt: number;
+  updatedAt: number;
+}

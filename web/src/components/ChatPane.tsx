@@ -22,6 +22,7 @@ import type {
   AttachmentItem,
   ChatMessage,
   FileChange,
+  LiveProgress,
   MessageAction,
   Session,
   Step,
@@ -34,11 +35,34 @@ interface ChatPaneProps {
   messages: ChatMessage[];
   diffFiles: FileChange[];
   streamingMessageId?: string | null;
+  liveProgress?: LiveProgress | null;
   onActionClick?: (session: Session, message: ChatMessage, action: MessageAction) => Promise<void> | void;
   onOpenFile: (relPath: string) => void;
   onOpenDiff: () => void;
   onScrolledUpChange?: (scrolledUp: boolean) => void;
   scrollToBottomSignal?: number;
+}
+
+function formatElapsedSeconds(totalSec: number): string {
+  const s = Math.max(0, Math.floor(totalSec));
+  if (s < 60) return `${s}s`;
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) return `${h}h ${m}m ${rem}s`;
+  return `${m}m ${rem}s`;
+}
+
+// Hide legacy raw {"type":"tool_progress",...} JSON heartbeat lines saved in older DB messages.
+function sanitizeLegacyStreamNoise(content: string): string {
+  if (!content || !content.includes('tool_progress')) return content;
+  const lines = content.replace(/\r\n/g, '\n').split('\n');
+  const filtered = lines.filter((line) => {
+    const t = line.trim();
+    if (!t.startsWith('{') || !t.endsWith('}')) return true;
+    return !/^\{\s*"type"\s*:\s*"tool_progress"\b/.test(t);
+  });
+  return filtered.join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
 function decodeHtmlUnicodeEscapes(raw: string): string {
@@ -325,6 +349,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   messages,
   diffFiles,
   streamingMessageId,
+  liveProgress,
   onActionClick,
   onOpenFile,
   onOpenDiff,
@@ -339,9 +364,17 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const [previewImg, setPreviewImg] = useState<AttachmentItem | null>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [expandedDiffTurn, setExpandedDiffTurn] = useState<Record<string, boolean>>({});
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const isRunning = session.status === 'running' || session.status === 'starting';
   const isLead = session.role === 'lead';
+
+  useEffect(() => {
+    if (!isRunning) return;
+    setNowMs(Date.now());
+    const t = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, [isRunning, session.id]);
 
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
@@ -556,7 +589,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                 );
               }
 
-              const docCards = !isLastStreaming && !isWorkerReport ? extractDocumentCards(steps, msg.content) : [];
+              const cleanContent = sanitizeLegacyStreamNoise(msg.content || '');
+              const docCards = !isLastStreaming && !isWorkerReport ? extractDocumentCards(steps, cleanContent) : [];
               const turnChanges =
                 !isLastStreaming && !isWorkerReport
                   ? extractTurnEditedFiles(steps, diffFiles, idx === lastAssistantIdx)
@@ -565,6 +599,24 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
               const totalDel = turnChanges.reduce((acc, f) => acc + (f.deletions || 0), 0);
               const diffBarOpen = !!expandedDiffTurn[msg.id];
               const visibleSteps = steps.filter((st) => st.id !== 'usage');
+              const activeRunningStep = (() => {
+                for (let i = visibleSteps.length - 1; i >= 0; i--) {
+                  if (visibleSteps[i].status === 'running') return visibleSteps[i];
+                }
+                return null;
+              })();
+              const turnStartMs = liveProgress?.startedAt || (msg.createdAt > 0 ? msg.createdAt : nowMs);
+              const wallElapsedSec = Math.max(0, Math.floor((nowMs - turnStartMs) / 1000));
+              const effectiveElapsedSec = Math.max(
+                wallElapsedSec,
+                Math.floor(liveProgress?.elapsedSeconds || 0),
+              );
+              const activeToolName = liveProgress?.toolName || activeRunningStep?.name || '';
+              const liveStatusLabel = activeToolName
+                ? `正在执行 ${activeToolName}${liveProgress?.heartbeat ? ' · 心跳正常' : ''}`
+                : visibleSteps.length > 0
+                  ? `${session.title} 正在思考与执行 (${visibleSteps.length} 步)`
+                  : `${session.title} 正在思考与执行...`;
 
               return (
                 <article
@@ -728,22 +780,36 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                         </details>
                       )}
 
-                      {isLastStreaming && visibleSteps.length === 0 && (
+                      {isLastStreaming && (
                         <div
-                          className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-[12px] font-medium"
-                          style={{ background: 'var(--bg-surface)', color: 'var(--text-secondary)' }}
+                          className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full border text-[12px] font-medium"
+                          style={{
+                            background: 'var(--bg-surface)',
+                            borderColor: 'var(--border)',
+                            color: 'var(--text-secondary)',
+                          }}
                         >
-                          <Loader2 size={13} className="animate-spin" style={{ color: 'var(--accent)' }} />
-                          <span>{session.title} 正在思考与执行...</span>
+                          <span
+                            className="w-2 h-2 rounded-full animate-pulse-dot shrink-0"
+                            style={{ background: '#10b981' }}
+                          />
+                          <Loader2 size={12.5} className="animate-spin shrink-0" style={{ color: 'var(--accent)' }} />
+                          <span>{liveStatusLabel}</span>
+                          <span
+                            className="font-mono text-[11px] pl-1.5 border-l"
+                            style={{ borderColor: 'var(--border-strong)', color: 'var(--text-muted)' }}
+                          >
+                            已运行 {formatElapsedSeconds(effectiveElapsedSec)}
+                          </span>
                         </div>
                       )}
                     </div>
                   )}
 
                   {/* Clean, borderless assistant prose directly on the canvas */}
-                  {msg.content ? (
+                  {cleanContent ? (
                     <div className="px-0.5">
-                      <MarkdownView content={msg.content} />
+                      <MarkdownView content={cleanContent} />
                     </div>
                   ) : isLastStreaming ? (
                     <div className="text-[13px] italic px-0.5" style={{ color: 'var(--text-muted)' }}>

@@ -560,3 +560,32 @@ func TestSubWorkerCompletionCallbackAndConcurrentLeadTurn(t *testing.T) {
 		t.Fatalf("expected worker-report message on parent Lead session: %+v", leadMsgs)
 	}
 }
+
+func TestStreamParserToolProgressAndUnknownJSONEventNoLeak(t *testing.T) {
+	p := NewStreamParser("claude-deepseek")
+
+	// 1. tool_progress heartbeat event must NOT leak into TextDelta and must populate Progress + running Step.
+	hbLine := `{"type":"tool_progress","tool_use_id":"tu_skill_1","tool_name":"Skill","elapsed_time_seconds":240,"heartbeat":true,"parent_tool_use_id":null}`
+	r := p.ParseLine(hbLine)
+	if r.TextDelta != "" {
+		t.Fatalf("expected empty TextDelta for tool_progress, got %q", r.TextDelta)
+	}
+	if r.Progress == nil {
+		t.Fatalf("expected parsed Progress struct for tool_progress")
+	}
+	if r.Progress.ToolUseID != "tu_skill_1" || r.Progress.ToolName != "Skill" || r.Progress.ElapsedSeconds != 240 || !r.Progress.Heartbeat {
+		t.Fatalf("unexpected Progress fields: %+v", r.Progress)
+	}
+	if r.StepUpsert == nil || r.StepUpsert.ID != "tu_skill_1" || r.StepUpsert.Name != "Skill" || r.StepUpsert.Status != "running" {
+		t.Fatalf("expected running step upsert for tool_progress, got %+v", r.StepUpsert)
+	}
+
+	// 2. Any unrecognized JSON object with a "type" field from Claude/Codex/Gemini must NEVER leak into TextDelta.
+	for _, kind := range []string{"claude", "claude-deepseek", "codex", "gemini"} {
+		sp := NewStreamParser(kind)
+		unknown := sp.ParseLine(`{"type":"rate_limit_event","retry_after_ms":1000,"heartbeat":true}`)
+		if unknown.TextDelta != "" {
+			t.Fatalf("kind=%s leaked unknown JSON event into TextDelta: %q", kind, unknown.TextDelta)
+		}
+	}
+}

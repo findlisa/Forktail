@@ -688,6 +688,16 @@ func (r *Runner) executeTurn(
 				} else if parsed.StepUpsert != nil {
 					upsertStep(*parsed.StepUpsert)
 				}
+				if parsed.Progress != nil {
+					r.emit("chat.progress", map[string]any{
+						"sessionId":      sess.ID,
+						"messageId":      assistantMsg.ID,
+						"toolUseId":      parsed.Progress.ToolUseID,
+						"toolName":       parsed.Progress.ToolName,
+						"elapsedSeconds": parsed.Progress.ElapsedSeconds,
+						"heartbeat":      parsed.Progress.Heartbeat,
+					})
+				}
 				if parsed.TextDelta != "" {
 					mu.Lock()
 					contentBuf.WriteString(parsed.TextDelta)
