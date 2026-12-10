@@ -11,12 +11,14 @@ import (
 
 // Step represents a collapsible tool invocation or execution step inside an assistant message.
 type Step struct {
-	ID     string `json:"id"`
-	Kind   string `json:"kind"` // tool | thought | command | info | error
-	Name   string `json:"name"`
-	Input  string `json:"input,omitempty"`
-	Output string `json:"output,omitempty"`
-	Status string `json:"status"` // running | done | error
+	ID             string  `json:"id"`
+	Kind           string  `json:"kind"` // tool | thought | command | info | error
+	Name           string  `json:"name"`
+	Input          string  `json:"input,omitempty"`
+	Output         string  `json:"output,omitempty"`
+	Status         string  `json:"status"` // running | done | error
+	ElapsedSeconds float64 `json:"elapsedSeconds,omitempty"`
+	Heartbeat      bool    `json:"heartbeat,omitempty"`
 }
 
 // Action represents a clickable option or permission-approval card attached to an assistant message.
@@ -86,10 +88,59 @@ type Attachment struct {
 
 // ToolProgress captures heartbeat / elapsed progress emitted by streaming CLIs (e.g. Claude tool_progress).
 type ToolProgress struct {
-	ToolUseID      string  `json:"toolUseId,omitempty"`
-	ToolName       string  `json:"toolName,omitempty"`
-	ElapsedSeconds float64 `json:"elapsedSeconds,omitempty"`
-	Heartbeat      bool    `json:"heartbeat,omitempty"`
+	ToolUseID       string  `json:"toolUseId,omitempty"`
+	ParentToolUseID string  `json:"parentToolUseId,omitempty"`
+	ToolName        string  `json:"toolName,omitempty"`
+	ElapsedSeconds  float64 `json:"elapsedSeconds,omitempty"`
+	Heartbeat       bool    `json:"heartbeat,omitempty"`
+}
+
+var heartbeatSuffixRe = regexp.MustCompile(`-heartbeat-\d+$`)
+
+// NormalizeToolProgressID resolves the canonical step ID for a tool_progress event,
+// checking parentToolUseID first and stripping any trailing -heartbeat-\d+ suffix.
+func NormalizeToolProgressID(parentToolUseID, toolUseID string) string {
+	if p := strings.TrimSpace(parentToolUseID); p != "" {
+		return heartbeatSuffixRe.ReplaceAllString(p, "")
+	}
+	if id := strings.TrimSpace(toolUseID); id != "" {
+		return heartbeatSuffixRe.ReplaceAllString(id, "")
+	}
+	return ""
+}
+
+// ApplyToolProgress updates an existing step's elapsed/heartbeat metadata in-place
+// without ever appending a new step to the slice.
+func ApplyToolProgress(steps []Step, prog ToolProgress) bool {
+	targetID := NormalizeToolProgressID(prog.ParentToolUseID, prog.ToolUseID)
+	idx := -1
+	if targetID != "" {
+		for i := range steps {
+			if steps[i].ID == targetID {
+				idx = i
+				break
+			}
+		}
+	}
+	if idx < 0 && strings.TrimSpace(prog.ToolName) != "" {
+		for i := len(steps) - 1; i >= 0; i-- {
+			if steps[i].Status == "running" && strings.EqualFold(steps[i].Name, prog.ToolName) {
+				idx = i
+				break
+			}
+		}
+	}
+	if idx < 0 {
+		return false
+	}
+	if prog.ElapsedSeconds > 0 {
+		steps[idx].ElapsedSeconds = prog.ElapsedSeconds
+	}
+	steps[idx].Heartbeat = prog.Heartbeat
+	if steps[idx].Name == "" && prog.ToolName != "" {
+		steps[idx].Name = prog.ToolName
+	}
+	return true
 }
 
 // ParseResult captures structured state extracted from one stdout line.
@@ -191,6 +242,13 @@ func (p *StreamParser) parseJSONEvent(obj map[string]any) (ParseResult, bool) {
 
 	case "tool_progress":
 		toolUseID, _ := obj["tool_use_id"].(string)
+		if toolUseID == "" {
+			toolUseID, _ = obj["toolUseId"].(string)
+		}
+		parentToolUseID, _ := obj["parent_tool_use_id"].(string)
+		if parentToolUseID == "" {
+			parentToolUseID, _ = obj["parentToolUseId"].(string)
+		}
 		toolName, _ := obj["tool_name"].(string)
 		if toolName == "" {
 			toolName, _ = obj["name"].(string)
@@ -200,20 +258,15 @@ func (p *StreamParser) parseJSONEvent(obj map[string]any) (ParseResult, bool) {
 			elapsed = floatFromAny(obj["elapsedSeconds"])
 		}
 		heartbeat, _ := obj["heartbeat"].(bool)
+		normalizedID := NormalizeToolProgressID(parentToolUseID, toolUseID)
 		res.Progress = &ToolProgress{
-			ToolUseID:      toolUseID,
-			ToolName:       toolName,
-			ElapsedSeconds: elapsed,
-			Heartbeat:      heartbeat,
+			ToolUseID:       normalizedID,
+			ParentToolUseID: strings.TrimSpace(parentToolUseID),
+			ToolName:        toolName,
+			ElapsedSeconds:  elapsed,
+			Heartbeat:       heartbeat,
 		}
-		if toolUseID != "" {
-			p.addStep(&res, Step{
-				ID:     toolUseID,
-				Kind:   "tool",
-				Name:   toolName,
-				Status: "running",
-			})
-		}
+		// Never append a new step on tool_progress; Runner updates the existing step in place.
 		return res, true
 
 	case "message_start":

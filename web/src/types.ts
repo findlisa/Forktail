@@ -28,6 +28,7 @@ export interface CoveConfig {
   defaultViewMode: ViewMode;
   defaultPermissionMode: PermissionMode;
   leadStrictOrchestration: boolean;
+  leadAutoReport: boolean;
   theme: ThemeMode;
   adapters: Record<string, AdapterConfig>;
 }
@@ -110,6 +111,8 @@ export interface Step {
   input?: string;
   output?: string;
   status: 'running' | 'done' | 'error' | string;
+  elapsedSeconds?: number;
+  heartbeat?: boolean;
 }
 
 export interface MessageAction {
@@ -176,7 +179,7 @@ export interface WorkerSummary {
 export interface ChatMessage {
   id: string;
   sessionId: string;
-  role: 'user' | 'assistant';
+  role: 'user' | 'assistant' | 'system';
   content: string;
   stepsJson: string;
   actionsJson?: string;
@@ -210,6 +213,7 @@ export interface ServerEvent {
 export interface LiveProgress {
   messageId?: string;
   toolUseId?: string;
+  parentToolUseId?: string;
   toolName?: string;
   elapsedSeconds?: number;
   heartbeat?: boolean;

@@ -390,6 +390,7 @@ export const App: React.FC = () => {
                 [p.sessionId]: {
                   messageId: p.messageId || cur?.messageId,
                   toolUseId: p.toolUseId || cur?.toolUseId,
+                  parentToolUseId: p.parentToolUseId || cur?.parentToolUseId,
                   toolName: p.toolName || cur?.toolName,
                   elapsedSeconds: typeof p.elapsedSeconds === 'number' ? p.elapsedSeconds : cur?.elapsedSeconds,
                   heartbeat: typeof p.heartbeat === 'boolean' ? p.heartbeat : cur?.heartbeat,

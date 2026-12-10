@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -558,8 +559,17 @@ func (s *Server) handleGetWorker(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if len(msgs) > 20 {
-		msgs = msgs[len(msgs)-20:]
+	tail := 20
+	if rawTail := strings.TrimSpace(r.URL.Query().Get("tail")); rawTail != "" {
+		if n, err := strconv.Atoi(rawTail); err == nil && n > 0 {
+			if n > 200 {
+				n = 200
+			}
+			tail = n
+		}
+	}
+	if len(msgs) > tail {
+		msgs = msgs[len(msgs)-tail:]
 	}
 	if msgs == nil {
 		msgs = []store.Message{}

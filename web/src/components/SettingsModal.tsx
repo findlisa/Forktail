@@ -46,6 +46,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [leadStrictOrchestration, setLeadStrictOrchestration] = useState<boolean>(
     configRes.config.leadStrictOrchestration ?? true,
   );
+  const [leadAutoReport, setLeadAutoReport] = useState<boolean>(
+    configRes.config.leadAutoReport ?? true,
+  );
   const [theme, setTheme] = useState<ThemeMode>(configRes.config.theme);
   const [gitPath, setGitPath] = useState(configRes.config.gitPath);
   const [workspacesDir, setWorkspacesDir] = useState(configRes.config.workspacesDir);
@@ -102,6 +105,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         defaultViewMode: viewMode,
         defaultPermissionMode,
         leadStrictOrchestration,
+        leadAutoReport,
         theme,
         gitPath: gitPath.trim(),
         workspacesDir: workspacesDir.trim() || './data/workspaces',
@@ -360,7 +364,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div>
                 <label className="block text-[12.5px] font-semibold mb-1.5">主控 Agent 编排护栏</label>
                 <div
-                  className="p-3 rounded-lg border space-y-2"
+                  className="p-3 rounded-lg border space-y-3"
                   style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
                 >
                   <label className="inline-flex items-start gap-2.5 cursor-pointer text-[13px]">
@@ -371,13 +375,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       className="w-4 h-4 mt-0.5 accent-[var(--accent)] shrink-0"
                     />
                     <span>
-                      <span className="font-semibold block">启用主控严格编排模式 (Lead Strict Orchestration)</span>
+                      <span className="font-semibold block">主控严格编排模式 (Lead Strict Orchestration)</span>
                       <span className="text-[11.5px] block mt-0.5 leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-                        开启后，项目主控 Agent 将物理禁用 Edit / Write / NotebookEdit 工具，强制通过隔离 Git Worktree 子
-                        Worker 执行代码改动，保护主仓库干净且不阻塞继续对话。
+                        开启后，项目主控将在独立协调目录运行，并物理禁用 Edit / Write / NotebookEdit / Agent / Skill
+                        工具，强制通过隔离 Git Worktree 子 Worker 异步执行开发与审查，绝不污染主仓库或阻塞对话。
                       </span>
                     </span>
                   </label>
+                  <div className="border-t pt-2.5" style={{ borderColor: 'var(--border)' }}>
+                    <label className="inline-flex items-start gap-2.5 cursor-pointer text-[13px]">
+                      <input
+                        type="checkbox"
+                        checked={leadAutoReport}
+                        onChange={(e) => setLeadAutoReport(e.target.checked)}
+                        className="w-4 h-4 mt-0.5 accent-[var(--accent)] shrink-0"
+                      />
+                      <span>
+                        <span className="font-semibold block">子 Worker 完成后自动唤醒主控汇报</span>
+                        <span className="text-[11.5px] block mt-0.5 leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                          子 Worker 完成或失败时自动向主控发送 [worker_done] 汇报；若主控正在与你对话，会自动排队等待当前轮次结束，绝不中断输入。
+                        </span>
+                      </span>
+                    </label>
+                  </div>
                 </div>
               </div>
             </div>

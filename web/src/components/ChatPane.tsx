@@ -53,6 +53,75 @@ function formatElapsedSeconds(totalSec: number): string {
   return `${m}m ${rem}s`;
 }
 
+// Deduplicate historical or streaming tool_progress heartbeat steps (e.g. call_xxx-heartbeat-1..8
+// or repeated bare "Skill running" cards saved in legacy DB rows).
+function deduplicateVisibleSteps(rawSteps: Step[]): Step[] {
+  const out: Step[] = [];
+  const byId = new Map<string, number>();
+
+  for (const raw of rawSteps) {
+    if (!raw || raw.id === 'usage') continue;
+    const rawId = (raw.id || '').trim();
+    const isHeartbeatId = /-heartbeat-\d+$/.test(rawId);
+    const baseId = rawId.replace(/-heartbeat-\d+$/, '');
+    const nameLower = (raw.name || '').trim().toLowerCase();
+    const isBareRunning =
+      raw.status === 'running' &&
+      !(raw.input && raw.input.trim()) &&
+      !(raw.output && raw.output.trim());
+
+    // 1. Merge by normalized baseId if already seen.
+    if (baseId && byId.has(baseId)) {
+      const idx = byId.get(baseId)!;
+      const cur = out[idx];
+      const nextElapsed = Math.max(cur.elapsedSeconds || 0, raw.elapsedSeconds || 0);
+      out[idx] = {
+        ...cur,
+        name: cur.name || raw.name,
+        input: cur.input || raw.input,
+        output: cur.output || raw.output,
+        status: isHeartbeatId ? cur.status : raw.status || cur.status,
+        elapsedSeconds: nextElapsed > 0 ? nextElapsed : undefined,
+        heartbeat: isHeartbeatId ? Boolean(raw.heartbeat || cur.heartbeat) : raw.heartbeat,
+      };
+      continue;
+    }
+
+    // 2. Drop legacy heartbeat / bare running duplicates when a matching step with the same tool name already exists.
+    if (isHeartbeatId || isBareRunning) {
+      let matchIdx = -1;
+      if (nameLower) {
+        for (let i = out.length - 1; i >= 0; i--) {
+          if ((out[i].name || '').trim().toLowerCase() === nameLower) {
+            matchIdx = i;
+            break;
+          }
+        }
+      }
+      if (matchIdx >= 0) {
+        const cur = out[matchIdx];
+        const nextElapsed = Math.max(cur.elapsedSeconds || 0, raw.elapsedSeconds || 0);
+        out[matchIdx] = {
+          ...cur,
+          elapsedSeconds: nextElapsed > 0 ? nextElapsed : undefined,
+          heartbeat: cur.status === 'running' ? Boolean(raw.heartbeat || cur.heartbeat) : false,
+        };
+        continue;
+      }
+    }
+
+    const normalized: Step = {
+      ...raw,
+      id: baseId || rawId,
+    };
+    if (normalized.id) {
+      byId.set(normalized.id, out.length);
+    }
+    out.push(normalized);
+  }
+  return out;
+}
+
 // Hide legacy raw {"type":"tool_progress",...} JSON heartbeat lines saved in older DB messages.
 function sanitizeLegacyStreamNoise(content: string): string {
   if (!content || !content.includes('tool_progress')) return content;
@@ -363,6 +432,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const [clickedActions, setClickedActions] = useState<Record<string, string>>({});
   const [previewImg, setPreviewImg] = useState<AttachmentItem | null>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+  const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
   const [expandedDiffTurn, setExpandedDiffTurn] = useState<Record<string, boolean>>({});
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
@@ -479,17 +549,60 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           <div className="max-w-[820px] mx-auto space-y-6 pb-4">
             {messages.map((msg, idx) => {
               const isUser = msg.role === 'user';
-              const isWorkerReport = !isUser && msg.model === 'worker-report';
+              const isSystem = msg.role === 'system';
+              const isWorkerReport = !isUser && !isSystem && msg.model === 'worker-report';
               const steps = parseJSONArray<Step>(msg.stepsJson);
               const actions = parseJSONArray<MessageAction>(msg.actionsJson);
               const attachments = parseJSONArray<AttachmentItem>(msg.attachmentsJson);
               const isLastStreaming =
                 !isUser &&
+                !isSystem &&
                 !isWorkerReport &&
                 isRunning &&
                 (streamingMessageId ? msg.id === streamingMessageId : idx === lastAssistantIdx);
               const chosenActionId = clickedActions[msg.id];
               const hasLaterUserReply = messages.slice(idx + 1).some((m) => m.role === 'user');
+
+              if (isSystem) {
+                const openWorkerAction = actions.find((a) => a.kind === 'open_worker');
+                const isFailed = msg.content.includes('执行失败');
+                return (
+                  <div key={msg.id} className="flex justify-center">
+                    <div
+                      className="inline-flex flex-wrap items-center gap-2 px-3.5 py-1.5 rounded-full border text-[12px]"
+                      style={{
+                        background: 'var(--bg-surface)',
+                        borderColor: 'var(--border)',
+                        color: 'var(--text-secondary)',
+                      }}
+                    >
+                      <span
+                        className="inline-flex items-center gap-1 font-semibold shrink-0"
+                        style={{ color: isFailed ? '#dc2626' : '#059669' }}
+                      >
+                        <Check size={12.5} />
+                        <span>Worker 完成回报</span>
+                      </span>
+                      <span className="break-words">{msg.content}</span>
+                      {openWorkerAction && (
+                        <button
+                          type="button"
+                          onClick={() => handleActionTrigger(msg, openWorkerAction)}
+                          className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full border text-[11px] font-medium cursor-pointer hover:bg-[var(--bg-hover)] transition-colors shrink-0"
+                          style={{
+                            background: 'var(--bg-elevated)',
+                            borderColor: 'var(--border-strong)',
+                            color: 'var(--accent)',
+                          }}
+                        >
+                          <span>查看 Worker</span>
+                          <ArrowUpRight size={11} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              }
 
               if (isUser) {
                 const fileRefs = attachments.filter((a) => a.type === 'file_ref');
@@ -598,7 +711,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
               const totalAdd = turnChanges.reduce((acc, f) => acc + (f.additions || 0), 0);
               const totalDel = turnChanges.reduce((acc, f) => acc + (f.deletions || 0), 0);
               const diffBarOpen = !!expandedDiffTurn[msg.id];
-              const visibleSteps = steps.filter((st) => st.id !== 'usage');
+              const visibleSteps = deduplicateVisibleSteps(steps);
+              const stepsOpen = !!expandedSteps[msg.id];
               const activeRunningStep = (() => {
                 for (let i = visibleSteps.length - 1; i >= 0; i--) {
                   if (visibleSteps[i].status === 'running') return visibleSteps[i];
@@ -610,13 +724,25 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
               const effectiveElapsedSec = Math.max(
                 wallElapsedSec,
                 Math.floor(liveProgress?.elapsedSeconds || 0),
+                Math.floor(activeRunningStep?.elapsedSeconds || 0),
               );
               const activeToolName = liveProgress?.toolName || activeRunningStep?.name || '';
-              const liveStatusLabel = activeToolName
-                ? `正在执行 ${activeToolName}${liveProgress?.heartbeat ? ' · 心跳正常' : ''}`
-                : visibleSteps.length > 0
-                  ? `${session.title} 正在思考与执行 (${visibleSteps.length} 步)`
-                  : `${session.title} 正在思考与执行...`;
+              const hasHeartbeat = Boolean(liveProgress?.heartbeat || activeRunningStep?.heartbeat);
+              const runningSummaryText = (() => {
+                const parts: string[] = [
+                  activeToolName
+                    ? `正在执行 ${activeToolName}`
+                    : `${session.title} 正在思考与执行`,
+                ];
+                if (hasHeartbeat) {
+                  parts.push('心跳正常');
+                }
+                parts.push(`已运行 ${formatElapsedSeconds(effectiveElapsedSec)}`);
+                if (visibleSteps.length > 0) {
+                  parts.push(`共 ${visibleSteps.length} 个步骤`);
+                }
+                return parts.join(' · ');
+              })();
 
               return (
                 <article
@@ -632,47 +758,83 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                       : undefined
                   }
                 >
-                  {/* Minimal streaming / steps indicator (NO heavy bordered assistant box) */}
+                  {/* Default-collapsed sleek single-line step/heartbeat summary bar */}
                   {(isLastStreaming || visibleSteps.length > 0) && (
-                    <div className="space-y-2">
-                      {visibleSteps.length > 0 && (
-                        <details
-                          className="rounded-xl border text-[12.5px]"
-                          style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
+                    <div
+                      className="rounded-xl border text-[12.5px] overflow-hidden"
+                      style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
+                    >
+                      {visibleSteps.length > 0 ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedSteps((prev) => ({ ...prev, [msg.id]: !prev[msg.id] }))
+                          }
+                          aria-expanded={stepsOpen}
+                          data-testid="steps-summary-bar"
+                          className="w-full px-3 py-2 cursor-pointer select-none flex items-center gap-2 font-medium text-left hover:bg-[var(--bg-hover)] transition-colors"
+                          style={{ color: 'var(--text-secondary)' }}
                         >
-                          <summary
-                            className="px-3 py-2 cursor-pointer select-none flex items-center gap-2 font-medium list-none"
-                            style={{ color: 'var(--text-secondary)' }}
-                          >
-                            {isLastStreaming ? (
+                          {isLastStreaming ? (
+                            <>
+                              <span
+                                className="w-2 h-2 rounded-full animate-pulse-dot shrink-0"
+                                style={{ background: '#10b981' }}
+                              />
                               <Loader2 size={13} className="animate-spin shrink-0" style={{ color: 'var(--accent)' }} />
-                            ) : (
-                              <Wrench size={13} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
-                            )}
-                            <span>
-                              {isLastStreaming
-                                ? `正在执行步骤 (${visibleSteps.length})`
-                                : `已执行 ${visibleSteps.length} 个步骤`}
-                            </span>
-                            <ChevronRight size={13} className="ml-auto opacity-55" />
-                          </summary>
-                          <div
-                            className="px-3 pb-2.5 pt-2 space-y-1.5 border-t"
-                            style={{ borderColor: 'var(--border)' }}
-                          >
-                            {visibleSteps.map((st, sIdx) => {
-                              const formatted = formatStepInput(st);
-                              const decodedOutput = st.output ? decodeHtmlUnicodeEscapes(st.output) : '';
-                              return (
-                                <div
-                                  key={st.id || sIdx}
-                                  className="rounded-lg px-2.5 py-2 text-[11.5px] border"
-                                  style={{ background: 'var(--bg-canvas)', borderColor: 'var(--border)' }}
-                                >
-                                  <div className="flex items-center justify-between gap-2 font-mono">
-                                    <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
-                                      {st.name}
-                                    </span>
+                              <span className="truncate">{runningSummaryText}</span>
+                            </>
+                          ) : (
+                            <>
+                              <Check size={13.5} className="shrink-0" style={{ color: '#059669' }} />
+                              <span className="truncate">{`已执行 ${visibleSteps.length} 个步骤`}</span>
+                            </>
+                          )}
+                          {stepsOpen ? (
+                            <ChevronDown size={13.5} className="ml-auto shrink-0 opacity-60" />
+                          ) : (
+                            <ChevronRight size={13.5} className="ml-auto shrink-0 opacity-60" />
+                          )}
+                        </button>
+                      ) : (
+                        <div
+                          className="px-3 py-2 flex items-center gap-2 font-medium"
+                          style={{ color: 'var(--text-secondary)' }}
+                        >
+                          <span
+                            className="w-2 h-2 rounded-full animate-pulse-dot shrink-0"
+                            style={{ background: '#10b981' }}
+                          />
+                          <Loader2 size={13} className="animate-spin shrink-0" style={{ color: 'var(--accent)' }} />
+                          <span className="truncate">{runningSummaryText}</span>
+                        </div>
+                      )}
+
+                      {visibleSteps.length > 0 && stepsOpen && (
+                        <div
+                          className="px-3 pb-2.5 pt-2 space-y-1.5 border-t"
+                          style={{ borderColor: 'var(--border)' }}
+                        >
+                          {visibleSteps.map((st, sIdx) => {
+                            const formatted = formatStepInput(st);
+                            const decodedOutput = st.output ? decodeHtmlUnicodeEscapes(st.output) : '';
+                            return (
+                              <div
+                                key={st.id || sIdx}
+                                className="rounded-lg px-2.5 py-2 text-[11.5px] border"
+                                style={{ background: 'var(--bg-canvas)', borderColor: 'var(--border)' }}
+                              >
+                                <div className="flex items-center justify-between gap-2 font-mono">
+                                  <span className="font-semibold flex items-center gap-1.5" style={{ color: 'var(--text-primary)' }}>
+                                    <Wrench size={11.5} className="opacity-65 shrink-0" />
+                                    <span>{st.name}</span>
+                                  </span>
+                                  <span className="inline-flex items-center gap-1.5 shrink-0">
+                                    {typeof st.elapsedSeconds === 'number' && st.elapsedSeconds > 0 && (
+                                      <span className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                                        {formatElapsedSeconds(st.elapsedSeconds)}
+                                      </span>
+                                    )}
                                     <span
                                       className="text-[10.5px] px-1.5 py-0.2 rounded"
                                       style={{
@@ -686,121 +848,97 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                                     >
                                       {st.status}
                                     </span>
-                                  </div>
-                                  {formatted && (
-                                    <div className="mt-1.5 space-y-1">
-                                      {formatted.subtitle && (
-                                        <div
-                                          className="text-[11.5px] font-sans leading-snug"
-                                          style={{ color: 'var(--text-secondary)' }}
-                                        >
-                                          {formatted.subtitle}
-                                        </div>
-                                      )}
-                                      {formatted.command && (
-                                        <pre
-                                          className="rounded-md px-2.5 py-1.5 font-mono text-[11.5px] whitespace-pre-wrap break-words leading-relaxed max-h-40 overflow-y-auto m-0"
-                                          style={{
-                                            background: 'var(--bg-surface)',
-                                            color: 'var(--text-primary)',
-                                          }}
-                                        >
-                                          {formatted.command}
-                                        </pre>
-                                      )}
-                                      {formatted.filePath && (
-                                        <div className="flex items-center flex-wrap gap-1.5 font-mono text-[11.5px]">
-                                          {isRelativeWorkspacePath(formatted.filePath) ? (
-                                            <button
-                                              type="button"
-                                              onClick={() => onOpenFile(normalizeCandidatePath(formatted.filePath!))}
-                                              className="inline-flex items-center gap-1 text-left hover:underline cursor-pointer break-all"
-                                              style={{ color: 'var(--accent)' }}
-                                            >
-                                              <FileCode2 size={12} className="shrink-0" />
-                                              <span>{formatted.filePath}</span>
-                                            </button>
-                                          ) : (
-                                            <span
-                                              className="inline-flex items-center gap-1 break-all"
-                                              style={{ color: 'var(--text-secondary)' }}
-                                            >
-                                              <FileCode2 size={12} className="shrink-0 opacity-75" />
-                                              <span>{formatted.filePath}</span>
-                                            </span>
-                                          )}
-                                          {formatted.meta && (
-                                            <span
-                                              className="text-[10.5px] px-1.5 py-0.2 rounded"
-                                              style={{ background: 'var(--bg-surface)', color: 'var(--text-muted)' }}
-                                            >
-                                              {formatted.meta}
-                                            </span>
-                                          )}
-                                        </div>
-                                      )}
-                                      {formatted.pattern && (
-                                        <div className="flex items-center flex-wrap gap-1.5 font-mono text-[11.5px]">
-                                          <span
-                                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded break-all"
-                                            style={{ background: 'var(--bg-surface)', color: 'var(--text-primary)' }}
-                                          >
-                                            <Search size={11} className="shrink-0 opacity-75" />
-                                            <span>{formatted.pattern}</span>
-                                          </span>
-                                          {formatted.meta && (
-                                            <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                                              {formatted.meta}
-                                            </span>
-                                          )}
-                                        </div>
-                                      )}
-                                      {formatted.raw && (
-                                        <div
-                                          className="font-mono whitespace-pre-wrap break-words opacity-85 max-h-28 overflow-y-auto"
-                                          style={{ color: 'var(--text-secondary)' }}
-                                        >
-                                          {formatted.raw}
-                                        </div>
-                                      )}
-                                    </div>
-                                  )}
-                                  {decodedOutput && (
-                                    <div
-                                      className="mt-1.5 pt-1.5 border-t font-mono whitespace-pre-wrap break-words max-h-32 overflow-y-auto"
-                                      style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
-                                    >
-                                      {decodedOutput}
-                                    </div>
-                                  )}
+                                  </span>
                                 </div>
-                              );
-                            })}
-                          </div>
-                        </details>
-                      )}
-
-                      {isLastStreaming && (
-                        <div
-                          className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full border text-[12px] font-medium"
-                          style={{
-                            background: 'var(--bg-surface)',
-                            borderColor: 'var(--border)',
-                            color: 'var(--text-secondary)',
-                          }}
-                        >
-                          <span
-                            className="w-2 h-2 rounded-full animate-pulse-dot shrink-0"
-                            style={{ background: '#10b981' }}
-                          />
-                          <Loader2 size={12.5} className="animate-spin shrink-0" style={{ color: 'var(--accent)' }} />
-                          <span>{liveStatusLabel}</span>
-                          <span
-                            className="font-mono text-[11px] pl-1.5 border-l"
-                            style={{ borderColor: 'var(--border-strong)', color: 'var(--text-muted)' }}
-                          >
-                            已运行 {formatElapsedSeconds(effectiveElapsedSec)}
-                          </span>
+                                {formatted && (
+                                  <div className="mt-1.5 space-y-1">
+                                    {formatted.subtitle && (
+                                      <div
+                                        className="text-[11.5px] font-sans leading-snug"
+                                        style={{ color: 'var(--text-secondary)' }}
+                                      >
+                                        {formatted.subtitle}
+                                      </div>
+                                    )}
+                                    {formatted.command && (
+                                      <pre
+                                        className="rounded-md px-2.5 py-1.5 font-mono text-[11.5px] whitespace-pre-wrap break-words leading-relaxed max-h-40 overflow-y-auto m-0"
+                                        style={{
+                                          background: 'var(--bg-surface)',
+                                          color: 'var(--text-primary)',
+                                        }}
+                                      >
+                                        {formatted.command}
+                                      </pre>
+                                    )}
+                                    {formatted.filePath && (
+                                      <div className="flex items-center flex-wrap gap-1.5 font-mono text-[11.5px]">
+                                        {isRelativeWorkspacePath(formatted.filePath) ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => onOpenFile(normalizeCandidatePath(formatted.filePath!))}
+                                            className="inline-flex items-center gap-1 text-left hover:underline cursor-pointer break-all"
+                                            style={{ color: 'var(--accent)' }}
+                                          >
+                                            <FileCode2 size={12} className="shrink-0" />
+                                            <span>{formatted.filePath}</span>
+                                          </button>
+                                        ) : (
+                                          <span
+                                            className="inline-flex items-center gap-1 break-all"
+                                            style={{ color: 'var(--text-secondary)' }}
+                                          >
+                                            <FileCode2 size={12} className="shrink-0 opacity-75" />
+                                            <span>{formatted.filePath}</span>
+                                          </span>
+                                        )}
+                                        {formatted.meta && (
+                                          <span
+                                            className="text-[10.5px] px-1.5 py-0.2 rounded"
+                                            style={{ background: 'var(--bg-surface)', color: 'var(--text-muted)' }}
+                                          >
+                                            {formatted.meta}
+                                          </span>
+                                        )}
+                                      </div>
+                                    )}
+                                    {formatted.pattern && (
+                                      <div className="flex items-center flex-wrap gap-1.5 font-mono text-[11.5px]">
+                                        <span
+                                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded break-all"
+                                          style={{ background: 'var(--bg-surface)', color: 'var(--text-primary)' }}
+                                        >
+                                          <Search size={11} className="shrink-0 opacity-75" />
+                                          <span>{formatted.pattern}</span>
+                                        </span>
+                                        {formatted.meta && (
+                                          <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                            {formatted.meta}
+                                          </span>
+                                        )}
+                                      </div>
+                                    )}
+                                    {formatted.raw && (
+                                      <div
+                                        className="font-mono whitespace-pre-wrap break-words opacity-85 max-h-28 overflow-y-auto"
+                                        style={{ color: 'var(--text-secondary)' }}
+                                      >
+                                        {formatted.raw}
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+                                {decodedOutput && (
+                                  <div
+                                    className="mt-1.5 pt-1.5 border-t font-mono whitespace-pre-wrap break-words max-h-32 overflow-y-auto"
+                                    style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
+                                  >
+                                    {decodedOutput}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
                         </div>
                       )}
                     </div>

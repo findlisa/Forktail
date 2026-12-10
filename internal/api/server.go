@@ -68,6 +68,7 @@ func NewServer(opts Options) *Server {
 	if s.chatRun != nil {
 		if s.cfgMgr != nil {
 			s.chatRun.SetConfigProvider(s.cfgMgr.Get)
+			s.chatRun.SetDataDir(s.cfgMgr.DataDir())
 		}
 		if s.gitMgr != nil {
 			s.chatRun.SetDiffStatsProvider(func(ctx context.Context, wtPath string) (int, int, int) {

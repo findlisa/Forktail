@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -67,7 +68,7 @@ func printWorkerUsage(w io.Writer) {
 Subcommands:
   start  --name <name> [--agent <adapterId>] [--model <model>] [--base <branch>] --prompt "<task>"
   list   [--repo <repoId>] [--parent <sessionId>] [--json]
-  read   <sessionId> [--json]
+  read   <sessionId> [--tail <n>] [--json]
   send   <sessionId> --prompt "<msg>"
 
 Environment:
@@ -294,7 +295,11 @@ func runWorkerRead(cfg workerCLIConfig, args []string, stdout, stderr io.Writer)
 
 	fs := flag.NewFlagSet("worker read", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	var asJSON bool
+	var (
+		tail   int
+		asJSON bool
+	)
+	fs.IntVar(&tail, "tail", 10, "Number of recent messages to display")
 	fs.BoolVar(&asJSON, "json", false, "Print raw JSON response")
 
 	if err := fs.Parse(flagArgs); err != nil {
@@ -309,7 +314,11 @@ func runWorkerRead(cfg workerCLIConfig, args []string, stdout, stderr io.Writer)
 		return 2
 	}
 
-	status, raw, err := cfg.doJSON(http.MethodGet, "/api/orchestration/workers/"+url.PathEscape(sessionID), nil)
+	readPath := "/api/orchestration/workers/" + url.PathEscape(sessionID)
+	if tail > 0 {
+		readPath += "?tail=" + strconv.Itoa(tail)
+	}
+	status, raw, err := cfg.doJSON(http.MethodGet, readPath, nil)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -357,12 +366,19 @@ func runWorkerRead(cfg workerCLIConfig, args []string, stdout, stderr io.Writer)
 
 	fmt.Fprintf(stdout, "Worker %s (%s) [%s]\n", out.Session.ID, out.Session.Title, out.Session.Status)
 	fmt.Fprintf(stdout, "Branch: %s | Path: %s\n", out.Worktree.Branch, out.Worktree.Path)
+	if out.Session.AdapterID != "" {
+		fmt.Fprintf(stdout, "Adapter: %s (%s)\n", out.Session.AdapterID, out.Session.Model)
+	}
 	fmt.Fprintf(stdout, "Diff: %d files (+%d / -%d)\n", out.ChangedFiles, out.Additions, out.Deletions)
 	for _, f := range out.Files {
 		fmt.Fprintf(stdout, "  %s %s (+%d/-%d)\n", f.Status, f.Path, f.Additions, f.Deletions)
 	}
-	fmt.Fprintln(stdout, "--- Recent Messages ---")
-	for _, m := range out.Messages {
+	msgs := out.Messages
+	if tail > 0 && len(msgs) > tail {
+		msgs = msgs[len(msgs)-tail:]
+	}
+	fmt.Fprintf(stdout, "--- Recent Messages (%d) ---\n", len(msgs))
+	for _, m := range msgs {
 		fmt.Fprintf(stdout, "[%s] %s\n", m.Role, strings.TrimSpace(m.Content))
 	}
 	return 0

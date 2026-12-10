@@ -136,12 +136,12 @@ func TestWorkerCLISubcommands(t *testing.T) {
 		t.Fatalf("worker list unexpected (code=%d): stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 
-	// 3. cove worker read <sessionId>
+	// 3. cove worker read <sessionId> --tail 1
 	stdout.Reset()
 	stderr.Reset()
-	code = runWorkerCLI([]string{"read", workerID}, getenv, &stdout, &stderr)
-	if code != 0 || !strings.Contains(stdout.String(), "CLI_WORKER_STARTED") {
-		t.Fatalf("worker read unexpected (code=%d): stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	code = runWorkerCLI([]string{"read", workerID, "--tail", "1"}, getenv, &stdout, &stderr)
+	if code != 0 || !strings.Contains(stdout.String(), "CLI_WORKER_STARTED") || !strings.Contains(stdout.String(), "Recent Messages (1)") {
+		t.Fatalf("worker read --tail 1 unexpected (code=%d): stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 
 	// 4. cove worker send <sessionId> --prompt "..."

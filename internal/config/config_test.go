@@ -39,6 +39,9 @@ func TestManagerDefaultsAndPersistence(t *testing.T) {
 	if !cfg.LeadStrictOrchestration {
 		t.Fatalf("expected leadStrictOrchestration=true by default")
 	}
+	if !cfg.LeadAutoReport {
+		t.Fatalf("expected leadAutoReport=true by default")
+	}
 
 	// Verify all 6 built-in adapters exist with expected settings.
 	for _, id := range BuiltinOrder {
@@ -131,9 +134,13 @@ func TestConfigLegacyUpgradeAndLeadStrictToggle(t *testing.T) {
 	if !cfg.LeadStrictOrchestration {
 		t.Fatalf("expected legacy leadStrictOrchestration=true")
 	}
+	if !cfg.LeadAutoReport {
+		t.Fatalf("expected legacy leadAutoReport=true")
+	}
 
 	// Explicit toggle to false and plan must persist across reload.
 	cfg.LeadStrictOrchestration = false
+	cfg.LeadAutoReport = false
 	cfg.DefaultPermissionMode = "plan"
 	if _, err := mgr.Update(cfg); err != nil {
 		t.Fatalf("Update: %v", err)
@@ -145,6 +152,9 @@ func TestConfigLegacyUpgradeAndLeadStrictToggle(t *testing.T) {
 	reloaded := mgr2.Get()
 	if reloaded.LeadStrictOrchestration {
 		t.Fatalf("expected persisted leadStrictOrchestration=false")
+	}
+	if reloaded.LeadAutoReport {
+		t.Fatalf("expected persisted leadAutoReport=false")
 	}
 	if reloaded.DefaultPermissionMode != "plan" {
 		t.Fatalf("expected persisted defaultPermissionMode=plan, got %q", reloaded.DefaultPermissionMode)

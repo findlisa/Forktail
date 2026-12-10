@@ -37,6 +37,19 @@ type activeRun struct {
 	done   chan struct{}
 }
 
+type wakeupItem struct {
+	ParentSessionID  string
+	WorkerSessionID  string
+	WorkerWorktreeID string
+	WorkerTitle      string
+	Branch           string
+	Outcome          string
+	ChangedFiles     int
+	Additions        int
+	Deletions        int
+	Summary          string
+}
+
 // Runner executes structured Chat turns for sessions, isolating env vars and binding
 // every child process to a Windows Job Object.
 type Runner struct {
@@ -45,9 +58,14 @@ type Runner struct {
 
 	mu          sync.Mutex
 	active      map[string]*activeRun
+	wakeupQueue map[string][]wakeupItem
+	wakeupBusy  map[string]bool
+	closed      bool
+	closeCh     chan struct{}
 	baseURL     string
 	authToken   string
 	exePath     string
+	dataDir     string
 	cfgProvider ConfigProvider
 	diffStats   DiffStatsProvider
 }
@@ -56,11 +74,41 @@ type Runner struct {
 func NewRunner(st *store.Store, publish EventPublisher) *Runner {
 	exe, _ := os.Executable()
 	return &Runner{
-		store:   st,
-		publish: publish,
-		active:  make(map[string]*activeRun),
-		exePath: exe,
+		store:       st,
+		publish:     publish,
+		active:      make(map[string]*activeRun),
+		wakeupQueue: make(map[string][]wakeupItem),
+		wakeupBusy:  make(map[string]bool),
+		closeCh:     make(chan struct{}),
+		exePath:     exe,
 	}
+}
+
+// SetDataDir configures the Cove portable data directory used for isolated Lead coordinator homes
+// (<dataDir>/leads/<repoId>).
+func (r *Runner) SetDataDir(dir string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.dataDir = strings.TrimSpace(dir)
+}
+
+// LeadHomeDir returns the isolated working directory (<dataDir>/leads/<repoId>) for a Lead session.
+func (r *Runner) LeadHomeDir(repoID string) string {
+	r.mu.Lock()
+	base := r.dataDir
+	r.mu.Unlock()
+	if base == "" {
+		return ""
+	}
+	seg := strings.TrimSpace(repoID)
+	if seg == "" {
+		seg = "default"
+	}
+	seg = filepath.Base(seg)
+	if seg == "." || seg == ".." || seg == "" {
+		seg = "default"
+	}
+	return filepath.Join(base, "leads", seg)
 }
 
 // SetConfigProvider registers a dynamic config reader so Runner honors runtime settings
@@ -98,33 +146,47 @@ func (r *Runner) currentDiffStats(ctx context.Context, wtPath string) (int, int,
 	return fn(ctx, wtPath)
 }
 
-// BuildLeadSystemPrompt constructs the strict Project Lead orchestration system prompt
+// BuildLeadSystemPrompt constructs the Orca-style Project Lead coordinator system prompt
 // injected on every turn of a Lead Agent session.
 func BuildLeadSystemPrompt(exePath string) string {
+	return BuildLeadSystemPromptWithContext(exePath, "", "", "")
+}
+
+// BuildLeadSystemPromptWithContext constructs the Orca-style Project Lead coordinator prompt
+// with repository and isolated Lead home context.
+func BuildLeadSystemPromptWithContext(exePath, repoName, repoPath, leadHome string) string {
 	binHint := "cove"
 	if base := strings.TrimSpace(filepath.Base(exePath)); base != "" && !strings.EqualFold(base, "cove.exe") && !strings.EqualFold(base, "cove") {
 		binHint = fmt.Sprintf(`"$COVE_EXE" (binary: %s; plain "cove" also works if named cove.exe on PATH)`, base)
 	}
+	var ctxLines strings.Builder
+	if strings.TrimSpace(repoName) != "" || strings.TrimSpace(repoPath) != "" {
+		ctxLines.WriteString(fmt.Sprintf("Target repository: %s (path: %s)\n", strings.TrimSpace(repoName), strings.TrimSpace(repoPath)))
+	}
+	if strings.TrimSpace(leadHome) != "" {
+		ctxLines.WriteString(fmt.Sprintf("Your isolated coordinator working directory: %s (NOT inside the Git repository).\n", strings.TrimSpace(leadHome)))
+	}
 	return fmt.Sprintf(`You are the Project Lead / Coordinator Agent for this repository.
-
-STRICT ORCHESTRATION RULES (NON-NEGOTIABLE):
-1. NEVER directly edit, write, or modify code files in the main repository, and NEVER switch Git branches or run long builds/tests directly in the main repository.
-2. For ANY code change, feature implementation, bug fix, refactoring, or code investigation/test run:
-   a) First check existing sub-workers:
+%s
+COORDINATOR ISOLATION & ORCHESTRATION RULES (NON-NEGOTIABLE):
+1. You run in an isolated coordinator folder, NOT inside the Git repository. Edit, Write, NotebookEdit, Agent, and Skill tools are disabled on Lead by design so you stay responsive and never block the chat or pollute the main repository.
+2. NEVER run builds, tests, git checkouts, code edits, conflict resolution, or code reviews directly yourself. Dispatch ALL engineering work — coding, bug fixes, refactoring, conflict resolution, builds/tests, AND code reviews — asynchronously to isolated Cove Git Worktree sub-workers:
+   a) Check existing sub-workers first when relevant:
       - Git Bash / sh: "$COVE_EXE" worker list   (or: cove worker list)
       - PowerShell:    & "$env:COVE_EXE" worker list
-   b) If an existing sub-worker already owns that task, send follow-up instructions to it:
-      - Git Bash / sh: "$COVE_EXE" worker send <session-id> --prompt "<detailed follow-up>"
-      - PowerShell:    & "$env:COVE_EXE" worker send <session-id> --prompt "<detailed follow-up>"
-   c) Otherwise spawn a new isolated Git Worktree sub-worker:
-      - Git Bash / sh: "$COVE_EXE" worker start --name <short-kebab-name> --prompt "<detailed self-contained spec>"
-      - PowerShell:    & "$env:COVE_EXE" worker start --name <short-kebab-name> --prompt "<detailed self-contained spec>"
+   b) If a relevant sub-worker already exists, send follow-up instructions to it:
+      - Git Bash / sh: "$COVE_EXE" worker send <session-id> --prompt "<clear follow-up>"
+      - PowerShell:    & "$env:COVE_EXE" worker send <session-id> --prompt "<clear follow-up>"
+   c) Otherwise start a new isolated Worktree sub-worker:
+      - Git Bash / sh: "$COVE_EXE" worker start --name <short-kebab-name> --prompt "<clear self-contained spec>"
+      - PowerShell:    & "$env:COVE_EXE" worker start --name <short-kebab-name> --prompt "<clear self-contained spec>"
       (Optional flags: --agent <adapterId> --model <model> --base <branch>)
-   d) NEVER poll, sleep, or block waiting for sub-workers to finish. "worker start" and "worker send" launch sub-workers asynchronously in the background and return immediately; Cove automatically posts a completion report card in this Lead timeline when each sub-worker finishes.
-   e) After dispatching, reply concisely in 1-3 sentences stating which sub-worker(s) you started or updated (with name/session-id/branch) and what each will do, so the user can keep chatting with you immediately.
-3. Only answer directly yourself for pure conceptual Q&A or reading/summarizing sub-worker progress via worker list / worker read <session-id>.
+3. NON-BLOCKING TURN RULE: After starting or updating worker(s), reply to the user in 1-2 concise sentences stating what you started (worker name, branch, and goal), then end your turn immediately. NEVER poll, sleep, or wait for workers — Cove will automatically wake you with a [worker_done] report when each sub-worker finishes.
+4. When you receive an automatic [worker_done] wakeup report, summarize the worker's outcome, changed files, key findings, and clear next options concisely for the user (call "cove worker read <session-id> --tail 6" only if you need extra detail).
+5. For status questions ("progress?", "status?"), run "cove worker list" or "cove worker read <session-id> --tail 6" and report concisely.
+6. Pure conceptual Q&A can be answered directly.
 
-Environment variables COVE_EXE, COVE_URL, COVE_TOKEN, COVE_REPO_ID, and COVE_PARENT_SESSION_ID are already configured (CLI: %s; the binary directory is also prepended to PATH).`, binHint)
+Environment variables COVE_EXE, COVE_URL, COVE_TOKEN, COVE_REPO_ID, COVE_REPO_NAME, COVE_REPO_PATH, and COVE_PARENT_SESSION_ID are already configured (CLI: %s; the binary directory is also prepended to PATH).`, ctxLines.String(), binHint)
 }
 
 // SetServerRuntime configures the local Cove HTTP endpoint and token injected into Lead Agent sessions.
@@ -265,25 +327,49 @@ func (r *Runner) BuildTurnSpec(
 
 	baseURL, authToken, exePath := r.serverRuntime()
 
+	repoPath := wt.Path
+	repoName := ""
+	if r.store != nil && strings.TrimSpace(wt.RepoID) != "" {
+		if repo, err := r.store.GetRepo(context.Background(), wt.RepoID); err == nil {
+			if strings.TrimSpace(repo.RootPath) != "" {
+				repoPath = repo.RootPath
+			}
+			repoName = strings.TrimSpace(repo.Name)
+		}
+	}
+
 	var appendSysPrompt string
 	var disallowedTools []string
 	effectivePerm := permMode
+	effectiveCwd := wt.Path
 
-	// Enforce Lead Agent orchestration prompt on EVERY turn (including --resume)
-	// and physical Edit/Write/NotebookEdit guardrail when leadStrictOrchestration is enabled.
-	if sess.Role == "lead" && adapter.EffectiveKind(ad) != "shell" {
-		appendSysPrompt = BuildLeadSystemPrompt(exePath)
+	// Enforce Orca-style Lead isolation: dedicated coordinator home directory (<dataDir>/leads/<repoId>),
+	// physical tool guardrails (disallowing Edit, Write, NotebookEdit, Agent, Skill), and coordinator prompt.
+	if sess.Role == "lead" {
 		if cfg.LeadStrictOrchestration {
-			disallowedTools = []string{"Edit", "Write", "NotebookEdit"}
-			// In strict orchestration mode, Edit/Write are physically blocked anyway;
-			// upgrade legacy acceptEdits so Bash can always run `cove worker ...` without approval errors.
-			if effectivePerm == "acceptEdits" {
-				effectivePerm = "bypassPermissions"
+			if leadHome := r.LeadHomeDir(wt.RepoID); leadHome != "" {
+				_ = os.MkdirAll(leadHome, 0o755)
+				effectiveCwd = leadHome
+			}
+		}
+		if adapter.EffectiveKind(ad) != "shell" {
+			leadHomeHint := ""
+			if effectiveCwd != wt.Path {
+				leadHomeHint = effectiveCwd
+			}
+			appendSysPrompt = BuildLeadSystemPromptWithContext(exePath, repoName, repoPath, leadHomeHint)
+			if cfg.LeadStrictOrchestration {
+				disallowedTools = []string{"Edit", "Write", "NotebookEdit", "Agent", "Skill"}
+				// In strict orchestration mode, Edit/Write/Agent/Skill are physically blocked anyway;
+				// upgrade legacy acceptEdits so Bash can always run `cove worker ...` without approval errors.
+				if effectivePerm == "acceptEdits" {
+					effectivePerm = "bypassPermissions"
+				}
 			}
 		}
 	}
 
-	spec, err := adapter.BuildChatSpecWithOptions(ad, wt.Path, adapter.ChatOptions{
+	spec, err := adapter.BuildChatSpecWithOptions(ad, effectiveCwd, adapter.ChatOptions{
 		Prompt:             cliPrompt,
 		Model:              model,
 		CLISession:         sess.CLISession,
@@ -301,7 +387,11 @@ func (r *Runner) BuildTurnSpec(
 	if sess.Role == "lead" {
 		leadEnv := map[string]string{
 			"COVE_REPO_ID":           wt.RepoID,
+			"COVE_REPO_PATH":         repoPath,
 			"COVE_PARENT_SESSION_ID": sess.ID,
+		}
+		if repoName != "" {
+			leadEnv["COVE_REPO_NAME"] = repoName
 		}
 		if baseURL != "" {
 			leadEnv["COVE_URL"] = baseURL
@@ -544,7 +634,8 @@ func (r *Runner) executeTurn(
 
 	upsertStep := func(st Step) {
 		mu.Lock()
-		defer mu.Unlock()
+		var snapshot []Step
+		updated := false
 		for i := range steps {
 			if st.ID != "" && steps[i].ID == st.ID {
 				if st.Name != "" {
@@ -558,23 +649,30 @@ func (r *Runner) executeTurn(
 				}
 				if st.Status != "" {
 					steps[i].Status = st.Status
+					if st.Status == "done" || st.Status == "error" {
+						steps[i].Heartbeat = false
+					}
 				}
-				r.emit("chat.step", map[string]any{
-					"sessionId": sess.ID,
-					"messageId": assistantMsg.ID,
-					"steps":     steps,
-				})
-				return
+				if st.ElapsedSeconds > 0 {
+					steps[i].ElapsedSeconds = st.ElapsedSeconds
+				}
+				updated = true
+				break
 			}
 		}
-		if st.Name == "" {
-			st.Name = "Step"
+		if !updated {
+			if st.Name == "" {
+				st.Name = "Step"
+			}
+			steps = append(steps, st)
 		}
-		steps = append(steps, st)
+		snapshot = append([]Step(nil), steps...)
+		mu.Unlock()
+
 		r.emit("chat.step", map[string]any{
 			"sessionId": sess.ID,
 			"messageId": assistantMsg.ID,
-			"steps":     steps,
+			"steps":     snapshot,
 		})
 	}
 
@@ -689,13 +787,28 @@ func (r *Runner) executeTurn(
 					upsertStep(*parsed.StepUpsert)
 				}
 				if parsed.Progress != nil {
+					mu.Lock()
+					stepUpdated := ApplyToolProgress(steps, *parsed.Progress)
+					var snapshot []Step
+					if stepUpdated {
+						snapshot = append([]Step(nil), steps...)
+					}
+					mu.Unlock()
+					if stepUpdated {
+						r.emit("chat.step", map[string]any{
+							"sessionId": sess.ID,
+							"messageId": assistantMsg.ID,
+							"steps":     snapshot,
+						})
+					}
 					r.emit("chat.progress", map[string]any{
-						"sessionId":      sess.ID,
-						"messageId":      assistantMsg.ID,
-						"toolUseId":      parsed.Progress.ToolUseID,
-						"toolName":       parsed.Progress.ToolName,
-						"elapsedSeconds": parsed.Progress.ElapsedSeconds,
-						"heartbeat":      parsed.Progress.Heartbeat,
+						"sessionId":       sess.ID,
+						"messageId":       assistantMsg.ID,
+						"toolUseId":       parsed.Progress.ToolUseID,
+						"parentToolUseId": parsed.Progress.ParentToolUseID,
+						"toolName":        parsed.Progress.ToolName,
+						"elapsedSeconds":  parsed.Progress.ElapsedSeconds,
+						"heartbeat":       parsed.Progress.Heartbeat,
 					})
 				}
 				if parsed.TextDelta != "" {
@@ -1000,65 +1113,76 @@ func (r *Runner) notifyParentWorkerCompleted(sess store.Session, outcome, finalC
 		statusBadge = "已停止"
 	}
 
-	var md strings.Builder
-	md.WriteString(fmt.Sprintf("**子 Worker 回报 · %s**（%s）\n\n", title, statusBadge))
-	if branch != "" {
-		md.WriteString(fmt.Sprintf("- 分支：`%s`", branch))
-	} else {
-		md.WriteString(fmt.Sprintf("- 会话：`%s`", sess.ID))
-	}
-	if changedFiles > 0 {
-		md.WriteString(fmt.Sprintf(" · 变更：%d 个文件 (`+%d` / `-%d`)", changedFiles, additions, deletions))
-	} else {
-		md.WriteString(" · 工作区暂无未提交变更")
-	}
-	md.WriteString("\n")
-	if summary != "" {
-		md.WriteString("\n> ")
-		md.WriteString(strings.ReplaceAll(summary, "\n", "\n> "))
-	}
+	cfg := r.currentConfig()
+	parentAd, hasParentAd := cfg.Adapters[parentSess.AdapterID]
+	canAutoWake := cfg.LeadAutoReport &&
+		hasParentAd &&
+		adapter.EffectiveKind(parentAd) != "shell" &&
+		(outcome == "succeeded" || outcome == "failed")
 
-	reviewPrompt := fmt.Sprintf(
-		"子 Worker「%s」(%s，分支 %s) %s。请使用 worker read %s 检查其改动与输出，并向我汇总审查结果。",
-		title, sess.ID, branch, statusBadge, sess.ID,
-	)
-	actions := []Action{
-		{
-			ID:        "review-worker-" + sess.ID,
-			Label:     "让主控汇总/审查",
-			Style:     "primary",
-			Kind:      "reply",
-			ReplyText: reviewPrompt,
-		},
-		{
-			ID:              "open-worker-" + sess.ID,
-			Label:           "查看 Worker",
-			Style:           "secondary",
-			Kind:            "open_worker",
-			WorkerSessionID: sess.ID,
-			WorktreeID:      sess.WorktreeID,
-		},
-	}
-	actionsBytes, _ := MarshalJSONNoEscape(actions)
-	actionsJSON := string(actionsBytes)
-	if actionsJSON == "" || actionsJSON == "null" {
-		actionsJSON = "[]"
-	}
+	reportMessageID := ""
+	if !canAutoWake {
+		var md strings.Builder
+		md.WriteString(fmt.Sprintf("**子 Worker 回报 · %s**（%s）\n\n", title, statusBadge))
+		if branch != "" {
+			md.WriteString(fmt.Sprintf("- 分支：`%s`", branch))
+		} else {
+			md.WriteString(fmt.Sprintf("- 会话：`%s`", sess.ID))
+		}
+		if changedFiles > 0 {
+			md.WriteString(fmt.Sprintf(" · 变更：%d 个文件 (`+%d` / `-%d`)", changedFiles, additions, deletions))
+		} else {
+			md.WriteString(" · 工作区暂无未提交变更")
+		}
+		md.WriteString("\n")
+		if summary != "" {
+			md.WriteString("\n> ")
+			md.WriteString(strings.ReplaceAll(summary, "\n", "\n> "))
+		}
 
-	reportMsg := store.Message{
-		ID:              "msg_" + uuid.NewString()[:12],
-		SessionID:       parentSess.ID,
-		Role:            "assistant",
-		Content:         md.String(),
-		StepsJSON:       "[]",
-		ActionsJSON:     actionsJSON,
-		AttachmentsJSON: "[]",
-		UsageJSON:       "{}",
-		Model:           "worker-report",
-		CreatedAt:       time.Now().UnixMilli(),
-	}
-	if err := r.store.CreateMessage(bgCtx, reportMsg); err == nil {
-		r.emit("chat.message", reportMsg)
+		reviewPrompt := fmt.Sprintf(
+			"子 Worker「%s」(%s，分支 %s) %s。请使用 worker read %s --tail 6 检查其改动与输出，并向我汇总审查结果。",
+			title, sess.ID, branch, statusBadge, sess.ID,
+		)
+		actions := []Action{
+			{
+				ID:        "review-worker-" + sess.ID,
+				Label:     "让主控汇总/审查",
+				Style:     "primary",
+				Kind:      "reply",
+				ReplyText: reviewPrompt,
+			},
+			{
+				ID:              "open-worker-" + sess.ID,
+				Label:           "查看 Worker",
+				Style:           "secondary",
+				Kind:            "open_worker",
+				WorkerSessionID: sess.ID,
+				WorktreeID:      sess.WorktreeID,
+			},
+		}
+		actionsBytes, _ := MarshalJSONNoEscape(actions)
+		actionsJSON := string(actionsBytes)
+		if actionsJSON == "" || actionsJSON == "null" {
+			actionsJSON = "[]"
+		}
+
+		reportMsg := store.Message{
+			ID:              "msg_" + uuid.NewString()[:12],
+			SessionID:       parentSess.ID,
+			Role:            "assistant",
+			Content:         md.String(),
+			StepsJSON:       "[]",
+			ActionsJSON:     actionsJSON,
+			AttachmentsJSON: "[]",
+			UsageJSON:       "{}",
+			Model:           "worker-report",
+			CreatedAt:       time.Now().UnixMilli(),
+		}
+		if err := r.store.CreateMessage(bgCtx, reportMsg); err == nil {
+			reportMessageID = reportMsg.ID
+			r.emit("chat.message", reportMsg)
+		}
 	}
 
 	r.emit("worker.completed", map[string]any{
@@ -1074,8 +1198,243 @@ func (r *Runner) notifyParentWorkerCompleted(sess store.Session, outcome, finalC
 		"additions":       additions,
 		"deletions":       deletions,
 		"latestSummary":   summary,
-		"reportMessageId": reportMsg.ID,
+		"reportMessageId": reportMessageID,
 	})
+
+	if canAutoWake {
+		r.enqueueLeadWakeup(wakeupItem{
+			ParentSessionID:  parentSess.ID,
+			WorkerSessionID:  sess.ID,
+			WorkerWorktreeID: sess.WorktreeID,
+			WorkerTitle:      title,
+			Branch:           branch,
+			Outcome:          outcome,
+			ChangedFiles:     changedFiles,
+			Additions:        additions,
+			Deletions:        deletions,
+			Summary:          summary,
+		})
+	}
+}
+
+func (r *Runner) enqueueLeadWakeup(item wakeupItem) {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	r.wakeupQueue[item.ParentSessionID] = append(r.wakeupQueue[item.ParentSessionID], item)
+	if !r.wakeupBusy[item.ParentSessionID] {
+		r.wakeupBusy[item.ParentSessionID] = true
+		go r.drainLeadWakeups(item.ParentSessionID)
+	}
+	r.mu.Unlock()
+}
+
+func (r *Runner) drainLeadWakeups(parentSessionID string) {
+	for {
+		r.mu.Lock()
+		if r.closed || len(r.wakeupQueue[parentSessionID]) == 0 {
+			delete(r.wakeupBusy, parentSessionID)
+			delete(r.wakeupQueue, parentSessionID)
+			r.mu.Unlock()
+			return
+		}
+		if ar, running := r.active[parentSessionID]; running {
+			doneCh := ar.done
+			closeCh := r.closeCh
+			r.mu.Unlock()
+			select {
+			case <-doneCh:
+				continue
+			case <-closeCh:
+				r.mu.Lock()
+				delete(r.wakeupBusy, parentSessionID)
+				r.mu.Unlock()
+				return
+			}
+		}
+		item := r.wakeupQueue[parentSessionID][0]
+		r.wakeupQueue[parentSessionID] = r.wakeupQueue[parentSessionID][1:]
+		r.mu.Unlock()
+
+		if !r.currentConfig().LeadAutoReport {
+			continue
+		}
+
+		ar, err := r.startLeadWakeupTurn(item)
+		if err != nil || ar == nil {
+			continue
+		}
+
+		select {
+		case <-ar.done:
+		case <-r.closeCh:
+			return
+		}
+	}
+}
+
+func buildWorkerDonePrompt(item wakeupItem) string {
+	var sb strings.Builder
+	sb.WriteString("[worker_done]\n")
+	sb.WriteString(fmt.Sprintf("Sub-worker: %s (session: %s)\n", item.WorkerTitle, item.WorkerSessionID))
+	if item.Branch != "" {
+		sb.WriteString(fmt.Sprintf("Branch: %s\n", item.Branch))
+	}
+	sb.WriteString(fmt.Sprintf("Outcome: %s\n", item.Outcome))
+	if item.ChangedFiles > 0 {
+		sb.WriteString(fmt.Sprintf("Changed files: %d (+%d / -%d)\n", item.ChangedFiles, item.Additions, item.Deletions))
+	} else {
+		sb.WriteString("Changed files: 0 (no uncommitted working tree changes)\n")
+	}
+	if item.Summary != "" {
+		sb.WriteString("Summary:\n")
+		sb.WriteString(item.Summary)
+		sb.WriteString("\n")
+	}
+	sb.WriteString("\nPlease concisely report this sub-worker's result to the user in 2-4 sentences (outcome, key changes/findings, and clear next options). Call `cove worker read ")
+	sb.WriteString(item.WorkerSessionID)
+	sb.WriteString(" --tail 6` only if you need additional details.")
+	return sb.String()
+}
+
+func buildWorkerDoneSystemNotice(item wakeupItem) string {
+	statusText := "已完成"
+	if item.Outcome == "failed" {
+		statusText = "执行失败"
+	} else if item.Outcome == "stopped" {
+		statusText = "已停止"
+	}
+	parts := []string{fmt.Sprintf("子 Worker「%s」%s", item.WorkerTitle, statusText)}
+	if item.Branch != "" {
+		parts = append(parts, fmt.Sprintf("分支 %s", item.Branch))
+	}
+	if item.ChangedFiles > 0 {
+		parts = append(parts, fmt.Sprintf("%d 个文件 (+%d/-%d)", item.ChangedFiles, item.Additions, item.Deletions))
+	}
+	return strings.Join(parts, " · ")
+}
+
+func (r *Runner) startLeadWakeupTurn(item wakeupItem) (*activeRun, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	parentSess, err := r.store.GetSession(ctx, item.ParentSessionID)
+	if err != nil {
+		return nil, err
+	}
+	wt, err := r.store.GetWorktree(ctx, parentSess.WorktreeID)
+	if err != nil {
+		return nil, err
+	}
+	cfg := r.currentConfig()
+	ad, ok := cfg.Adapters[parentSess.AdapterID]
+	if !ok || adapter.EffectiveKind(ad) == "shell" {
+		return nil, nil
+	}
+
+	cliPrompt := buildWorkerDonePrompt(item)
+	prepared, err := r.BuildTurnSpec(parentSess, wt, ad, SendOptions{
+		Prompt: cliPrompt,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	runCtx, runCancel := context.WithCancel(context.Background())
+	ar := &activeRun{
+		cancel: runCancel,
+		done:   make(chan struct{}),
+	}
+
+	// Atomically verify Lead is still idle before claiming it; if a user turn snuck in,
+	// re-queue this wakeup at the head so we NEVER interrupt the user's active turn.
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		runCancel()
+		close(ar.done)
+		return nil, nil
+	}
+	if _, busy := r.active[parentSess.ID]; busy {
+		r.wakeupQueue[parentSess.ID] = append([]wakeupItem{item}, r.wakeupQueue[parentSess.ID]...)
+		r.mu.Unlock()
+		runCancel()
+		close(ar.done)
+		return nil, nil
+	}
+	r.active[parentSess.ID] = ar
+	r.mu.Unlock()
+
+	actions := []Action{
+		{
+			ID:              "open-worker-" + item.WorkerSessionID,
+			Label:           "查看 Worker",
+			Style:           "secondary",
+			Kind:            "open_worker",
+			WorkerSessionID: item.WorkerSessionID,
+			WorktreeID:      item.WorkerWorktreeID,
+		},
+	}
+	actionsBytes, _ := MarshalJSONNoEscape(actions)
+	actionsJSON := string(actionsBytes)
+	if actionsJSON == "" || actionsJSON == "null" {
+		actionsJSON = "[]"
+	}
+
+	now := time.Now().UnixMilli()
+	sysMsg := store.Message{
+		ID:              "msg_" + uuid.NewString()[:12],
+		SessionID:       parentSess.ID,
+		Role:            "system",
+		Content:         buildWorkerDoneSystemNotice(item),
+		StepsJSON:       "[]",
+		ActionsJSON:     actionsJSON,
+		AttachmentsJSON: "[]",
+		UsageJSON:       "{}",
+		Model:           "worker-done",
+		CreatedAt:       now,
+	}
+	assistantMsg := store.Message{
+		ID:              "msg_" + uuid.NewString()[:12],
+		SessionID:       parentSess.ID,
+		Role:            "assistant",
+		Content:         "",
+		StepsJSON:       "[]",
+		ActionsJSON:     "[]",
+		AttachmentsJSON: "[]",
+		UsageJSON:       "{}",
+		Model:           prepared.Model,
+		CreatedAt:       now + 1,
+	}
+
+	if err := r.store.CreateMessage(ctx, sysMsg); err != nil {
+		r.mu.Lock()
+		if cur, ok := r.active[parentSess.ID]; ok && cur == ar {
+			delete(r.active, parentSess.ID)
+		}
+		r.mu.Unlock()
+		runCancel()
+		close(ar.done)
+		return nil, err
+	}
+	if err := r.store.CreateMessage(ctx, assistantMsg); err != nil {
+		r.mu.Lock()
+		if cur, ok := r.active[parentSess.ID]; ok && cur == ar {
+			delete(r.active, parentSess.ID)
+		}
+		r.mu.Unlock()
+		runCancel()
+		close(ar.done)
+		return nil, err
+	}
+
+	r.emit("chat.message", sysMsg)
+	r.emit("chat.message", assistantMsg)
+
+	go r.executeTurn(runCtx, ar, parentSess, prepared.Spec, assistantMsg, prepared.Model, prepared.Permission, len(prepared.CLIPrompt))
+	return ar, nil
 }
 
 func compactWorkerSummary(s string, maxRunes int) string {
@@ -1139,6 +1498,11 @@ func (r *Runner) Stop(sessionID string) {
 // CloseAll stops every active Chat turn and terminates all child Job Objects.
 func (r *Runner) CloseAll() {
 	r.mu.Lock()
+	if !r.closed {
+		r.closed = true
+		close(r.closeCh)
+	}
+	r.wakeupQueue = make(map[string][]wakeupItem)
 	runs := make([]*activeRun, 0, len(r.active))
 	for _, ar := range r.active {
 		runs = append(runs, ar)

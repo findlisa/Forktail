@@ -33,6 +33,7 @@ type Config struct {
 	DefaultViewMode         string                   `json:"defaultViewMode"`       // chat | terminal
 	DefaultPermissionMode   string                   `json:"defaultPermissionMode"` // plan | default | acceptEdits | bypassPermissions
 	LeadStrictOrchestration bool                     `json:"leadStrictOrchestration"`
+	LeadAutoReport          bool                     `json:"leadAutoReport"`
 	Theme                   string                   `json:"theme"` // light | dark
 	Adapters                map[string]AdapterConfig `json:"adapters"`
 }
@@ -139,6 +140,7 @@ func DefaultConfig() Config {
 		DefaultViewMode:         "chat",
 		DefaultPermissionMode:   "bypassPermissions",
 		LeadStrictOrchestration: true,
+		LeadAutoReport:          true,
 		Theme:                   "light",
 		Adapters:                DefaultAdapters(),
 	}
@@ -314,6 +316,11 @@ func (m *Manager) DataDir() string {
 // LogsDir returns the absolute path to the logs directory.
 func (m *Manager) LogsDir() string {
 	return filepath.Join(m.dataDir, "logs")
+}
+
+// LeadsDir returns the absolute path to the isolated Lead coordinator homes directory.
+func (m *Manager) LeadsDir() string {
+	return filepath.Join(m.dataDir, "leads")
 }
 
 // AttachmentsDir returns the absolute path to the portable attachments directory.

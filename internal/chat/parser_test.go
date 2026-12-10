@@ -3,6 +3,8 @@ package chat
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -288,12 +290,26 @@ func TestStepInputMarshalingDoesNotEscapeHTML(t *testing.T) {
 }
 
 func TestLeadBuildTurnSpecOrchestrationGuardrailsAndEnv(t *testing.T) {
+	ctx := context.Background()
 	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	repoRoot := filepath.Join(tmp, "my-project")
+	workerWtPath := filepath.Join(dataDir, "workspaces", "my-project", "fix-auth")
+	_ = os.MkdirAll(repoRoot, 0o755)
+	_ = os.MkdirAll(workerWtPath, 0o755)
+
 	st, err := store.Open(filepath.Join(tmp, "cove.db"))
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
 	defer st.Close()
+
+	_ = st.CreateRepo(ctx, store.Repo{
+		ID:            "repo_abc",
+		Name:          "my-project",
+		RootPath:      repoRoot,
+		DefaultBranch: "main",
+	})
 
 	shellExe, ok := adapter.ResolveCommand(config.DefaultAdapters()["shell"])
 	if !ok {
@@ -310,10 +326,11 @@ func TestLeadBuildTurnSpecOrchestrationGuardrailsAndEnv(t *testing.T) {
 	cfg.LeadStrictOrchestration = true
 
 	runner := NewRunner(st, nil)
+	runner.SetDataDir(dataDir)
 	runner.SetServerRuntime("http://127.0.0.1:45678", "tok_secret_99", fakeExe)
 	runner.SetConfigProvider(func() config.Config { return cfg })
 
-	wt := store.Worktree{ID: "wt_lead_1", RepoID: "repo_abc", Name: "主控 Agent", Branch: "main", Path: tmp, IsLead: true}
+	wt := store.Worktree{ID: "wt_lead_1", RepoID: "repo_abc", Name: "主控 Agent", Branch: "main", Path: repoRoot, IsLead: true}
 	leadSess := store.Session{
 		ID:             "sess_lead_1",
 		WorktreeID:     wt.ID,
@@ -340,16 +357,25 @@ func TestLeadBuildTurnSpecOrchestrationGuardrailsAndEnv(t *testing.T) {
 		return ""
 	}
 
-	// Must pass --append-system-prompt even on --resume turns, with strict non-blocking rules.
+	// Lead must run inside isolated coordinator home (<dataDir>/leads/<repoId>), NOT repoRoot.
+	wantLeadHome := filepath.Join(dataDir, "leads", "repo_abc")
+	if prep.Spec.Cwd != wantLeadHome {
+		t.Fatalf("Lead Spec.Cwd = %q, want %q", prep.Spec.Cwd, wantLeadHome)
+	}
+	if info, statErr := os.Stat(wantLeadHome); statErr != nil || !info.IsDir() {
+		t.Fatalf("expected isolated Lead home dir %q to be created, err=%v", wantLeadHome, statErr)
+	}
+
+	// Must pass --append-system-prompt even on --resume turns, with Orca coordinator rules.
 	assertArgPair(prep.Spec.Args, "--resume")
 	sysPrompt := assertArgPair(prep.Spec.Args, "--append-system-prompt")
-	if !strings.Contains(sysPrompt, "worker start") || !strings.Contains(sysPrompt, "NEVER poll") {
+	if !strings.Contains(sysPrompt, "worker start") || !strings.Contains(sysPrompt, "NEVER poll") || !strings.Contains(sysPrompt, "[worker_done]") {
 		t.Fatalf("unexpected Lead system prompt: %s", sysPrompt)
 	}
 
-	// Must physically disallow Edit,Write,NotebookEdit and allow Bash via bypassPermissions.
-	if got := assertArgPair(prep.Spec.Args, "--disallowedTools"); got != "Edit,Write,NotebookEdit" {
-		t.Fatalf("--disallowedTools = %q, want Edit,Write,NotebookEdit", got)
+	// Must physically disallow Edit,Write,NotebookEdit,Agent,Skill and allow Bash via bypassPermissions.
+	if got := assertArgPair(prep.Spec.Args, "--disallowedTools"); got != "Edit,Write,NotebookEdit,Agent,Skill" {
+		t.Fatalf("--disallowedTools = %q, want Edit,Write,NotebookEdit,Agent,Skill", got)
 	}
 	if got := assertArgPair(prep.Spec.Args, "--permission-mode"); got != "bypassPermissions" {
 		t.Fatalf("--permission-mode = %q, want bypassPermissions", got)
@@ -358,12 +384,14 @@ func TestLeadBuildTurnSpecOrchestrationGuardrailsAndEnv(t *testing.T) {
 		t.Fatalf("expected --dangerously-skip-permissions in Lead args: %v", prep.Spec.Args)
 	}
 
-	// Child env must include COVE_* vars and have exe directory prepended to PATH.
+	// Child env must include COVE_* vars including COVE_REPO_PATH & COVE_REPO_NAME and exe dir on PATH.
 	envCheck := map[string]string{
 		"COVE_EXE":               fakeExe,
 		"COVE_URL":               "http://127.0.0.1:45678",
 		"COVE_TOKEN":             "tok_secret_99",
 		"COVE_REPO_ID":           "repo_abc",
+		"COVE_REPO_PATH":         repoRoot,
+		"COVE_REPO_NAME":         "my-project",
 		"COVE_PARENT_SESSION_ID": "sess_lead_1",
 	}
 	for k, want := range envCheck {
@@ -376,11 +404,41 @@ func TestLeadBuildTurnSpecOrchestrationGuardrailsAndEnv(t *testing.T) {
 		t.Fatalf("expected %s to be on child PATH, got %q", fakeExeDir, pathVal)
 	}
 
-	// When leadStrictOrchestration is disabled, --disallowedTools should not be passed.
+	// Sub-worker session must NOT disable tools and MUST run in worktree.Path.
+	workerWt := store.Worktree{ID: "wt_worker_1", RepoID: "repo_abc", Name: "fix-auth", Branch: "cove/fix-auth", Path: workerWtPath}
+	workerSess := store.Session{
+		ID:              "sess_worker_1",
+		WorktreeID:      workerWt.ID,
+		AdapterID:       "claude-deepseek",
+		Role:            "worker",
+		ParentSessionID: leadSess.ID,
+		Model:           "deepseek-chat",
+	}
+	workerPrep, err := runner.BuildTurnSpec(workerSess, workerWt, claudeDS, SendOptions{Prompt: "run code review and fix auth"})
+	if err != nil {
+		t.Fatalf("BuildTurnSpec worker: %v", err)
+	}
+	if workerPrep.Spec.Cwd != workerWtPath {
+		t.Fatalf("Worker Spec.Cwd = %q, want %q", workerPrep.Spec.Cwd, workerWtPath)
+	}
+	if slices.Contains(workerPrep.Spec.Args, "--disallowedTools") {
+		t.Fatalf("sub-worker must NOT disable tools: %v", workerPrep.Spec.Args)
+	}
+	if slices.Contains(workerPrep.Spec.Args, "--append-system-prompt") {
+		t.Fatalf("sub-worker must NOT inherit Lead coordinator system prompt: %v", workerPrep.Spec.Args)
+	}
+	if got := assertArgPair(workerPrep.Spec.Args, "--permission-mode"); got != "bypassPermissions" {
+		t.Fatalf("worker --permission-mode = %q, want bypassPermissions", got)
+	}
+
+	// When leadStrictOrchestration is disabled, --disallowedTools should not be passed and Cwd is repoRoot.
 	cfg.LeadStrictOrchestration = false
 	prepRelaxed, err := runner.BuildTurnSpec(leadSess, wt, claudeDS, SendOptions{Prompt: "quick check"})
 	if err != nil {
 		t.Fatalf("BuildTurnSpec relaxed: %v", err)
+	}
+	if prepRelaxed.Spec.Cwd != repoRoot {
+		t.Fatalf("relaxed Lead Spec.Cwd = %q, want %q", prepRelaxed.Spec.Cwd, repoRoot)
 	}
 	if slices.Contains(prepRelaxed.Spec.Args, "--disallowedTools") {
 		t.Fatalf("did not expect --disallowedTools when leadStrictOrchestration=false: %v", prepRelaxed.Spec.Args)
@@ -564,28 +622,420 @@ func TestSubWorkerCompletionCallbackAndConcurrentLeadTurn(t *testing.T) {
 func TestStreamParserToolProgressAndUnknownJSONEventNoLeak(t *testing.T) {
 	p := NewStreamParser("claude-deepseek")
 
-	// 1. tool_progress heartbeat event must NOT leak into TextDelta and must populate Progress + running Step.
-	hbLine := `{"type":"tool_progress","tool_use_id":"tu_skill_1","tool_name":"Skill","elapsed_time_seconds":240,"heartbeat":true,"parent_tool_use_id":null}`
-	r := p.ParseLine(hbLine)
-	if r.TextDelta != "" {
-		t.Fatalf("expected empty TextDelta for tool_progress, got %q", r.TextDelta)
+	// 1. tool_use creates exactly 1 step.
+	startLine := `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"call_abc123","name":"Skill","input":{"skill":"code-review"}}]}}`
+	r0 := p.ParseLine(startLine)
+	if r0.StepUpsert == nil || r0.StepUpsert.ID != "call_abc123" || r0.StepUpsert.Name != "Skill" {
+		t.Fatalf("expected initial Skill step, got %+v", r0.StepUpsert)
 	}
-	if r.Progress == nil {
-		t.Fatalf("expected parsed Progress struct for tool_progress")
-	}
-	if r.Progress.ToolUseID != "tu_skill_1" || r.Progress.ToolName != "Skill" || r.Progress.ElapsedSeconds != 240 || !r.Progress.Heartbeat {
-		t.Fatalf("unexpected Progress fields: %+v", r.Progress)
-	}
-	if r.StepUpsert == nil || r.StepUpsert.ID != "tu_skill_1" || r.StepUpsert.Name != "Skill" || r.StepUpsert.Status != "running" {
-		t.Fatalf("expected running step upsert for tool_progress, got %+v", r.StepUpsert)
+	steps := []Step{*r0.StepUpsert}
+
+	// 2. 8 consecutive -heartbeat-1..-heartbeat-8 tool_progress events must NEVER append new steps;
+	//    they update the single existing step's elapsed time & heartbeat metadata in place.
+	for i := 1; i <= 8; i++ {
+		elapsed := float64(i * 30)
+		// Mix both parent_tool_use_id present and null (suffix-strip fallback) to cover all paths.
+		var hbLine string
+		if i%2 == 1 {
+			hbLine = fmt.Sprintf(`{"type":"tool_progress","tool_use_id":"call_abc123-heartbeat-%d","parent_tool_use_id":"call_abc123","tool_name":"Skill","elapsed_time_seconds":%.0f,"heartbeat":true}`, i, elapsed)
+		} else {
+			hbLine = fmt.Sprintf(`{"type":"tool_progress","tool_use_id":"call_abc123-heartbeat-%d","parent_tool_use_id":null,"tool_name":"Skill","elapsed_time_seconds":%.0f,"heartbeat":true}`, i, elapsed)
+		}
+		r := p.ParseLine(hbLine)
+		if r.TextDelta != "" {
+			t.Fatalf("expected empty TextDelta for tool_progress, got %q", r.TextDelta)
+		}
+		if r.StepUpsert != nil || len(r.StepsUpsert) != 0 {
+			t.Fatalf("tool_progress must NEVER emit StepUpsert/StepsUpsert, got %+v / %+v", r.StepUpsert, r.StepsUpsert)
+		}
+		if r.Progress == nil {
+			t.Fatalf("expected parsed Progress struct for tool_progress #%d", i)
+		}
+		if r.Progress.ToolUseID != "call_abc123" || r.Progress.ToolName != "Skill" || r.Progress.ElapsedSeconds != elapsed || !r.Progress.Heartbeat {
+			t.Fatalf("unexpected Progress #%d: %+v", i, r.Progress)
+		}
+		if ok := ApplyToolProgress(steps, *r.Progress); !ok {
+			t.Fatalf("expected ApplyToolProgress #%d to match existing step", i)
+		}
+		if len(steps) != 1 {
+			t.Fatalf("expected exactly 1 step after heartbeat #%d, got %d", i, len(steps))
+		}
+		if steps[0].ElapsedSeconds != elapsed || !steps[0].Heartbeat {
+			t.Fatalf("expected step elapsed=%.0f heartbeat=true, got %+v", elapsed, steps[0])
+		}
 	}
 
-	// 2. Any unrecognized JSON object with a "type" field from Claude/Codex/Gemini must NEVER leak into TextDelta.
+	// 3. Fallback matching by tool_name when tool_use_id differs completely.
+	nameMatch := ToolProgress{ToolUseID: "unrelated_hb_9", ToolName: "Skill", ElapsedSeconds: 270, Heartbeat: true}
+	if ok := ApplyToolProgress(steps, nameMatch); !ok || len(steps) != 1 || steps[0].ElapsedSeconds != 270 {
+		t.Fatalf("expected tool_name fallback match in place, ok=%v steps=%+v", ok, steps)
+	}
+
+	// 4. tool_progress with no matching step in an empty slice must NOT append.
+	var emptySteps []Step
+	if ok := ApplyToolProgress(emptySteps, ToolProgress{ToolUseID: "call_orphan-heartbeat-1", ToolName: "Skill", ElapsedSeconds: 30, Heartbeat: true}); ok || len(emptySteps) != 0 {
+		t.Fatalf("tool_progress must never append to empty steps: ok=%v len=%d", ok, len(emptySteps))
+	}
+
+	// 5. Any unrecognized JSON object with a "type" field from Claude/Codex/Gemini must NEVER leak into TextDelta.
 	for _, kind := range []string{"claude", "claude-deepseek", "codex", "gemini"} {
 		sp := NewStreamParser(kind)
 		unknown := sp.ParseLine(`{"type":"rate_limit_event","retry_after_ms":1000,"heartbeat":true}`)
 		if unknown.TextDelta != "" {
 			t.Fatalf("kind=%s leaked unknown JSON event into TextDelta: %q", kind, unknown.TextDelta)
 		}
+	}
+}
+
+func TestMockLeadHelper(t *testing.T) {
+	if os.Getenv("COVE_MOCK_LEAD_HELPER") != "1" {
+		return
+	}
+	joined := strings.Join(os.Args, " ")
+	if strings.Contains(joined, "SLOW_USER_TURN") {
+		time.Sleep(1200 * time.Millisecond)
+		fmt.Println("LEAD_ACTIVE_TURN_FINISHED")
+		os.Exit(0)
+	}
+	if strings.Contains(joined, "[User Request]\n[worker_done]") {
+		fmt.Println("LEAD_AUTO_REPORT_SUMMARY_OK: worker finished cleanly.")
+		os.Exit(0)
+	}
+	fmt.Println("LEAD_DEFAULT_OK")
+	os.Exit(0)
+}
+
+func TestWorkerDoneAutoWakeupQueuesWhenLeadBusy(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	_ = os.MkdirAll(dataDir, 0o755)
+
+	st, err := store.Open(filepath.Join(tmp, "cove.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	testBin, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.LeadStrictOrchestration = true
+	cfg.LeadAutoReport = true
+	cfg.Adapters["mock-lead"] = config.AdapterConfig{
+		ID:           "mock-lead",
+		Name:         "Mock Lead Agent",
+		Kind:         "custom",
+		Command:      testBin,
+		DefaultArgs:  []string{"-test.run=^TestMockLeadHelper$", "--"},
+		Models:       []string{"mock-1"},
+		DefaultModel: "mock-1",
+		Env:          map[string]string{"COVE_MOCK_LEAD_HELPER": "1"},
+	}
+
+	workerDir := filepath.Join(tmp, "wt_worker")
+	_ = os.MkdirAll(workerDir, 0o755)
+	repo := store.Repo{ID: "repo_wake", Name: "wake-demo", RootPath: tmp, DefaultBranch: "main"}
+	if err := st.CreateRepo(ctx, repo); err != nil {
+		t.Fatalf("CreateRepo: %v", err)
+	}
+	leadWt := store.Worktree{ID: "wt_lead_wake", RepoID: repo.ID, Name: "主控 Agent", Branch: "main", Path: tmp, IsLead: true}
+	workerWt := store.Worktree{ID: "wt_worker_wake", RepoID: repo.ID, Name: "fix-bug", Branch: "cove/fix-bug", Path: workerDir}
+	if err := st.CreateWorktree(ctx, leadWt); err != nil {
+		t.Fatalf("CreateWorktree lead: %v", err)
+	}
+	if err := st.CreateWorktree(ctx, workerWt); err != nil {
+		t.Fatalf("CreateWorktree worker: %v", err)
+	}
+
+	leadSess := store.Session{
+		ID:         "sess_lead_wake",
+		WorktreeID: leadWt.ID,
+		AdapterID:  "mock-lead",
+		Title:      "主控 Agent",
+		Status:     "idle",
+		Mode:       "chat",
+		Model:      "mock-1",
+		Role:       "lead",
+		LogPath:    filepath.Join(tmp, "lead_wake.log"),
+	}
+	workerSess := store.Session{
+		ID:              "sess_worker_wake",
+		WorktreeID:      workerWt.ID,
+		AdapterID:       "shell",
+		Title:           "fix-bug",
+		Status:          "idle",
+		Mode:            "chat",
+		Role:            "worker",
+		ParentSessionID: leadSess.ID,
+		LogPath:         filepath.Join(tmp, "worker_wake.log"),
+	}
+	if err := st.CreateSession(ctx, leadSess); err != nil {
+		t.Fatalf("CreateSession lead: %v", err)
+	}
+	if err := st.CreateSession(ctx, workerSess); err != nil {
+		t.Fatalf("CreateSession worker: %v", err)
+	}
+
+	var (
+		mu             sync.Mutex
+		leadDoneOrder  []string
+		leadRunningCh  = make(chan struct{})
+		twoLeadDoneCh  = make(chan struct{})
+		workerEventCh  = make(chan struct{})
+	)
+
+	runner := NewRunner(st, func(ev string, payload any) {
+		mu.Lock()
+		defer mu.Unlock()
+		m, _ := payload.(map[string]any)
+		switch ev {
+		case "session.status":
+			if m != nil && m["sessionId"] == leadSess.ID && m["status"] == "running" {
+				select {
+				case <-leadRunningCh:
+				default:
+					close(leadRunningCh)
+				}
+			}
+		case "worker.completed":
+			if m != nil && m["sessionId"] == workerSess.ID {
+				select {
+				case <-workerEventCh:
+				default:
+					close(workerEventCh)
+				}
+			}
+		case "chat.done":
+			if m != nil && m["sessionId"] == leadSess.ID {
+				if msg, ok := m["message"].(store.Message); ok {
+					leadDoneOrder = append(leadDoneOrder, msg.Content)
+				}
+				if len(leadDoneOrder) >= 2 {
+					select {
+					case <-twoLeadDoneCh:
+					default:
+						close(twoLeadDoneCh)
+					}
+				}
+			}
+		}
+	})
+	defer runner.CloseAll()
+	runner.SetDataDir(dataDir)
+	runner.SetConfigProvider(func() config.Config { return cfg })
+	runner.SetDiffStatsProvider(func(_ context.Context, _ string) (int, int, int) {
+		return 3, 25, 4
+	})
+
+	// 1. Start a slow user turn on Lead.
+	if _, err := runner.SendTurn(ctx, leadSess, leadWt, cfg.Adapters["mock-lead"], SendOptions{
+		Prompt: "SLOW_USER_TURN",
+	}); err != nil {
+		t.Fatalf("SendTurn slow lead: %v", err)
+	}
+	select {
+	case <-leadRunningCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for Lead to enter running state")
+	}
+
+	// 2. While Lead is busy, start a fast sub-worker that finishes BEFORE Lead's active turn finishes.
+	if _, err := runner.SendTurn(ctx, workerSess, workerWt, cfg.Adapters["shell"], SendOptions{
+		Prompt: "Write-Output 'FAST_WORKER_DONE_PAYLOAD'",
+	}); err != nil {
+		t.Fatalf("SendTurn fast worker: %v", err)
+	}
+
+	// worker.completed must fire immediately while Lead is still running or right away.
+	select {
+	case <-workerEventCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for worker.completed event")
+	}
+
+	// 3. Wait for both Lead turns (active user turn + queued worker_done wakeup turn) to complete.
+	select {
+	case <-twoLeadDoneCh:
+	case <-time.After(20 * time.Second):
+		mu.Lock()
+		got := append([]string(nil), leadDoneOrder...)
+		mu.Unlock()
+		t.Fatalf("timed out waiting for queued Lead wakeup turn; completed Lead turns so far: %+v", got)
+	}
+
+	mu.Lock()
+	order := append([]string(nil), leadDoneOrder...)
+	mu.Unlock()
+	if len(order) != 2 {
+		t.Fatalf("expected 2 Lead turns, got %d: %+v", len(order), order)
+	}
+	if !strings.Contains(order[0], "LEAD_ACTIVE_TURN_FINISHED") {
+		t.Fatalf("expected active Lead turn to finish uninterrupted first, got %q", order[0])
+	}
+	if strings.Contains(order[0], "Stopped by user") {
+		t.Fatalf("active Lead turn must NEVER be cancelled/interrupted: %q", order[0])
+	}
+	if !strings.Contains(order[1], "LEAD_AUTO_REPORT_SUMMARY_OK") {
+		t.Fatalf("expected second Lead turn to be automatic worker_done summary, got %q", order[1])
+	}
+
+	// 4. Verify persisted messages on Lead: the wakeup trigger MUST be role="system" (NOT "user").
+	leadMsgs, err := st.ListMessages(ctx, leadSess.ID)
+	if err != nil {
+		t.Fatalf("ListMessages lead: %v", err)
+	}
+	var sysCount, userCount int
+	for _, m := range leadMsgs {
+		if m.Role == "user" {
+			userCount++
+			if strings.Contains(m.Content, "[worker_done]") {
+				t.Fatalf("worker_done trigger must NOT be stored as a user bubble: %+v", m)
+			}
+		}
+		if m.Role == "system" && m.Model == "worker-done" {
+			sysCount++
+			if !strings.Contains(m.Content, "fix-bug") || !strings.Contains(m.Content, "cove/fix-bug") {
+				t.Fatalf("unexpected system worker-done content: %q", m.Content)
+			}
+			var acts []Action
+			if err := json.Unmarshal([]byte(m.ActionsJSON), &acts); err != nil || len(acts) != 1 || acts[0].Kind != "open_worker" {
+				t.Fatalf("expected open_worker action on system message, got %s", m.ActionsJSON)
+			}
+		}
+	}
+	if userCount != 1 {
+		t.Fatalf("expected exactly 1 real user message, got %d (msgs=%+v)", userCount, leadMsgs)
+	}
+	if sysCount != 1 {
+		t.Fatalf("expected exactly 1 system worker-done pill message, got %d (msgs=%+v)", sysCount, leadMsgs)
+	}
+}
+
+func TestRunnerToolProgressHeartbeatDedup(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "cove.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	// Mock claude stream-json emitter: 1 tool_use + 8 heartbeats + tool_result + text + result.
+	scriptPath := filepath.Join(tmp, "mock-claude-hb.ps1")
+	scriptBody := `Write-Output '{"type":"system","subtype":"init","session_id":"cli-hb-1"}'
+Write-Output '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"call_hb99","name":"Skill","input":{"skill":"code-review"}}]}}'
+for ($i = 1; $i -le 8; $i++) {
+    $sec = $i * 30
+    Write-Output ('{"type":"tool_progress","tool_use_id":"call_hb99-heartbeat-' + $i + '","parent_tool_use_id":"call_hb99","tool_name":"Skill","elapsed_time_seconds":' + $sec + ',"heartbeat":true}')
+}
+Write-Output '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"call_hb99","content":"review complete","is_error":false}]}}'
+Write-Output '{"type":"assistant","message":{"content":[{"type":"text","text":"Code review finished cleanly."}]}}'
+Write-Output '{"type":"result","session_id":"cli-hb-1"}'
+`
+	if err := os.WriteFile(scriptPath, []byte(scriptBody), 0o644); err != nil {
+		t.Fatalf("write mock script: %v", err)
+	}
+
+	shellExe, ok := adapter.ResolveCommand(config.DefaultAdapters()["shell"])
+	if !ok {
+		t.Fatal("powershell not found")
+	}
+
+	hbCmd := filepath.Join(tmp, "mock-claude-hb.cmd")
+	hbCmdBody := fmt.Sprintf("@echo off\r\n\"%s\" -NoLogo -NoProfile -ExecutionPolicy Bypass -File \"%s\"\r\n", shellExe, scriptPath)
+	if err := os.WriteFile(hbCmd, []byte(hbCmdBody), 0o755); err != nil {
+		t.Fatalf("write mock-claude-hb.cmd: %v", err)
+	}
+
+	ad := config.AdapterConfig{
+		ID:          "claude-mock",
+		Name:        "Claude Mock",
+		Kind:        "claude",
+		Command:     hbCmd,
+		DefaultArgs: []string{},
+		Env:         map[string]string{},
+	}
+
+	repo := store.Repo{ID: "repo_hb", Name: "hb-demo", RootPath: tmp, DefaultBranch: "main"}
+	_ = st.CreateRepo(ctx, repo)
+	wt := store.Worktree{ID: "wt_hb", RepoID: repo.ID, Name: "hb", Branch: "main", Path: tmp}
+	_ = st.CreateWorktree(ctx, wt)
+	sess := store.Session{
+		ID:         "sess_hb",
+		WorktreeID: wt.ID,
+		AdapterID:  ad.ID,
+		Title:      "HB Test",
+		Status:     "idle",
+		Mode:       "chat",
+		LogPath:    filepath.Join(tmp, "hb.log"),
+	}
+	_ = st.CreateSession(ctx, sess)
+
+	var (
+		mu            sync.Mutex
+		maxStepCount  int
+		progressCount int
+		doneCh        = make(chan struct{})
+	)
+	runner := NewRunner(st, func(ev string, payload any) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch ev {
+		case "chat.step":
+			if m, ok := payload.(map[string]any); ok {
+				if sl, ok := m["steps"].([]Step); ok && len(sl) > maxStepCount {
+					maxStepCount = len(sl)
+				}
+			}
+		case "chat.progress":
+			progressCount++
+		case "chat.done", "chat.error":
+			select {
+			case <-doneCh:
+			default:
+				close(doneCh)
+			}
+		}
+	})
+	defer runner.CloseAll()
+
+	if _, err := runner.SendTurn(ctx, sess, wt, ad, SendOptions{Prompt: "run review"}); err != nil {
+		t.Fatalf("SendTurn: %v", err)
+	}
+	select {
+	case <-doneCh:
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for heartbeat test turn")
+	}
+
+	mu.Lock()
+	gotMaxSteps := maxStepCount
+	gotProgress := progressCount
+	mu.Unlock()
+
+	if gotMaxSteps != 1 {
+		t.Fatalf("expected max step count to stay 1 across 8 heartbeats, got %d", gotMaxSteps)
+	}
+	if gotProgress != 8 {
+		t.Fatalf("expected 8 chat.progress events, got %d", gotProgress)
+	}
+
+	msgs, err := st.ListMessages(ctx, sess.ID)
+	if err != nil || len(msgs) < 2 {
+		t.Fatalf("ListMessages: %+v err=%v", msgs, err)
+	}
+	var persistedSteps []Step
+	if err := json.Unmarshal([]byte(msgs[1].StepsJSON), &persistedSteps); err != nil {
+		t.Fatalf("unmarshal stepsJson: %v (%s)", err, msgs[1].StepsJSON)
+	}
+	if len(persistedSteps) != 1 {
+		t.Fatalf("expected exactly 1 persisted step, got %d: %+v", len(persistedSteps), persistedSteps)
+	}
+	if persistedSteps[0].ID != "call_hb99" || persistedSteps[0].Status != "done" || persistedSteps[0].ElapsedSeconds != 240 {
+		t.Fatalf("unexpected persisted step: %+v", persistedSteps[0])
 	}
 }
