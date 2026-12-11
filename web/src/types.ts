@@ -4,6 +4,15 @@ export type FontPreset = 'modern' | 'clean' | 'serif' | 'system';
 export type AccentPreset = 'indigo' | 'teal' | 'clay';
 export type PermissionMode = 'plan' | 'default' | 'acceptEdits' | 'bypassPermissions';
 export type EffortLevel = 'low' | 'medium' | 'high';
+export type EditorId = 'idea' | 'vscode' | 'explorer';
+
+export interface ExternalEditor {
+  id: EditorId;
+  name: string;
+  available: boolean;
+  path?: string;
+  source?: string;
+}
 
 export interface AdapterConfig {
   id: string;
@@ -63,6 +72,7 @@ export interface CoveConfig {
   notifySound?: boolean;
   notifyWorkerDone?: boolean;
   responseLanguage?: 'zh-CN' | 'auto' | 'en';
+  defaultEditor?: EditorId;
   workerModelStrategy?: 'inherit' | 'fixed' | 'smart';
   workerDefaultAdapterId?: string;
   workerDefaultModel?: string;

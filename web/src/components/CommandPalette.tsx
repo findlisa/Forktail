@@ -9,7 +9,8 @@ import {
   Settings,
   Sun,
 } from 'lucide-react';
-import type { Repo, ThemeMode, Worktree } from '../types';
+import type { EditorId, ExternalEditor, Repo, ThemeMode, Worktree } from '../types';
+import { EditorLogo, editorActionLabel } from './OpenInEditorButton';
 
 interface CommandItem {
   id: string;
@@ -26,12 +27,16 @@ interface CommandPaletteProps {
   theme: ThemeMode;
   diffOpen: boolean;
   leadDisplayName?: string;
+  editorOptions: ExternalEditor[];
+  activeWorktreePath?: string;
   onOpenNewTask: () => void;
   onSelectWorktree: (wtId: string) => void;
   onSelectLead: (repo: Repo) => void;
   onToggleDiff: () => void;
   onToggleTheme: () => void;
   onOpenSettings: () => void;
+  onOpenInEditor: (editorId: EditorId) => void;
+  onManageEditors: () => void;
   onClose: () => void;
 }
 
@@ -41,12 +46,16 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   theme,
   diffOpen,
   leadDisplayName = 'Lead',
+  editorOptions,
+  activeWorktreePath,
   onOpenNewTask,
   onSelectWorktree,
   onSelectLead,
   onToggleDiff,
   onToggleTheme,
   onOpenSettings,
+  onOpenInEditor,
+  onManageEditors,
   onClose,
 }) => {
   const [query, setQuery] = useState('');
@@ -116,10 +125,35 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       });
     }
 
+    if (activeWorktreePath) {
+      for (const ed of editorOptions) {
+        list.push({
+          id: `editor-${ed.id}`,
+          label: `${editorActionLabel(ed.id)}当前目录`,
+          subtitle: `${activeWorktreePath}${ed.available ? '' : ' · 未检测到启动器'}`,
+          group: '编辑器',
+          icon: <EditorLogo id={ed.id} size={14} />,
+          action: () => onOpenInEditor(ed.id),
+        });
+      }
+      list.push({
+        id: 'editor-manage',
+        label: '管理外部编辑器',
+        subtitle: '默认编辑器与本地启动器检测',
+        group: '编辑器',
+        icon: <Settings size={14} />,
+        action: onManageEditors,
+      });
+    }
+
     return list;
   }, [
+    activeWorktreePath,
     diffOpen,
+    editorOptions,
     leadDisplayName,
+    onManageEditors,
+    onOpenInEditor,
     onOpenNewTask,
     onOpenSettings,
     onSelectLead,

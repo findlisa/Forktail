@@ -19,7 +19,7 @@ type AdapterConfig struct {
 	Kind         string            `json:"kind"` // trae | claude | claude-deepseek | codex | gemini | codebuddy | shell | custom
 	Command      string            `json:"command"`
 	DefaultArgs  []string          `json:"defaultArgs"`
-	Models       []string          `json:"models"` // optional user-added extra models; real list is discovered at runtime
+	Models       []string          `json:"models"`                 // optional user-added extra models; real list is discovered at runtime
 	DefaultModel string            `json:"defaultModel,omitempty"` // empty = let the CLI use its own configured default
 	Env          map[string]string `json:"env"`
 	Builtin      bool              `json:"builtin,omitempty"`
@@ -27,14 +27,14 @@ type AdapterConfig struct {
 
 // Config is persisted in <dataDir>/config.json.
 type Config struct {
-	Port                    int                      `json:"port"`
-	AutoOpenBrowser         bool                     `json:"autoOpenBrowser"`
-	GitPath                 string                   `json:"gitPath"`
-	WorkspacesDir           string                   `json:"workspacesDir"`
-	DefaultViewMode         string                   `json:"defaultViewMode"`       // chat | terminal
-	DefaultPermissionMode   string                   `json:"defaultPermissionMode"` // plan | default | acceptEdits | bypassPermissions
-	LeadStrictOrchestration bool                     `json:"leadStrictOrchestration"`
-	LeadAutoReport          bool                     `json:"leadAutoReport"`
+	Port                        int                      `json:"port"`
+	AutoOpenBrowser             bool                     `json:"autoOpenBrowser"`
+	GitPath                     string                   `json:"gitPath"`
+	WorkspacesDir               string                   `json:"workspacesDir"`
+	DefaultViewMode             string                   `json:"defaultViewMode"`       // chat | terminal
+	DefaultPermissionMode       string                   `json:"defaultPermissionMode"` // plan | default | acceptEdits | bypassPermissions
+	LeadStrictOrchestration     bool                     `json:"leadStrictOrchestration"`
+	LeadAutoReport              bool                     `json:"leadAutoReport"`
 	ResponseLanguage            string                   `json:"responseLanguage"`            // zh-CN | auto | en
 	WorkerModelStrategy         string                   `json:"workerModelStrategy"`         // inherit | fixed | smart
 	WorkerDefaultAdapterID      string                   `json:"workerDefaultAdapterId"`      // used when workerModelStrategy == "fixed" (empty = inherit Lead)
@@ -43,18 +43,19 @@ type Config struct {
 	WorkerDefaultContextWindow  int                      `json:"workerDefaultContextWindow"`  // 0 = inherit Lead, -1 = CLI auto, >0 = explicit window tokens
 	WorkerDefaultPermissionMode string                   `json:"workerDefaultPermissionMode"` // "" (inherit Lead) | plan | default | acceptEdits | bypassPermissions
 	DisabledSkills              []string                 `json:"disabledSkills"`              // skill IDs explicitly disabled by user
-	OnboardingCompleted     bool                     `json:"onboardingCompleted"`    // whether first-run storage directory setup completed
-	LeadDisplayName         string                   `json:"leadDisplayName"`
-	LeadAvatar              string                   `json:"leadAvatar"`
-	UserAvatar              string                   `json:"userAvatar"`
-	WorkerAvatar            string                   `json:"workerAvatar"`
-	FontPreset              string                   `json:"fontPreset"`   // modern | clean | serif | system
-	AccentPreset            string                   `json:"accentPreset"` // indigo | teal | clay
-	NotifyDesktop           bool                     `json:"notifyDesktop"`
-	NotifySound             bool                     `json:"notifySound"`
-	NotifyWorkerDone        bool                     `json:"notifyWorkerDone"`
-	Theme                   string                   `json:"theme"` // light | dark
-	Adapters                map[string]AdapterConfig `json:"adapters"`
+	OnboardingCompleted         bool                     `json:"onboardingCompleted"`         // whether first-run storage directory setup completed
+	LeadDisplayName             string                   `json:"leadDisplayName"`
+	LeadAvatar                  string                   `json:"leadAvatar"`
+	UserAvatar                  string                   `json:"userAvatar"`
+	WorkerAvatar                string                   `json:"workerAvatar"`
+	FontPreset                  string                   `json:"fontPreset"`   // modern | clean | serif | system
+	AccentPreset                string                   `json:"accentPreset"` // indigo | teal | clay
+	NotifyDesktop               bool                     `json:"notifyDesktop"`
+	NotifySound                 bool                     `json:"notifySound"`
+	NotifyWorkerDone            bool                     `json:"notifyWorkerDone"`
+	Theme                       string                   `json:"theme"`         // light | dark
+	DefaultEditor               string                   `json:"defaultEditor"` // idea | vscode | explorer
+	Adapters                    map[string]AdapterConfig `json:"adapters"`
 }
 
 // BuiltinOrder defines the preferred display order of built-in adapters.
@@ -225,6 +226,7 @@ func DefaultConfig() Config {
 		NotifySound:             false,
 		NotifyWorkerDone:        false,
 		Theme:                   "light",
+		DefaultEditor:           "idea",
 		Adapters:                DefaultAdapters(),
 	}
 }
@@ -400,6 +402,12 @@ func normalizeConfig(in Config) Config {
 		in.ResponseLanguage = strings.TrimSpace(in.ResponseLanguage)
 	default:
 		in.ResponseLanguage = def.ResponseLanguage
+	}
+	switch strings.ToLower(strings.TrimSpace(in.DefaultEditor)) {
+	case "idea", "vscode", "explorer":
+		in.DefaultEditor = strings.ToLower(strings.TrimSpace(in.DefaultEditor))
+	default:
+		in.DefaultEditor = def.DefaultEditor
 	}
 	switch strings.ToLower(strings.TrimSpace(in.WorkerModelStrategy)) {
 	case "inherit", "fixed", "smart":

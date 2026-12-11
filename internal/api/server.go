@@ -143,6 +143,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/fs/list", s.requireAuth(s.handleListFS))
 	s.mux.HandleFunc("POST /api/fs/pick-folder", s.requireAuth(s.handlePickFolder))
 
+	// External editors (open registered repo/worktree directories)
+	s.mux.HandleFunc("GET /api/editors", s.requireAuth(s.handleListEditors))
+	s.mux.HandleFunc("POST /api/editors/open", s.requireAuth(s.handleOpenEditor))
+
 	// Worktrees
 	s.mux.HandleFunc("GET /api/worktrees", s.requireAuth(s.handleListWorktrees))
 	s.mux.HandleFunc("POST /api/worktrees", s.requireAuth(s.handleCreateWorktree))

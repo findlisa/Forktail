@@ -3,6 +3,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Code,
   Copy,
   Eye,
   EyeOff,
@@ -25,17 +26,23 @@ import type {
   AdapterStatus,
   ConfigResponse,
   CoveConfig,
+  EditorId,
   EffortLevel,
+  ExternalEditor,
   FontPreset,
   PermissionMode,
   ThemeMode,
 } from '../types';
 import { SkillsSettingsPanel } from './SkillsSettingsPanel';
+import { EditorLogo } from './OpenInEditorButton';
 import { playGentleChime } from '../sound';
 
 interface SettingsModalProps {
   configRes: ConfigResponse;
   adapters: AdapterStatus[];
+  editors: ExternalEditor[];
+  onRefreshEditors: () => Promise<unknown>;
+  initialSection?: SettingsSection;
   onSaveConfig: (next: CoveConfig) => Promise<void>;
   onRelocateDataDir?: (nextDir: string) => Promise<void>;
   onReloadConfig?: () => Promise<void>;
@@ -47,7 +54,8 @@ interface SettingsModalProps {
   onClose: () => void;
 }
 
-type SectionId = 'general' | 'orchestration' | 'adapters' | 'skills' | 'system';
+export type SettingsSection = 'general' | 'orchestration' | 'adapters' | 'skills' | 'editors' | 'system';
+type SectionId = SettingsSection;
 
 interface EnvRow {
   key: string;
@@ -247,6 +255,13 @@ const NAV_ITEMS: {
     Icon: Sparkles,
   },
   {
+    id: 'editors',
+    label: '外部编辑器',
+    title: '外部编辑器',
+    subtitle: '默认 IDE 与本地启动器检测',
+    Icon: Code,
+  },
+  {
     id: 'system',
     label: '存储与系统',
     title: '存储与系统',
@@ -258,6 +273,9 @@ const NAV_ITEMS: {
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   configRes,
   adapters,
+  editors,
+  onRefreshEditors,
+  initialSection,
   onSaveConfig,
   onRelocateDataDir,
   onReloadConfig,
@@ -267,7 +285,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onRefreshAdapterModels,
   onClose,
 }) => {
-  const [section, setSection] = useState<SectionId>('general');
+  const [section, setSection] = useState<SectionId>(initialSection || 'general');
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [copiedPathKey, setCopiedPathKey] = useState<string | null>(null);
@@ -288,6 +306,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [responseLanguage, setResponseLanguage] = useState<'zh-CN' | 'auto' | 'en'>(
     cfg.responseLanguage || 'zh-CN',
   );
+  const [defaultEditor, setDefaultEditor] = useState<EditorId>((cfg.defaultEditor as EditorId) || 'idea');
   const [workerModelStrategy, setWorkerModelStrategy] = useState<'inherit' | 'fixed' | 'smart'>(
     cfg.workerModelStrategy || 'inherit',
   );
@@ -311,6 +330,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [port, setPort] = useState(String(cfg.port ?? 0));
 
   const [refreshingWorkerModels, setRefreshingWorkerModels] = useState(false);
+  const [refreshingEditors, setRefreshingEditors] = useState(false);
   const [relocatingDir, setRelocatingDir] = useState(false);
   const [sysAdvOpen, setSysAdvOpen] = useState(false);
   const [notifPerm, setNotifPerm] = useState<string>(() =>
@@ -327,6 +347,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const readyAdapters = useMemo(() => sortedAdapters.filter((a) => a.available), [sortedAdapters]);
   const inactiveAdapters = useMemo(() => sortedAdapters.filter((a) => !a.available), [sortedAdapters]);
+  const readyEditorCount = useMemo(
+    () => editors.filter((ed) => ed.id !== 'explorer' && ed.available).length,
+    [editors],
+  );
   const [showInactiveCLIs, setShowInactiveCLIs] = useState(false);
   const [addCliMenuOpen, setAddCliMenuOpen] = useState(false);
   const addCliMenuRef = useRef<HTMLDivElement>(null);
@@ -375,6 +399,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setNotice(msg);
     if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
     noticeTimerRef.current = window.setTimeout(() => setNotice(null), 2200);
+  };
+
+  const handleRefreshEditors = async () => {
+    setRefreshingEditors(true);
+    try {
+      await onRefreshEditors();
+      flashNotice('编辑器检测已刷新');
+    } catch (err: any) {
+      flashNotice(`检测失败: ${err?.message || '未知错误'}`);
+    } finally {
+      setRefreshingEditors(false);
+    }
   };
 
   useEffect(() => {
@@ -436,6 +472,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       leadStrictOrchestration,
       leadAutoReport,
       responseLanguage,
+      defaultEditor,
       workerModelStrategy,
       workerDefaultAdapterId: workerDefaultAdapterId.trim(),
       workerDefaultModel: workerDefaultModel.trim(),
@@ -2116,7 +2153,148 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               />
             )}
 
-            {/* ==================== TAB 5: 存储与系统 ==================== */}
+            {/* ==================== TAB 5: 外部编辑器 ==================== */}
+            {section === 'editors' && (
+              <div className="space-y-5 max-w-[620px]">
+                <div>
+                  <div className="text-[11.5px] font-semibold mb-2" style={{ color: 'var(--text-muted)' }}>
+                    默认编辑器
+                  </div>
+                  <div
+                    className="rounded-[12px] overflow-hidden"
+                    style={{ background: 'var(--bg-surface)', boxShadow: 'inset 0 0 0 1px var(--border)' }}
+                  >
+                    {editors.map((ed, idx) => {
+                      const active = defaultEditor === ed.id;
+                      return (
+                        <button
+                          key={ed.id}
+                          type="button"
+                          onClick={() => {
+                            setDefaultEditor(ed.id);
+                            void persistPatch({ defaultEditor: ed.id }, `默认编辑器：${ed.name}`);
+                          }}
+                          className="w-full min-h-[50px] px-3 py-2 flex items-center gap-2.5 cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+                          style={{
+                            borderTop: idx > 0 ? '1px solid var(--border-subtle)' : 'none',
+                          }}
+                        >
+                          <EditorLogo id={ed.id} size={20} />
+                          <div className="flex-1 min-w-0 text-left">
+                            <div
+                              className="flex items-center gap-1.5 text-[12.5px] font-semibold"
+                              style={{ color: 'var(--text-primary)' }}
+                            >
+                              <span className="truncate">{ed.name}</span>
+                              {ed.id === 'explorer' ? (
+                                <span
+                                  className="text-[9px] font-semibold leading-none px-1 py-0.5 rounded shrink-0"
+                                  style={{ background: 'var(--bg-hover)', color: 'var(--text-muted)' }}
+                                >
+                                  系统内置
+                                </span>
+                              ) : ed.available ? (
+                                <span
+                                  className="text-[9px] font-semibold leading-none px-1 py-0.5 rounded shrink-0"
+                                  style={{ background: 'var(--status-ok-bg)', color: 'var(--status-ok)' }}
+                                >
+                                  已检测
+                                </span>
+                              ) : (
+                                <span
+                                  className="text-[9px] font-semibold leading-none px-1 py-0.5 rounded shrink-0"
+                                  style={{ background: 'var(--status-warn-bg)', color: 'var(--status-warn)' }}
+                                >
+                                  未检测
+                                </span>
+                              )}
+                            </div>
+                            <div
+                              className="mt-0.5 font-mono text-[10.5px] truncate"
+                              style={{ color: 'var(--text-muted)' }}
+                              title={ed.path || ed.name}
+                            >
+                              {ed.id === 'explorer'
+                                ? '打开系统文件管理器'
+                                : ed.path || '未找到启动器，请安装后重新检测'}
+                            </div>
+                          </div>
+                          <span
+                            className="w-4 h-4 rounded-full shrink-0 grid place-items-center"
+                            style={{
+                              background: active ? 'var(--accent)' : 'transparent',
+                              boxShadow: active ? 'none' : 'inset 0 0 0 1.5px var(--border-strong)',
+                              color: '#fff',
+                            }}
+                          >
+                            {active && <Check size={9.5} strokeWidth={2.6} />}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {defaultEditor !== 'explorer' &&
+                    !editors.find((ed) => ed.id === defaultEditor)?.available && (
+                      <div className="mt-1.5 text-[10.5px] leading-relaxed" style={{ color: 'var(--status-warn)' }}>
+                        当前默认编辑器未检测到启动器，顶部按钮会暂时回退到可用的编辑器。
+                      </div>
+                    )}
+                </div>
+
+                <div>
+                  <div className="text-[11.5px] font-semibold mb-2" style={{ color: 'var(--text-muted)' }}>
+                    启动器检测
+                  </div>
+                  <div
+                    className="rounded-[12px] px-3 py-2.5 flex items-center gap-2.5"
+                    style={{ background: 'var(--bg-surface)', boxShadow: 'inset 0 0 0 1px var(--border)' }}
+                  >
+                    <span
+                      className="w-[7px] h-[7px] rounded-full shrink-0"
+                      style={{
+                        background:
+                          readyEditorCount > 0 ? 'var(--status-ok-dot)' : 'var(--status-warn-dot)',
+                        boxShadow:
+                          readyEditorCount > 0
+                            ? '0 0 0 3px var(--status-ok-bg)'
+                            : '0 0 0 3px var(--status-warn-bg)',
+                      }}
+                    />
+                    <div className="flex-1 min-w-0">
+                      <div className="text-[12px] font-medium" style={{ color: 'var(--text-primary)' }}>
+                        {readyEditorCount > 0
+                          ? `已检测到 ${readyEditorCount} 个可用编辑器`
+                          : '尚未检测到可用 IDE'}
+                      </div>
+                      <div className="text-[10.5px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                        PATH · JetBrains Toolbox · Program Files
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={refreshingEditors}
+                      onClick={handleRefreshEditors}
+                      className="h-6 px-2 rounded-[6px] inline-flex items-center gap-1 text-[11px] font-medium cursor-pointer hover:bg-[var(--bg-hover)] disabled:opacity-50 shrink-0"
+                      style={{
+                        background: 'var(--bg-elevated)',
+                        boxShadow: 'inset 0 0 0 1px var(--border)',
+                        color: 'var(--text-secondary)',
+                      }}
+                    >
+                      <RefreshCw size={11.5} className={refreshingEditors ? 'animate-spin' : ''} />
+                      <span>重新检测</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5 text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                  <Shield size={12} />
+                  <span>默认编辑器仅保存在本机 config.json，不会上传。</span>
+                </div>
+              </div>
+            )}
+
+            {/* ==================== TAB 6: 存储与系统 ==================== */}
             {section === 'system' && (
               <div className="space-y-5 max-w-[620px]">
                 {/* Group 1: 便携存储 */}

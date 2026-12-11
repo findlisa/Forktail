@@ -25,7 +25,9 @@ import type {
   ChatMessage,
   ConfigResponse,
   CoveConfig,
+  EditorId,
   EffortLevel,
+  ExternalEditor,
   FileChange,
   FontPreset,
   LiveProgress,
@@ -52,12 +54,20 @@ import { NewTaskHome, type LaunchTaskPayload } from './components/NewTaskHome';
 import { DEFAULT_CONTEXT_WINDOW } from './components/ModelPickerPopover';
 import { ConfirmModal, type ConfirmDialogState } from './components/ConfirmModal';
 import { NotificationBell } from './components/NotificationBell';
-import { SettingsModal } from './components/SettingsModal';
+import { SettingsModal, type SettingsSection } from './components/SettingsModal';
+import { OpenInEditorButton, editorActionLabel } from './components/OpenInEditorButton';
 import { FirstRunModal } from './components/FirstRunModal';
 import { LeadMemoryModal } from './components/LeadMemoryModal';
 import { CommandPalette } from './components/CommandPalette';
 import { AddRepoModal, WorkspaceCleanupModal } from './components/RepoModals';
 import { playGentleChime } from './sound';
+
+interface OpenInEditorTarget {
+  repoId?: string;
+  worktreeId?: string;
+  label?: string;
+  remember?: boolean;
+}
 
 export const App: React.FC = () => {
   const [booting, setBooting] = useState(true);
@@ -107,9 +117,11 @@ export const App: React.FC = () => {
   const [changeCounts, setChangeCounts] = useState<Record<string, number>>({});
   const [leadWorkers, setLeadWorkers] = useState<WorkerSummary[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [editors, setEditors] = useState<ExternalEditor[]>([]);
 
   // Modals
   const [showSettings, setShowSettings] = useState(false);
+  const [settingsInitialSection, setSettingsInitialSection] = useState<SettingsSection>('general');
   const [showPalette, setShowPalette] = useState(false);
   const [showAddRepo, setShowAddRepo] = useState(false);
   const [cleanupRepo, setCleanupRepo] = useState<Repo | null>(null);
@@ -160,6 +172,11 @@ export const App: React.FC = () => {
   }, []);
   showToastRef.current = showToast;
 
+  const openSettings = useCallback((section: SettingsSection = 'general') => {
+    setSettingsInitialSection(section);
+    setShowSettings(true);
+  }, []);
+
   // Apply light/dark class, font preset, and accent preset on <html>
   useEffect(() => {
     const root = document.documentElement;
@@ -191,25 +208,28 @@ export const App: React.FC = () => {
   }, [unreadAttentionCount]);
 
   const loadAll = useCallback(async () => {
-    const [cfg, adList, repoList, wtList, sessList, notifList] = await Promise.all([
+    const [cfg, adList, repoList, wtList, sessList, notifList, editorList] = await Promise.all([
       api.getConfig(),
       api.listAdapters(),
       api.listRepos(),
       api.listWorktrees(),
       api.listSessions(),
       api.listNotifications().catch(() => [] as NotificationItem[]),
+      api.listEditors().catch(() => [] as ExternalEditor[]),
     ]);
     const safeAdapters = Array.isArray(adList) ? adList : [];
     const safeRepos = Array.isArray(repoList) ? repoList : [];
     const safeWts = Array.isArray(wtList) ? wtList : [];
     const safeSessions = Array.isArray(sessList) ? sessList : [];
     const safeNotifs = Array.isArray(notifList) ? notifList : [];
+    const safeEditors = Array.isArray(editorList) ? editorList : [];
     setConfigRes(cfg);
     setAdapters(safeAdapters);
     setRepos(safeRepos);
     setWorktrees(safeWts);
     setSessions(safeSessions);
     setNotifications(safeNotifs);
+    setEditors(safeEditors);
     setActiveWorktreeId((prev) => {
       if (prev && safeWts.some((w) => w.id === prev)) return prev;
       return safeWts[0]?.id ?? null;
@@ -271,6 +291,33 @@ export const App: React.FC = () => {
     () => (activeWorktree ? repos.find((r) => r.id === activeWorktree.repoId) ?? null : null),
     [repos, activeWorktree],
   );
+
+  // External editor options. The API reports IDEA/VS Code/Explorer; missing
+  // entries render as "未检测" and Explorer stays available as the fallback.
+  const editorOptions = useMemo<ExternalEditor[]>(() => {
+    const byId = new Map(editors.map((ed) => [ed.id, ed]));
+    return [
+      byId.get('idea') ?? { id: 'idea', name: 'IntelliJ IDEA', available: false },
+      byId.get('vscode') ?? { id: 'vscode', name: 'Visual Studio Code', available: false },
+      byId.get('explorer') ?? { id: 'explorer', name: '文件资源管理器', available: true },
+    ];
+  }, [editors]);
+
+  const configuredEditorId: EditorId = (configRes?.config.defaultEditor as EditorId) || 'idea';
+  const effectiveEditorId = useMemo<EditorId>(() => {
+    const available = new Set(editorOptions.filter((ed) => ed.available).map((ed) => ed.id));
+    if (available.has(configuredEditorId)) return configuredEditorId;
+    for (const id of ['idea', 'vscode', 'explorer'] as EditorId[]) {
+      if (available.has(id)) return id;
+    }
+    return 'explorer';
+  }, [editorOptions, configuredEditorId]);
+
+  const refreshEditors = useCallback(async () => {
+    const list = await api.listEditors();
+    setEditors(Array.isArray(list) ? list : []);
+    return list;
+  }, []);
 
   const worktreeSessions = useMemo(
     () => (activeWorktreeId ? sessions.filter((s) => s.worktreeId === activeWorktreeId) : []),
@@ -865,6 +912,35 @@ export const App: React.FC = () => {
     const nextTheme: ThemeMode = theme === 'light' ? 'dark' : 'light';
     saveConfig({ ...configRes.config, theme: nextTheme }).catch((err) => showToast(err.message));
   }, [configRes, saveConfig, showToast, theme]);
+
+  const openInEditor = useCallback(
+    async (editorId: EditorId, target: OpenInEditorTarget) => {
+      const ed = editorOptions.find((e) => e.id === editorId);
+      if (!ed) return;
+      if (!ed.available) {
+        showToast(`未检测到 ${ed.name} 启动器`, {
+          label: '打开设置',
+          onClick: () => openSettings('editors'),
+        });
+        return;
+      }
+      try {
+        const res = await api.openInEditor({
+          editorId,
+          repoId: target.repoId,
+          worktreeId: target.worktreeId,
+        });
+        const targetName = target.label || res.target;
+        showToast(`已在 ${ed.name} 中打开${targetName ? ` · ${targetName}` : ''}`);
+        if (target.remember !== false && configRes && configRes.config.defaultEditor !== editorId) {
+          saveConfig({ ...configRes.config, defaultEditor: editorId }).catch(() => {});
+        }
+      } catch (err: any) {
+        showToast(err?.message || `打开 ${ed.name} 失败`);
+      }
+    },
+    [configRes, editorOptions, openSettings, saveConfig, showToast],
+  );
 
   const pickDefaultAdapter = useCallback((): AdapterStatus | undefined => {
     const preferred = ['claude', 'codebuddy', 'opencode', 'trae', 'codex', 'gemini', 'shell'];
@@ -1710,7 +1786,19 @@ export const App: React.FC = () => {
             onSelectLead={handleSelectLead}
             onOpenAddRepo={() => setShowAddRepo(true)}
             onOpenCleanupRepo={(repo) => setCleanupRepo(repo)}
-            onOpenSettings={() => setShowSettings(true)}
+            onOpenSettings={() => openSettings()}
+            defaultEditorId={effectiveEditorId}
+            editorActionText={editorActionLabel(effectiveEditorId)}
+            onOpenRepoInEditor={(repo, editorId) =>
+              openInEditor(editorId || effectiveEditorId, {
+                repoId: repo.id,
+                label: repo.name,
+                remember: editorId ? false : true,
+              })
+            }
+            onOpenWorktreeInEditor={(wt) =>
+              openInEditor(effectiveEditorId, { worktreeId: wt.id, label: wt.name })
+            }
             onDeleteRepo={handleDeleteRepo}
             onDeleteWorktree={handleDeleteWorktree}
             onDeleteSession={handleDeleteSession}
@@ -1857,6 +1945,22 @@ export const App: React.FC = () => {
               </button>
             )}
 
+            {!newTaskOpen && activeWorktree && (
+              <OpenInEditorButton
+                editors={editorOptions}
+                defaultEditorId={effectiveEditorId}
+                targetPath={activeWorktree.path}
+                onOpen={(id) =>
+                  openInEditor(id, {
+                    worktreeId: activeWorktree.id,
+                    label: activeWorktree.isLead ? activeRepo?.name : activeWorktree.name,
+                    remember: true,
+                  })
+                }
+                onManage={() => openSettings('editors')}
+              />
+            )}
+
             <button
               type="button"
               onClick={() => setShowPalette(true)}
@@ -1898,7 +2002,7 @@ export const App: React.FC = () => {
             {!sidebarOpen && (
               <button
                 type="button"
-                onClick={() => setShowSettings(true)}
+                onClick={() => openSettings()}
                 className="cove-btn-ghost h-7 w-7 rounded-[7px] inline-flex items-center justify-center cursor-pointer"
                 style={{ color: 'var(--text-secondary)' }}
                 title="设置（外观 / 字体 / CLI / 通知）"
@@ -2314,6 +2418,9 @@ export const App: React.FC = () => {
         <SettingsModal
           configRes={configRes}
           adapters={adapters}
+          editors={editorOptions}
+          onRefreshEditors={refreshEditors}
+          initialSection={settingsInitialSection}
           onSaveConfig={saveConfig}
           onRelocateDataDir={handleRelocateDataDir}
           onReloadConfig={async () => {
@@ -2349,6 +2456,8 @@ export const App: React.FC = () => {
           theme={theme}
           diffOpen={diffOpen}
           leadDisplayName={leadDisplayName}
+          editorOptions={editorOptions}
+          activeWorktreePath={activeWorktree?.path}
           onOpenNewTask={() => openNewTaskHome()}
           onSelectWorktree={(id) => {
             setActiveWorktreeId(id);
@@ -2357,7 +2466,17 @@ export const App: React.FC = () => {
           onSelectLead={handleSelectLead}
           onToggleDiff={() => setDiffOpen((v) => !v)}
           onToggleTheme={toggleTheme}
-          onOpenSettings={() => setShowSettings(true)}
+          onOpenSettings={() => openSettings()}
+          onOpenInEditor={(id) =>
+            activeWorktree
+              ? openInEditor(id, {
+                  worktreeId: activeWorktree.id,
+                  label: activeWorktree.isLead ? activeRepo?.name : activeWorktree.name,
+                  remember: true,
+                })
+              : undefined
+          }
+          onManageEditors={() => openSettings('editors')}
           onClose={() => setShowPalette(false)}
         />
       )}

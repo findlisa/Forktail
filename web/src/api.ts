@@ -6,7 +6,9 @@ import type {
   ConfigResponse,
   CoveConfig,
   DiffResult,
+  EditorId,
   EffortLevel,
+  ExternalEditor,
   FileChange,
   FSListResult,
   HealthInfo,
@@ -127,6 +129,13 @@ export const api = {
     request<ConfigResponse>('/api/config', {
       method: 'PUT',
       body: JSON.stringify(cfg),
+    }),
+  listEditors: async () =>
+    (await request<{ editors?: ExternalEditor[] }>('/api/editors')).editors ?? [],
+  openInEditor: (payload: { editorId: EditorId; repoId?: string; worktreeId?: string }) =>
+    request<{ ok?: boolean; editorId?: EditorId; path?: string; target?: string }>('/api/editors/open', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
   setDataDir: (dataDir: string, markOnboarded = true) =>
     request<ConfigResponse & { relocated: boolean }>('/api/system/data-dir', {
