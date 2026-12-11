@@ -474,7 +474,14 @@ export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
               )}
 
               {isMarkdown && !showRaw ? (
-                <div className="max-w-[840px] mx-auto px-8 py-6">
+                <div
+                  className="max-w-[840px] mx-auto px-8 py-6"
+                  onClick={(e) => {
+                    // External links open in the docked browser panel behind this modal,
+                    // so close the preview to make the page visible.
+                    if ((e.target as HTMLElement).closest('a[href^="http"]')) onClose();
+                  }}
+                >
                   <MarkdownView content={file.content} />
                 </div>
               ) : (

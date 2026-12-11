@@ -8,6 +8,7 @@ import {
   Folder,
   FolderGit2,
   GitBranch,
+  Globe,
   ListChecks,
   Moon,
   PanelLeftOpen,
@@ -49,6 +50,8 @@ import { ChatPane } from './components/ChatPane';
 import { ChatComposer } from './components/ChatComposer';
 import { TaskChecklist } from './components/TaskChecklist';
 import { FilePreviewDrawer } from './components/FilePreviewDrawer';
+import { BrowserPanel } from './components/BrowserPanel';
+import { useAppBrowser } from './components/AppBrowser';
 import { DiffModal } from './components/DiffModal';
 import { NewTaskHome, type LaunchTaskPayload } from './components/NewTaskHome';
 import { DEFAULT_CONTEXT_WINDOW } from './components/ModelPickerPopover';
@@ -70,6 +73,7 @@ interface OpenInEditorTarget {
 }
 
 export const App: React.FC = () => {
+  const appBrowser = useAppBrowser();
   const [booting, setBooting] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
   const [tokenInput, setTokenInput] = useState('');
@@ -1977,6 +1981,19 @@ export const App: React.FC = () => {
               <span className="font-mono text-[10.5px] opacity-75">⌘K</span>
             </button>
 
+            <button
+              type="button"
+              onClick={() => appBrowser.toggle()}
+              className="cove-btn-ghost h-7 w-7 rounded-[7px] inline-flex items-center justify-center cursor-pointer"
+              style={{
+                color: appBrowser.isOpen ? 'var(--accent)' : 'var(--text-secondary)',
+                background: appBrowser.isOpen ? 'var(--accent-soft)' : undefined,
+              }}
+              title={appBrowser.isOpen ? '关闭内置浏览器' : '打开内置浏览器（对话中的链接会在此直接打开）'}
+            >
+              <Globe size={14.5} strokeWidth={1.8} />
+            </button>
+
             <NotificationBell
               notifications={notifications}
               notifyWorkerDone={notifyWorkerDone}
@@ -2353,6 +2370,21 @@ export const App: React.FC = () => {
           );
         })()}
       </div>
+
+      {/* Docked In-App Browser Panel (shrinks the workspace instead of overlaying it) */}
+      {appBrowser.isOpen && (
+        <BrowserPanel
+          url={appBrowser.currentUrl}
+          canGoBack={appBrowser.canGoBack}
+          canGoForward={appBrowser.canGoForward}
+          width={appBrowser.width}
+          onWidthChange={appBrowser.setWidth}
+          onNavigate={appBrowser.navigate}
+          onBack={appBrowser.back}
+          onForward={appBrowser.forward}
+          onClose={appBrowser.close}
+        />
+      )}
 
       {/* Spacious IDE-Style Git Diff Review Modal */}
       {diffOpen && (

@@ -334,6 +334,30 @@ pre,
   animation: cove-pop-in 0.14s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
+/* In-app browser panel */
+@keyframes cove-browser-panel-in {
+  from { opacity: 0; transform: translateX(18px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+.cove-browser-panel {
+  animation: cove-browser-panel-in 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes cove-browser-progress {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(420%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cove-browser-panel {
+    animation: none;
+  }
+  @keyframes cove-browser-progress {
+    0%, 100% { transform: translateX(0); opacity: 0.65; }
+  }
+}
+
 /* Placeholder consistency */
 input::placeholder,
 textarea::placeholder {
