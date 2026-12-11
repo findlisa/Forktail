@@ -86,7 +86,7 @@ export const AddRepoModal: React.FC<AddRepoModalProps> = ({ onAdd, onClose }) =>
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!rootPath.trim()) {
-      setError('请选择或填写本地 Git 仓库路径');
+      setError('请选择或填写本地项目目录');
       return;
     }
     setError(null);
@@ -121,8 +121,8 @@ export const AddRepoModal: React.FC<AddRepoModalProps> = ({ onAdd, onClose }) =>
           style={{ borderColor: 'var(--border)' }}
         >
           <div className="flex items-center gap-2 font-semibold text-[14.5px]">
-            <FolderGit2 size={16} style={{ color: 'var(--accent)' }} />
-            <span>添加本地 Git 项目</span>
+            <FolderOpen size={16} style={{ color: 'var(--accent)' }} />
+            <span>添加本地项目</span>
           </div>
           <button
             type="button"
@@ -137,14 +137,14 @@ export const AddRepoModal: React.FC<AddRepoModalProps> = ({ onAdd, onClose }) =>
         <div className="p-5 space-y-4">
           <div>
             <div className="flex items-center justify-between mb-1.5">
-              <label className="text-[12px] font-semibold">本地仓库目录</label>
+              <label className="text-[12px] font-semibold">本地项目目录</label>
               <button
                 type="button"
                 onClick={handleToggleBrowser}
                 className="text-[11.5px] font-medium cursor-pointer hover:underline"
                 style={{ color: 'var(--accent)' }}
               >
-                {browserOpen ? '收起内置目录浏览' : '内置目录浏览（自动识别 Git 仓库）'}
+                {browserOpen ? '收起内置目录浏览' : '内置目录浏览'}
               </button>
             </div>
             <div className="flex items-center gap-2">
@@ -153,7 +153,7 @@ export const AddRepoModal: React.FC<AddRepoModalProps> = ({ onAdd, onClose }) =>
                 required
                 value={rootPath}
                 onChange={(e) => setRootPath(e.target.value)}
-                placeholder="点击右侧「选择文件夹」，或粘贴如 D:\code\my-project"
+                placeholder="支持 Git 仓库或任意本地工程目录，如 D:\code\my-project"
                 className="flex-1 min-w-0 px-3 py-2 rounded-lg border text-[12.5px] font-mono outline-none"
                 style={{ background: 'var(--bg-canvas)', borderColor: 'var(--border-strong)' }}
               />
@@ -236,20 +236,13 @@ export const AddRepoModal: React.FC<AddRepoModalProps> = ({ onAdd, onClose }) =>
                       >
                         <button
                           type="button"
-                          onClick={() => {
-                            if (entry.isGit) {
-                              setRootPath(entry.path);
-                            } else {
-                              loadDir(entry.path);
-                            }
-                          }}
-                          onDoubleClick={() => loadDir(entry.path)}
+                          onClick={() => loadDir(entry.path)}
                           className="flex-1 min-w-0 flex items-center gap-2 text-left cursor-pointer"
                         >
                           {browsePath === '' ? (
                             <HardDrive size={13.5} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
                           ) : entry.isGit ? (
-                            <FolderGit2 size={14} className="shrink-0" style={{ color: '#059669' }} />
+                            <FolderGit2 size={14} className="shrink-0" style={{ color: 'var(--status-ok)' }} />
                           ) : (
                             <Folder size={13.5} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
                           )}
@@ -259,13 +252,13 @@ export const AddRepoModal: React.FC<AddRepoModalProps> = ({ onAdd, onClose }) =>
                           {entry.isGit && (
                             <span
                               className="text-[10px] font-semibold px-1.5 py-0 rounded-full shrink-0"
-                              style={{ background: 'rgba(16, 185, 129, 0.14)', color: '#059669' }}
+                              style={{ background: 'var(--status-ok-bg)', color: 'var(--status-ok)' }}
                             >
                               Git
                             </span>
                           )}
                         </button>
-                        {entry.isGit ? (
+                        {browsePath !== '' && (
                           <button
                             type="button"
                             onClick={() => setRootPath(entry.path)}
@@ -278,17 +271,16 @@ export const AddRepoModal: React.FC<AddRepoModalProps> = ({ onAdd, onClose }) =>
                           >
                             {selected ? '已选' : '选择'}
                           </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => loadDir(entry.path)}
-                            className="p-1 rounded hover:bg-[var(--bg-active)] cursor-pointer shrink-0"
-                            style={{ color: 'var(--text-muted)' }}
-                            title="进入目录"
-                          >
-                            <ChevronRight size={13} />
-                          </button>
                         )}
+                        <button
+                          type="button"
+                          onClick={() => loadDir(entry.path)}
+                          className="p-1 rounded hover:bg-[var(--bg-active)] cursor-pointer shrink-0"
+                          style={{ color: 'var(--text-muted)' }}
+                          title="进入目录"
+                        >
+                          <ChevronRight size={13} />
+                        </button>
                       </div>
                     );
                   })
@@ -325,8 +317,8 @@ export const AddRepoModal: React.FC<AddRepoModalProps> = ({ onAdd, onClose }) =>
             <button
               type="submit"
               disabled={submitting || !rootPath.trim()}
-              className="px-4 py-1.5 rounded-lg text-[12.5px] font-medium text-white cursor-pointer disabled:opacity-55"
-              style={{ background: 'var(--accent)' }}
+              className="px-4 py-1.5 rounded-lg text-[12.5px] font-medium cursor-pointer disabled:opacity-55 hover:opacity-90 transition-opacity"
+              style={{ background: 'var(--ink-bg)', color: 'var(--ink-fg)' }}
             >
               {submitting ? '校验中...' : '添加项目'}
             </button>

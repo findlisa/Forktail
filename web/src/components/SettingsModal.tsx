@@ -1,23 +1,21 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  BellRing,
   Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Eye,
   EyeOff,
+  Folder,
   FolderOpen,
-  Palette,
   Plus,
   Power,
   RefreshCw,
-  Save,
-  ShieldCheck,
+  Settings as SettingsIcon,
+  Shield,
   Sparkles,
-  TerminalSquare,
+  Terminal,
   Trash2,
-  Upload,
-  UserCircle,
-  Volume2,
   X,
 } from 'lucide-react';
 import { api, getAdapterDisplayDefault, getAdapterModelInfos } from '../api';
@@ -32,7 +30,6 @@ import type {
   PermissionMode,
   ThemeMode,
 } from '../types';
-import { AVATAR_PRESETS, DEFAULT_AVATAR_BY_ROLE, RoleAvatar, type AvatarRole } from './Avatar';
 import { SkillsSettingsPanel } from './SkillsSettingsPanel';
 import { playGentleChime } from '../sound';
 
@@ -46,11 +43,11 @@ interface SettingsModalProps {
   onCreateAdapter: (ad: AdapterConfig) => Promise<void>;
   onDeleteAdapter: (id: string) => Promise<void>;
   onRefreshAdapterModels?: (id: string) => Promise<unknown>;
-  onUploadAvatar?: (role: AvatarRole, file: File) => Promise<string>;
+  onUploadAvatar?: (role: 'lead' | 'user' | 'worker', file: File) => Promise<string>;
   onClose: () => void;
 }
 
-type SectionId = 'appearance' | 'identity' | 'orchestration' | 'adapters' | 'skills' | 'notifications';
+type SectionId = 'general' | 'orchestration' | 'adapters' | 'skills' | 'system';
 
 interface EnvRow {
   key: string;
@@ -68,57 +65,148 @@ const ToggleSwitch: React.FC<{
     aria-checked={checked}
     disabled={disabled}
     onClick={() => onChange(!checked)}
-    className="relative inline-flex h-[22px] w-[38px] shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:opacity-50"
+    className="relative inline-flex h-[20px] w-[34px] shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:opacity-50"
     style={{
       background: checked ? 'var(--accent)' : 'var(--border-strong)',
     }}
   >
     <span
-      className="inline-block h-[16px] w-[16px] rounded-full bg-white shadow-sm transition-transform"
+      className="inline-block h-[15px] w-[15px] rounded-full bg-white shadow-sm transition-transform"
       style={{
-        transform: checked ? 'translateX(19px)' : 'translateX(3px)',
+        transform: checked ? 'translateX(16.5px)' : 'translateX(2.5px)',
       }}
     />
   </button>
 );
 
-const FONT_PRESET_OPTIONS: {
-  id: FontPreset;
+interface SelectOption {
+  value: string;
   label: string;
-  badge?: string;
-  desc: string;
-  sample: string;
+}
+
+const CustomSelect: React.FC<{
+  value: string;
+  options: SelectOption[];
+  onChange: (val: string) => void;
+  mono?: boolean;
+  openUp?: boolean;
+  minWidth?: number;
+}> = ({ value, options, onChange, mono, openUp, minWidth = 156 }) => {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDown);
+    return () => document.removeEventListener('mousedown', onDown);
+  }, [open]);
+
+  const current = options.find((o) => o.value === value) || options[0];
+
+  return (
+    <div ref={wrapRef} className="relative shrink-0">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className={`h-[30px] px-2.5 rounded-[8px] inline-flex items-center justify-between gap-2 cursor-pointer transition-colors hover:bg-[var(--bg-hover)] ${
+          mono ? 'font-mono text-[11.5px]' : 'text-[12px]'
+        }`}
+        style={{
+          minWidth: `${minWidth}px`,
+          maxWidth: '240px',
+          background: 'var(--bg-elevated)',
+          boxShadow: 'var(--shadow-card)',
+          color: 'var(--text-primary)',
+        }}
+      >
+        <span className="truncate">{current?.label || value || '请选择'}</span>
+        <ChevronDown size={12} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
+      </button>
+
+      {open && (
+        <div
+          className={`cove-pop absolute right-0 z-50 min-w-[200px] max-w-[280px] max-h-[220px] overflow-y-auto p-1 rounded-[10px] ${
+            openUp ? 'bottom-[calc(100%+5px)]' : 'top-[calc(100%+5px)]'
+          }`}
+          style={{ background: 'var(--bg-elevated)', boxShadow: 'var(--shadow-popover)' }}
+        >
+          {options.map((opt) => {
+            const active = opt.value === value;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                onClick={() => {
+                  onChange(opt.value);
+                  setOpen(false);
+                }}
+                className={`w-full px-2.5 py-1.5 rounded-[6px] flex items-center justify-between gap-2 text-left cursor-pointer transition-colors hover:bg-[var(--bg-hover)] ${
+                  mono ? 'font-mono text-[11.5px]' : 'text-[12px]'
+                }`}
+                style={{
+                  background: active ? 'var(--accent-soft)' : undefined,
+                  color: active ? 'var(--accent)' : 'var(--text-secondary)',
+                  fontWeight: active ? 500 : 400,
+                }}
+              >
+                <span className="truncate">{opt.label}</span>
+                {active && <Check size={12} className="shrink-0" />}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+};
+
+const FONT_OPTIONS: {
+  id: FontPreset;
+  shortLabel: string;
+  meta: string;
   previewFamily: string;
 }[] = [
   {
     id: 'modern',
-    label: '思源黑体 + Inter',
-    badge: '推荐',
-    desc: 'Inter Variable 英文数字 + 思源黑体中文，现代精致',
-    sample: '清晰优雅的中文排版 · Cove 2026',
+    shortLabel: '思源黑体',
+    meta: 'Inter + 思源黑体',
     previewFamily: '"Inter Variable", "Noto Sans SC", "Source Han Sans SC", "PingFang SC", sans-serif',
   },
   {
     id: 'clean',
-    label: '等线清爽 + Inter',
-    desc: 'Inter Variable + Windows 等线，线条轻盈柔和',
-    sample: '轻盈克制的界面质感 · Cove 2026',
+    shortLabel: '等线清爽',
+    meta: 'Inter + 等线清爽',
     previewFamily: '"Inter Variable", "DengXian", "Noto Sans SC", sans-serif',
   },
   {
     id: 'serif',
-    label: '思源宋体 + Inter',
-    desc: 'Inter Variable + 思源宋体，适合深度阅读与长回复',
-    sample: '温润明晰的阅读体验 · Cove 2026',
+    shortLabel: '思源宋体',
+    meta: 'Inter + 思源宋体',
     previewFamily: '"Inter Variable", "Noto Serif SC", "Source Han Serif SC", Georgia, serif',
   },
   {
     id: 'system',
-    label: 'Windows 原生',
-    desc: 'Segoe UI Variable + 微软雅黑，系统默认风格',
-    sample: '经典原生系统观感 · Cove 2026',
+    shortLabel: '系统原生',
+    meta: 'Windows 原生字体',
     previewFamily: '"Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif',
   },
+];
+
+const PROTOCOL_OPTIONS: SelectOption[] = [
+  { value: 'claude', label: 'Claude Code' },
+  { value: 'claude-deepseek', label: 'Claude Code (兼容网关)' },
+  { value: 'codebuddy', label: 'CodeBuddy Code' },
+  { value: 'codex', label: 'Codex CLI' },
+  { value: 'gemini', label: 'Gemini CLI' },
+  { value: 'trae', label: 'Trae 2.0 CLI' },
+  { value: 'opencode', label: 'OpenCode 2 CLI' },
+  { value: 'shell', label: 'PowerShell' },
+  { value: 'custom', label: '自定义命令' },
 ];
 
 const NAV_ITEMS: {
@@ -126,49 +214,44 @@ const NAV_ITEMS: {
   label: string;
   title: string;
   subtitle: string;
-  Icon: React.FC<{ size?: number }>;
+  noPad?: boolean;
+  Icon: React.FC<{ size?: number; strokeWidth?: number }>;
 }[] = [
   {
-    id: 'appearance',
-    label: '外观与体验',
-    title: '外观与体验',
-    subtitle: '界面主题色彩与字体风格（点击即刻生效）',
-    Icon: Palette,
-  },
-  {
-    id: 'identity',
-    label: '身份与头像',
-    title: '身份与头像',
-    subtitle: '自定义协调者名称与各角色头像（内置 SVG 或上传图片）',
-    Icon: UserCircle,
+    id: 'general',
+    label: '通用',
+    title: '通用',
+    subtitle: '外观、语言与消息提醒',
+    Icon: SettingsIcon,
   },
   {
     id: 'orchestration',
     label: '编排与权限',
     title: '编排与权限',
-    subtitle: '配置多 Agent 派发护栏与新会话默认权限策略',
-    Icon: ShieldCheck,
+    subtitle: '默认权限策略与多 Agent 协同规则',
+    Icon: Shield,
   },
   {
     id: 'adapters',
     label: 'CLI 与模型',
-    title: 'CLI 与模型预设',
-    subtitle: '管理本地 AI CLI 命令、实时模型探测与会话隔离环境变量',
-    Icon: TerminalSquare,
+    title: 'CLI 与模型',
+    subtitle: '本地 AI 引擎状态、模型选择与自定义网关',
+    noPad: true,
+    Icon: Terminal,
   },
   {
     id: 'skills',
-    label: 'Skills 与提示词',
-    title: '内置 Skills 与主流 Agent 提示词',
-    subtitle: '渐进式加载 Claude Code / Antigravity / 智谱 GLM 规范 Skills，支持自定义扩展',
+    label: 'Skills',
+    title: 'Skills',
+    subtitle: '管理渐进式加载的内置与自定义能力规范',
     Icon: Sparkles,
   },
   {
-    id: 'notifications',
-    label: '通知与系统',
-    title: '通知与系统环境',
-    subtitle: 'AI 提问确认提醒、便携存储路径与本机服务端口',
-    Icon: BellRing,
+    id: 'system',
+    label: '存储与系统',
+    title: '存储与系统',
+    subtitle: '绿色便携数据目录与本地服务控制',
+    Icon: Folder,
   },
 ];
 
@@ -182,13 +265,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onCreateAdapter,
   onDeleteAdapter,
   onRefreshAdapterModels,
-  onUploadAvatar,
   onClose,
 }) => {
-  const [section, setSection] = useState<SectionId>('appearance');
+  const [section, setSection] = useState<SectionId>('general');
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [copiedPathKey, setCopiedPathKey] = useState<string | null>(null);
+  const [skillCount, setSkillCount] = useState<{ enabled: number; total: number } | null>(null);
 
   // Synced config state
   const cfg = configRes.config;
@@ -221,30 +304,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [workerDefaultPermissionMode, setWorkerDefaultPermissionMode] = useState<'' | PermissionMode>(
     cfg.workerDefaultPermissionMode || '',
   );
-  const [showInactiveCLIs, setShowInactiveCLIs] = useState(false);
-  const [refreshingWorkerModels, setRefreshingWorkerModels] = useState(false);
-  const [relocatingDir, setRelocatingDir] = useState(false);
-  const [leadDisplayName, setLeadDisplayName] = useState<string>(cfg.leadDisplayName || 'Lead');
-  const [leadAvatar, setLeadAvatar] = useState<string>(cfg.leadAvatar || DEFAULT_AVATAR_BY_ROLE.lead);
-  const [userAvatar, setUserAvatar] = useState<string>(cfg.userAvatar || DEFAULT_AVATAR_BY_ROLE.user);
-  const [workerAvatar, setWorkerAvatar] = useState<string>(cfg.workerAvatar || DEFAULT_AVATAR_BY_ROLE.worker);
   const [notifyDesktop, setNotifyDesktop] = useState<boolean>(cfg.notifyDesktop ?? true);
   const [notifySound, setNotifySound] = useState<boolean>(cfg.notifySound ?? false);
   const [notifyWorkerDone, setNotifyWorkerDone] = useState<boolean>(cfg.notifyWorkerDone ?? false);
   const [gitPath, setGitPath] = useState(cfg.gitPath || '');
-  const [workspacesDir, setWorkspacesDir] = useState(cfg.workspacesDir || './data/workspaces');
   const [port, setPort] = useState(String(cfg.port ?? 0));
-  const [autoOpen, setAutoOpen] = useState(cfg.autoOpenBrowser ?? true);
 
-  const [activeAvatarRole, setActiveAvatarRole] = useState<AvatarRole>('lead');
-  const [uploadingAvatarRole, setUploadingAvatarRole] = useState<AvatarRole | null>(null);
-  const avatarInputRef = useRef<HTMLInputElement>(null);
-  const uploadTargetRoleRef = useRef<AvatarRole>('lead');
+  const [refreshingWorkerModels, setRefreshingWorkerModels] = useState(false);
+  const [relocatingDir, setRelocatingDir] = useState(false);
+  const [sysAdvOpen, setSysAdvOpen] = useState(false);
   const [notifPerm, setNotifPerm] = useState<string>(() =>
     typeof Notification !== 'undefined' ? Notification.permission : 'unsupported',
   );
 
-  // Sorted adapters: available CLIs first for quick access
+  // CLI Master-Detail state
   const sortedAdapters = useMemo(() => {
     return [...adapters].sort((a, b) => {
       if (a.available !== b.available) return a.available ? -1 : 1;
@@ -252,7 +325,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     });
   }, [adapters]);
 
-  // Active (installed & non-shell) CLIs for Worker / task selection
+  const readyAdapters = useMemo(() => sortedAdapters.filter((a) => a.available), [sortedAdapters]);
+  const inactiveAdapters = useMemo(() => sortedAdapters.filter((a) => !a.available), [sortedAdapters]);
+  const [showInactiveCLIs, setShowInactiveCLIs] = useState(false);
+  const [addCliMenuOpen, setAddCliMenuOpen] = useState(false);
+  const addCliMenuRef = useRef<HTMLDivElement>(null);
+
   const activeWorkerAdapters = useMemo(() => {
     const avail = sortedAdapters.filter(
       (a) => a.kind !== 'shell' && (a.available || a.id === workerDefaultAdapterId),
@@ -276,14 +354,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     return list;
   }, [selectedWorkerAdapter, workerDefaultModel]);
 
-  const inactiveAdapterCount = useMemo(
-    () => sortedAdapters.filter((a) => !a.available).length,
-    [sortedAdapters],
-  );
-
-  // Adapter editor state
   const [selectedId, setSelectedId] = useState<string>(() => sortedAdapters[0]?.id ?? 'claude');
   const [isCreatingNew, setIsCreatingNew] = useState(false);
+  const [cliAdvOpen, setCliAdvOpen] = useState(false);
   const [adId, setAdId] = useState('');
   const [adName, setAdName] = useState('');
   const [adKind, setAdKind] = useState('custom');
@@ -301,7 +374,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const flashNotice = (msg: string) => {
     setNotice(msg);
     if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
-    noticeTimerRef.current = window.setTimeout(() => setNotice(null), 2600);
+    noticeTimerRef.current = window.setTimeout(() => setNotice(null), 2200);
   };
 
   useEffect(() => {
@@ -311,6 +384,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
+
+  useEffect(() => {
+    api
+      .listSkills()
+      .then((res) => {
+        const list = res.skills || [];
+        setSkillCount({ enabled: list.filter((s) => s.enabled).length, total: list.length });
+      })
+      .catch(() => {
+        // ignore
+      });
+  }, []);
+
+  useEffect(() => {
+    if (!addCliMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (addCliMenuRef.current && !addCliMenuRef.current.contains(e.target as Node)) {
+        setAddCliMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDown);
+    return () => document.removeEventListener('mousedown', onDown);
+  }, [addCliMenuOpen]);
 
   useEffect(() => {
     if (isCreatingNew) return;
@@ -325,6 +421,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setAdModels((ad.models || []).join('\n'));
     setAdDefaultModel(ad.defaultModel || '');
     setEnvRows(Object.entries(ad.env || {}).map(([key, value]) => ({ key, value })));
+    setCliAdvOpen(!ad.available || !ad.builtin);
   }, [selectedId, adapters, sortedAdapters, isCreatingNew]);
 
   const buildCurrentConfig = (overrides?: Partial<CoveConfig>): CoveConfig => {
@@ -333,6 +430,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       ...configRes.config,
       theme,
       fontPreset,
+      accentPreset,
       defaultViewMode: 'chat',
       defaultPermissionMode,
       leadStrictOrchestration,
@@ -344,17 +442,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       workerDefaultEffort,
       workerDefaultContextWindow,
       workerDefaultPermissionMode,
-      leadDisplayName: leadDisplayName.trim() || 'Lead',
-      leadAvatar,
-      userAvatar,
-      workerAvatar,
       notifyDesktop,
       notifySound,
       notifyWorkerDone,
       gitPath: gitPath.trim(),
-      workspacesDir: workspacesDir.trim() || './data/workspaces',
       port: parsedPort,
-      autoOpenBrowser: autoOpen,
       ...overrides,
     };
   };
@@ -373,11 +465,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const handleSaveSystemFields = async (e: React.FormEvent) => {
     e.preventDefault();
-    await persistPatch({}, '系统路径与端口已保存');
+    await persistPatch({}, '高级环境配置已保存，下次启动生效');
   };
 
   const handleStartNew = (cloneFrom?: AdapterStatus) => {
+    setAddCliMenuOpen(false);
     setIsCreatingNew(true);
+    setCliAdvOpen(true);
     const suffix = Math.random().toString(36).slice(2, 6);
     if (cloneFrom) {
       setAdId(`${cloneFrom.id}-${suffix}`);
@@ -397,6 +491,80 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setAdModels('');
       setAdDefaultModel('');
       setEnvRows([]);
+    }
+  };
+
+  const handleStartGatewayTemplate = (kind: 'deepseek' | 'glm') => {
+    setAddCliMenuOpen(false);
+    setIsCreatingNew(true);
+    setCliAdvOpen(true);
+    const suffix = Math.random().toString(36).slice(2, 5);
+    if (kind === 'deepseek') {
+      setAdId(`claude-deepseek-${suffix}`);
+      setAdName('Claude Code (DeepSeek 网关)');
+      setAdKind('claude-deepseek');
+      setAdCommand('claude');
+      setAdArgs('');
+      setAdModels('deepseek-chat\ndeepseek-reasoner');
+      setAdDefaultModel('deepseek-chat');
+      setEnvRows([
+        { key: 'ANTHROPIC_BASE_URL', value: 'https://api.deepseek.com/anthropic' },
+        { key: 'ANTHROPIC_AUTH_TOKEN', value: '' },
+        { key: 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', value: '1' },
+      ]);
+      flashNotice('已载入 DeepSeek 网关模板');
+    } else {
+      setAdId(`claude-glm-${suffix}`);
+      setAdName('Claude Code (智谱 GLM 网关)');
+      setAdKind('claude-deepseek');
+      setAdCommand('claude');
+      setAdArgs('');
+      setAdModels('glm-4.7\nglm-4.5-air');
+      setAdDefaultModel('glm-4.7');
+      setEnvRows([
+        { key: 'ANTHROPIC_BASE_URL', value: 'https://open.bigmodel.cn/api/anthropic' },
+        { key: 'ANTHROPIC_AUTH_TOKEN', value: '' },
+        { key: 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', value: '1' },
+      ]);
+      flashNotice('已载入智谱 GLM 网关模板');
+    }
+  };
+
+  const handleQuickPickDefaultModel = async (modelId: string) => {
+    const nextModel = adDefaultModel === modelId ? '' : modelId;
+    setAdDefaultModel(nextModel);
+    if (isCreatingNew || !selectedAdapter) return;
+    setSaving(true);
+    try {
+      const envObj: Record<string, string> = {};
+      for (const row of envRows) {
+        const k = row.key.trim();
+        if (k) envObj[k] = row.value;
+      }
+      const modelsList = adModels
+        .split(/[\n,]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const argsList = adArgs
+        .split(/\s+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      await onSaveAdapter({
+        id: selectedAdapter.id,
+        name: adName.trim() || selectedAdapter.name,
+        kind: adKind,
+        command: adCommand.trim() || selectedAdapter.command,
+        defaultArgs: argsList,
+        models: modelsList,
+        defaultModel: nextModel,
+        env: envObj,
+        builtin: !!selectedAdapter.builtin,
+      });
+      flashNotice(nextModel ? `默认模型：${nextModel}` : '已恢复跟随 CLI 默认模型');
+    } catch (err: any) {
+      flashNotice(`保存失败: ${err.message}`);
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -446,57 +614,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  const handleStartGatewayTemplate = (kind: 'deepseek' | 'glm') => {
-    setIsCreatingNew(true);
-    const suffix = Math.random().toString(36).slice(2, 5);
-    if (kind === 'deepseek') {
-      setAdId(`claude-deepseek-${suffix}`);
-      setAdName('Claude Code (DeepSeek 网关)');
-      setAdKind('claude-deepseek');
-      setAdCommand('claude');
-      setAdArgs('');
-      setAdModels('deepseek-chat\ndeepseek-reasoner');
-      setAdDefaultModel('deepseek-chat');
-      setEnvRows([
-        { key: 'ANTHROPIC_BASE_URL', value: 'https://api.deepseek.com/anthropic' },
-        { key: 'ANTHROPIC_AUTH_TOKEN', value: '' },
-        { key: 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', value: '1' },
-      ]);
-    } else {
-      setAdId(`claude-glm-${suffix}`);
-      setAdName('Claude Code (智谱 GLM 网关)');
-      setAdKind('claude-deepseek');
-      setAdCommand('claude');
-      setAdArgs('');
-      setAdModels('glm-4.7\nglm-4.5-air');
-      setAdDefaultModel('glm-4.7');
-      setEnvRows([
-        { key: 'ANTHROPIC_BASE_URL', value: 'https://open.bigmodel.cn/api/anthropic' },
-        { key: 'ANTHROPIC_AUTH_TOKEN', value: '' },
-        { key: 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', value: '1' },
-      ]);
-    }
-  };
-
-  const handlePickAndRelocateDataDir = async () => {
-    if (relocatingDir) return;
-    setRelocatingDir(true);
-    try {
-      const picked = await api.pickFolder(configRes.dataDir);
-      if (picked.cancelled || !picked.path) return;
-      if (onRelocateDataDir) {
-        await onRelocateDataDir(picked.path);
-      } else {
-        await api.setDataDir(picked.path, true);
-      }
-      flashNotice(`数据目录已切换至 ${picked.path}`);
-    } catch (err: any) {
-      flashNotice(`切换目录失败: ${err.message}`);
-    } finally {
-      setRelocatingDir(false);
-    }
-  };
-
   const handleDeleteCurrentAdapter = async () => {
     if (!selectedAdapter || selectedAdapter.builtin) return;
     setSaving(true);
@@ -524,47 +641,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  const getRoleAvatarValue = (role: AvatarRole): string => {
-    if (role === 'lead') return leadAvatar;
-    if (role === 'user') return userAvatar;
-    return workerAvatar;
-  };
-
-  const handleSelectAvatarPreset = async (role: AvatarRole, presetVal: string) => {
-    if (role === 'lead') {
-      setLeadAvatar(presetVal);
-      await persistPatch({ leadAvatar: presetVal }, '头像已更新');
-    } else if (role === 'user') {
-      setUserAvatar(presetVal);
-      await persistPatch({ userAvatar: presetVal }, '头像已更新');
-    } else {
-      setWorkerAvatar(presetVal);
-      await persistPatch({ workerAvatar: presetVal }, '头像已更新');
-    }
-  };
-
-  const handleTriggerAvatarUpload = (role: AvatarRole) => {
-    uploadTargetRoleRef.current = role;
-    setActiveAvatarRole(role);
-    avatarInputRef.current?.click();
-  };
-
-  const handleAvatarFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file || !onUploadAvatar) return;
-    const role = uploadTargetRoleRef.current;
-    setUploadingAvatarRole(role);
+  const handlePickAndRelocateDataDir = async () => {
+    if (relocatingDir) return;
+    setRelocatingDir(true);
     try {
-      const url = await onUploadAvatar(role, file);
-      if (role === 'lead') setLeadAvatar(url);
-      else if (role === 'user') setUserAvatar(url);
-      else setWorkerAvatar(url);
-      flashNotice('自定义头像已上传并生效');
+      const picked = await api.pickFolder(configRes.dataDir);
+      if (picked.cancelled || !picked.path) return;
+      if (onRelocateDataDir) {
+        await onRelocateDataDir(picked.path);
+      } else {
+        await api.setDataDir(picked.path, true);
+      }
+      flashNotice(`数据目录已切换至 ${picked.path}`);
     } catch (err: any) {
-      flashNotice(`头像上传失败: ${err.message}`);
+      flashNotice(`切换目录失败: ${err.message}`);
     } finally {
-      setUploadingAvatarRole(null);
+      setRelocatingDir(false);
     }
   };
 
@@ -585,6 +677,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     try {
       await navigator.clipboard.writeText(val);
       setCopiedPathKey(key);
+      flashNotice('路径已复制');
       window.setTimeout(() => setCopiedPathKey((k) => (k === key ? null : k)), 1600);
     } catch {
       flashNotice('复制失败');
@@ -593,6 +686,45 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const isSecretKey = (k: string) => /token|key|secret|password/i.test(k);
   const activeNav = NAV_ITEMS.find((n) => n.id === section)!;
+  const activeFontOpt = FONT_OPTIONS.find((f) => f.id === fontPreset) || FONT_OPTIONS[0];
+
+  const workerStrategyDesc =
+    workerModelStrategy === 'fixed'
+      ? '主控专注强模型规划，子 Worker 按下方独立参数运行'
+      : workerModelStrategy === 'smart'
+        ? '向主控注入本机可用 CLI 清单，按任务复杂度自主路由'
+        : '完整继承主控当前的 CLI、模型、上下文窗口与权限';
+
+  const workerEngineOptions: SelectOption[] = [
+    { value: '', label: '跟随主控引擎' },
+    ...activeWorkerAdapters.map((a) => ({ value: a.id, label: a.name })),
+  ];
+
+  const workerModelSelectOptions: SelectOption[] = [
+    {
+      value: '',
+      label: getAdapterDisplayDefault(selectedWorkerAdapter)
+        ? `跟随 CLI 默认 (${getAdapterDisplayDefault(selectedWorkerAdapter)})`
+        : '跟随主控模型',
+    },
+    ...workerModelOptions.map((m) => ({
+      value: m.id,
+      label: m.contextWindow ? `${m.id} (${Math.round(m.contextWindow / 1000)}K)` : m.id,
+    })),
+  ];
+
+  const workerPermOptions: SelectOption[] = [
+    { value: '', label: '跟随主控' },
+    { value: 'bypassPermissions', label: '全部放行含 Bash' },
+    { value: 'acceptEdits', label: '允许改文件' },
+    { value: 'default', label: '默认询问' },
+    { value: 'plan', label: '只读规划' },
+  ];
+
+  const discoveredModelsList = useMemo(
+    () => (selectedAdapter?.discoveredModels || []).filter((m) => m.source !== 'custom'),
+    [selectedAdapter],
+  );
 
   return (
     <div
@@ -601,43 +733,59 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       onMouseDown={onClose}
     >
       <div
-        className="cove-pop w-full max-w-[900px] h-[82vh] max-h-[740px] rounded-2xl flex overflow-hidden"
+        className="cove-pop w-full max-w-[860px] h-[82vh] max-h-[640px] rounded-2xl flex overflow-hidden"
         style={{
           background: 'var(--bg-canvas)',
           boxShadow: 'var(--shadow-modal)',
         }}
         onMouseDown={(e) => e.stopPropagation()}
       >
-        {/* Left Navigation Column */}
+        {/* Left Navigation Rail (184px · 5 Sharp Sections) */}
         <nav
-          className="w-[196px] shrink-0 border-r flex flex-col justify-between py-3.5 px-2.5 select-none"
+          className="w-[184px] shrink-0 border-r flex flex-col justify-between py-3.5 px-2.5 select-none"
           style={{ background: 'var(--bg-sidebar)', borderColor: 'var(--border)' }}
         >
-          <div className="space-y-1">
+          <div>
             <div
-              className="px-2.5 py-1.5 text-[11px] font-semibold uppercase tracking-wider"
+              className="px-2.5 pb-2 pt-0.5 text-[11px] font-semibold uppercase tracking-[0.04em]"
               style={{ color: 'var(--text-muted)' }}
             >
-              偏好设置
+              设置
             </div>
 
             <div className="space-y-0.5">
               {NAV_ITEMS.map(({ id, label, Icon }) => {
                 const active = section === id;
+                const badge =
+                  id === 'adapters'
+                    ? String(readyAdapters.length)
+                    : id === 'skills' && skillCount
+                      ? `${skillCount.enabled}/${skillCount.total}`
+                      : null;
                 return (
                   <button
                     key={id}
                     type="button"
                     onClick={() => setSection(id)}
-                    className={`cove-row w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-[7px] text-[12.5px] cursor-pointer ${
+                    className={`cove-row w-full h-8 flex items-center gap-2.5 px-2.5 rounded-[8px] text-[12.5px] cursor-pointer ${
                       active ? 'is-active font-medium' : 'font-normal'
                     }`}
                     style={{
                       color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
                     }}
                   >
-                    <Icon size={14.5} />
-                    <span>{label}</span>
+                    <span
+                      className="shrink-0 inline-flex"
+                      style={{ color: active ? 'var(--accent)' : 'var(--text-muted)' }}
+                    >
+                      <Icon size={15} strokeWidth={1.8} />
+                    </span>
+                    <span className="truncate flex-1 text-left">{label}</span>
+                    {badge && (
+                      <span className="text-[10.5px] font-mono shrink-0" style={{ color: 'var(--text-muted)' }}>
+                        {badge}
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -645,8 +793,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
 
           <div
-            className="px-2.5 pt-3 border-t flex items-center justify-between text-[11px] font-mono"
-            style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
+            className="px-2.5 pt-2.5 border-t flex items-center justify-between text-[11px] font-mono"
+            style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
           >
             <span>Cove v0.5</span>
             <span className="cove-kbd">ESC</span>
@@ -655,22 +803,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
         {/* Right Content Column */}
         <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
-          {/* Section Header */}
+          {/* Header */}
           <div
             className="h-12 px-6 border-b flex items-center justify-between gap-3 shrink-0"
-            style={{ borderColor: 'var(--border)' }}
+            style={{ borderColor: 'var(--border-subtle)' }}
           >
-            <div className="min-w-0 flex items-center gap-2.5">
-              <div className="text-[14px] font-semibold tracking-tight">{activeNav.title}</div>
-              <span className="hidden md:inline text-[12px] truncate" style={{ color: 'var(--text-muted)' }}>
-                · {activeNav.subtitle}
+            <div className="min-w-0 flex items-baseline gap-2">
+              <h2 className="text-[14px] font-semibold tracking-[-0.015em] shrink-0">{activeNav.title}</h2>
+              <span className="hidden sm:inline text-[12px] truncate" style={{ color: 'var(--text-muted)' }}>
+                {activeNav.subtitle}
               </span>
             </div>
 
-            <div className="flex items-center gap-2.5 shrink-0">
+            <div className="flex items-center gap-2 shrink-0">
               {notice && (
                 <span
-                  className="inline-flex items-center gap-1 text-[11.5px] font-medium px-2.5 py-0.5 rounded-full"
+                  className="cove-pop inline-flex items-center gap-1 text-[11.5px] font-medium px-2.5 py-0.5 rounded-full"
                   style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
                 >
                   <Check size={11.5} />
@@ -680,681 +828,671 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <button
                 type="button"
                 onClick={onClose}
-                className="cove-btn-ghost w-7 h-7 rounded-md inline-flex items-center justify-center cursor-pointer"
-                style={{ color: 'var(--text-secondary)' }}
-                title="关闭设置"
+                className="cove-btn-ghost w-7 h-7 rounded-[7px] inline-flex items-center justify-center cursor-pointer"
+                style={{ color: 'var(--text-muted)' }}
+                title="关闭设置 (ESC)"
               >
                 <X size={15} />
               </button>
             </div>
           </div>
 
-          {/* Scrollable Body */}
-          <div className="flex-1 min-h-0 overflow-y-auto px-6 py-5">
-            {/* 1. 外观与体验 */}
-            {section === 'appearance' && (
-              <div className="space-y-6 max-w-[660px]">
-                {/* Theme Cards with Mini UI Preview */}
+          {/* Body */}
+          <div
+            className={
+              activeNav.noPad
+                ? 'flex-1 min-h-0 flex overflow-hidden'
+                : 'flex-1 min-h-0 overflow-y-auto px-6 py-5'
+            }
+          >
+            {/* ==================== TAB 1: 通用 ==================== */}
+            {section === 'general' && (
+              <div className="space-y-5 max-w-[620px]">
+                {/* Group 1: 外观 */}
                 <div>
-                  <div className="text-[12.5px] font-semibold mb-2.5">界面外观</div>
-                  <div className="grid grid-cols-2 gap-3">
-                    {(['light', 'dark'] as ThemeMode[]).map((t) => {
-                      const active = theme === t;
-                      const isLight = t === 'light';
-                      return (
-                        <button
-                          key={t}
-                          type="button"
-                          onClick={() => {
-                            setTheme(t);
-                            persistPatch({ theme: t }, isLight ? '已切换浅色 · Porcelain' : '已切换深色 · Obsidian');
-                          }}
-                          className="p-2.5 rounded-xl text-left cursor-pointer transition-all hover:opacity-95"
-                          style={{
-                            background: 'var(--bg-surface)',
-                            boxShadow: active ? 'inset 0 0 0 1.5px var(--accent)' : 'inset 0 0 0 1px var(--border)',
-                          }}
-                        >
-                          {/* Mini preview window */}
-                          <div
-                            className="h-16 rounded-lg border mb-2 flex overflow-hidden"
+                  <div className="text-[11.5px] font-semibold mb-2" style={{ color: 'var(--text-muted)' }}>
+                    外观
+                  </div>
+                  <div
+                    className="rounded-[12px]"
+                    style={{ background: 'var(--bg-surface)', boxShadow: 'inset 0 0 0 1px var(--border)' }}
+                  >
+                    {/* Compact Porcelain / Obsidian Theme Cards */}
+                    <div className="grid grid-cols-2 gap-2.5 p-3">
+                      {(['light', 'dark'] as ThemeMode[]).map((t) => {
+                        const active = theme === t;
+                        const isLight = t === 'light';
+                        return (
+                          <button
+                            key={t}
+                            type="button"
+                            onClick={() => {
+                              setTheme(t);
+                              persistPatch(
+                                { theme: t },
+                                isLight ? '已切换浅色 · Porcelain' : '已切换深色 · Obsidian',
+                              );
+                            }}
+                            className="p-2 rounded-[10px] text-left cursor-pointer transition-all hover:opacity-95"
                             style={{
-                              background: isLight ? '#FFFFFF' : '#16171A',
-                              borderColor: isLight ? 'rgba(24,24,27,0.08)' : 'rgba(255,255,255,0.08)',
+                              background: 'var(--bg-canvas)',
+                              boxShadow: active
+                                ? 'inset 0 0 0 1.5px var(--accent)'
+                                : 'inset 0 0 0 1px var(--border)',
                             }}
                           >
                             <div
-                              className="w-1/3 p-1.5 space-y-1 border-r"
+                              className="h-[50px] rounded-[6px] border mb-2 flex overflow-hidden"
                               style={{
-                                background: isLight ? '#F5F5F3' : '#111214',
-                                borderColor: isLight ? 'rgba(24,24,27,0.06)' : 'rgba(255,255,255,0.06)',
+                                background: isLight ? '#FFFFFF' : '#16171A',
+                                borderColor: isLight ? 'rgba(24,24,27,0.08)' : 'rgba(255,255,255,0.08)',
                               }}
                             >
-                              <div className="h-1.5 w-3/4 rounded-full" style={{ background: isLight ? '#D4D4D8' : '#3F3F46' }} />
                               <div
-                                className="h-3 w-full rounded"
+                                className="w-[32%] p-1.5 space-y-1 border-r"
                                 style={{
-                                  background: isLight ? '#FFFFFF' : '#202228',
-                                  boxShadow: isLight ? '0 1px 2px rgba(0,0,0,0.06)' : 'none',
+                                  background: isLight ? '#F5F5F3' : '#111214',
+                                  borderColor: isLight ? 'rgba(24,24,27,0.06)' : 'rgba(255,255,255,0.06)',
                                 }}
-                              />
-                              <div className="h-1.5 w-2/3 rounded-full" style={{ background: isLight ? '#E4E4E7' : '#27272A' }} />
-                            </div>
-                            <div className="flex-1 p-2 flex flex-col justify-between">
-                              <div className="space-y-1">
-                                <div className="h-1.5 w-2/3 rounded-full" style={{ background: isLight ? '#E4E4E7' : '#3F3F46' }} />
-                                <div className="h-1.5 w-1/2 rounded-full" style={{ background: isLight ? '#F4F4F5' : '#27272A' }} />
-                              </div>
-                              <div
-                                className="h-4 rounded-md border"
-                                style={{
-                                  background: isLight ? '#FFFFFF' : '#1E2025',
-                                  borderColor: isLight ? 'rgba(24,24,27,0.08)' : 'rgba(255,255,255,0.08)',
-                                }}
-                              />
-                            </div>
-                          </div>
-                          <div className="flex items-center justify-between">
-                            <div>
-                              <div className="text-[12.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
-                                {isLight ? '浅色 · Porcelain' : '深色 · Obsidian'}
-                              </div>
-                              <div className="text-[11px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
-                                {isLight ? '温润瓷白，适合日间长阅读' : '低眩光中性石墨黑，夜间护眼'}
-                              </div>
-                            </div>
-                            {active && (
-                              <span
-                                className="w-5 h-5 rounded-full flex items-center justify-center text-white shrink-0"
-                                style={{ background: 'var(--accent)' }}
                               >
-                                <Check size={11.5} />
-                              </span>
-                            )}
-                          </div>
-                        </button>
-                      );
-                    })}
+                                <div
+                                  className="h-1 w-2/3 rounded-full"
+                                  style={{ background: isLight ? '#D4D4D8' : '#3F3F46' }}
+                                />
+                                <div
+                                  className="h-2.5 w-full rounded-[3px]"
+                                  style={{
+                                    background: isLight ? '#FFFFFF' : '#22242A',
+                                    boxShadow: isLight ? '0 1px 2px rgba(0,0,0,0.06)' : 'none',
+                                  }}
+                                />
+                                <div
+                                  className="h-1 w-1/2 rounded-full"
+                                  style={{ background: isLight ? '#E4E4E7' : '#27272A' }}
+                                />
+                              </div>
+                              <div className="flex-1 p-1.5 flex flex-col justify-between">
+                                <div className="space-y-1">
+                                  <div
+                                    className="h-1 w-3/5 rounded-full"
+                                    style={{ background: isLight ? '#E4E4E7' : '#3F3F46' }}
+                                  />
+                                  <div
+                                    className="h-1 w-2/5 rounded-full"
+                                    style={{ background: isLight ? '#F4F4F5' : '#27272A' }}
+                                  />
+                                </div>
+                                <div
+                                  className="h-3 rounded-[4px] border"
+                                  style={{
+                                    background: isLight ? '#FFFFFF' : '#1E2025',
+                                    borderColor: isLight ? 'rgba(24,24,27,0.08)' : 'rgba(255,255,255,0.08)',
+                                  }}
+                                />
+                              </div>
+                            </div>
+
+                            <div className="flex items-center justify-between px-0.5">
+                              <div>
+                                <div className="text-[12px] font-medium" style={{ color: 'var(--text-primary)' }}>
+                                  {isLight ? '浅色 · Porcelain' : '深色 · Obsidian'}
+                                </div>
+                                <div className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                                  {isLight ? '温润瓷白，适合日间长阅读' : '中性低眩光石墨黑'}
+                                </div>
+                              </div>
+                              {active && (
+                                <span
+                                  className="w-4 h-4 rounded-full inline-flex items-center justify-center text-white shrink-0"
+                                  style={{ background: 'var(--accent)' }}
+                                >
+                                  <Check size={10} strokeWidth={3} />
+                                </span>
+                              )}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {/* Inline Accent Preset Row */}
+                    <div
+                      className="flex items-center justify-between gap-4 px-3.5 py-3 border-t"
+                      style={{ borderColor: 'var(--border-subtle)' }}
+                    >
+                      <div className="min-w-0">
+                        <div className="text-[13px] font-medium">点缀色</div>
+                        <div className="text-[11.5px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                          仅用于焦点态与活跃标识
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {(
+                          [
+                            { id: 'indigo' as AccentPreset, label: '海湾靛蓝', swatch: '#2F5CE0' },
+                            { id: 'teal' as AccentPreset, label: '沉静青瓷', swatch: '#0D7A71' },
+                            { id: 'clay' as AccentPreset, label: '温润陶釉', swatch: '#C05633' },
+                          ] as const
+                        ).map((acc) => {
+                          const active = accentPreset === acc.id;
+                          return (
+                            <button
+                              key={acc.id}
+                              type="button"
+                              onClick={() => {
+                                setAccentPreset(acc.id);
+                                persistPatch({ accentPreset: acc.id }, `点缀色：${acc.label}`);
+                              }}
+                              className="h-7 pl-2 pr-2.5 rounded-full inline-flex items-center gap-1.5 text-[11.5px] font-medium cursor-pointer transition-all"
+                              style={{
+                                background: 'var(--bg-elevated)',
+                                color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                                boxShadow: active
+                                  ? 'inset 0 0 0 1.5px var(--accent)'
+                                  : 'inset 0 0 0 1px var(--border)',
+                              }}
+                            >
+                              <span
+                                className="w-2.5 h-2.5 rounded-full shrink-0"
+                                style={{ background: acc.swatch }}
+                              />
+                              <span>{acc.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Inline Font Segmented Row */}
+                    <div
+                      className="flex items-center justify-between gap-4 px-3.5 py-3 border-t"
+                      style={{ borderColor: 'var(--border-subtle)' }}
+                    >
+                      <div className="min-w-0">
+                        <div className="text-[13px] font-medium">界面字体</div>
+                        <div className="text-[11.5px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                          英文与代码内置 Inter + JetBrains Mono
+                        </div>
+                      </div>
+                      <div
+                        className="inline-flex items-center p-[2.5px] rounded-[8px] gap-0.5 shrink-0"
+                        style={{ background: 'var(--bg-hover)' }}
+                      >
+                        {FONT_OPTIONS.map((opt) => {
+                          const active = fontPreset === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() => {
+                                setFontPreset(opt.id);
+                                persistPatch({ fontPreset: opt.id }, `字体：${opt.meta}`);
+                              }}
+                              className="h-[26px] px-2.5 rounded-[6px] text-[12px] cursor-pointer transition-all whitespace-nowrap"
+                              style={{
+                                background: active ? 'var(--bg-elevated)' : 'transparent',
+                                color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                                fontWeight: active ? 550 : 450,
+                                boxShadow: active ? 'var(--shadow-row)' : 'none',
+                              }}
+                            >
+                              {opt.shortLabel}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Live Single-Line Font Preview Strip */}
+                    <div
+                      className="px-3.5 py-2 border-t rounded-b-[12px] flex items-center justify-between gap-3"
+                      style={{ background: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
+                    >
+                      <span
+                        className="text-[13px] truncate"
+                        style={{ fontFamily: activeFontOpt.previewFamily, color: 'var(--text-primary)' }}
+                      >
+                        清晰克制的中文排版体验 · Cove 0.5
+                      </span>
+                      <span className="text-[10.5px] font-mono shrink-0" style={{ color: 'var(--text-muted)' }}>
+                        {activeFontOpt.meta}
+                      </span>
+                    </div>
                   </div>
                 </div>
 
-                {/* Curated Accent Presets */}
+                {/* Group 2: 语言与提醒 */}
                 <div>
-                  <div className="text-[12.5px] font-semibold mb-2.5">点缀色方案</div>
-                  <div className="grid grid-cols-3 gap-2.5">
-                    {(
-                      [
-                        { id: 'indigo' as AccentPreset, label: '海湾靛蓝', swatch: '#2F5CE0', desc: '经典深邃（推荐）' },
-                        { id: 'teal' as AccentPreset, label: '沉静青瓷', swatch: '#0D7A71', desc: '清朗冷静' },
-                        { id: 'clay' as AccentPreset, label: '温润陶釉', swatch: '#C05633', desc: '人文暖调' },
-                      ] as const
-                    ).map((acc) => {
-                      const active = accentPreset === acc.id;
-                      return (
+                  <div className="text-[11.5px] font-semibold mb-2" style={{ color: 'var(--text-muted)' }}>
+                    语言与提醒
+                  </div>
+                  <div
+                    className="rounded-[12px]"
+                    style={{ background: 'var(--bg-surface)', boxShadow: 'inset 0 0 0 1px var(--border)' }}
+                  >
+                    {/* AI Reply Language */}
+                    <div className="flex items-center justify-between gap-4 px-3.5 py-3">
+                      <div className="min-w-0">
+                        <div className="text-[13px] font-medium">AI 回复语言</div>
+                        <div className="text-[11.5px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                          统一主控回复与子 Worker 派发指令的语言
+                        </div>
+                      </div>
+                      <div
+                        className="inline-flex items-center p-[2.5px] rounded-[8px] gap-0.5 shrink-0"
+                        style={{ background: 'var(--bg-hover)' }}
+                      >
+                        {(
+                          [
+                            { value: 'zh-CN', label: '简体中文' },
+                            { value: 'auto', label: '跟随输入' },
+                            { value: 'en', label: 'English' },
+                          ] as const
+                        ).map((opt) => {
+                          const active = responseLanguage === opt.value;
+                          return (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              onClick={() => {
+                                setResponseLanguage(opt.value);
+                                persistPatch({ responseLanguage: opt.value }, `语言已设为 ${opt.label}`);
+                              }}
+                              className="h-[26px] px-2.5 rounded-[6px] text-[12px] cursor-pointer transition-all whitespace-nowrap"
+                              style={{
+                                background: active ? 'var(--bg-elevated)' : 'transparent',
+                                color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                                fontWeight: active ? 550 : 450,
+                                boxShadow: active ? 'var(--shadow-row)' : 'none',
+                              }}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Desktop Notifications */}
+                    <div
+                      className="flex items-center justify-between gap-4 px-3.5 py-3 border-t"
+                      style={{ borderColor: 'var(--border-subtle)' }}
+                    >
+                      <div className="min-w-0">
+                        <div className="text-[13px] font-medium flex items-center gap-2">
+                          <span>桌面通知</span>
+                          {notifPerm !== 'unsupported' && (
+                            <span
+                              className="text-[10.5px] font-medium px-1.5 py-[1px] rounded-full"
+                              style={{
+                                background:
+                                  notifPerm === 'granted'
+                                    ? 'var(--status-ok-bg)'
+                                    : notifPerm === 'denied'
+                                      ? 'var(--status-err-bg)'
+                                      : 'var(--bg-hover)',
+                                color:
+                                  notifPerm === 'granted'
+                                    ? 'var(--status-ok)'
+                                    : notifPerm === 'denied'
+                                      ? 'var(--status-err)'
+                                      : 'var(--text-muted)',
+                              }}
+                            >
+                              {notifPerm === 'granted' ? '已授权' : notifPerm === 'denied' ? '已拦截' : '待授权'}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11.5px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                          后台会话需要审批、提问确认或出错时弹出系统提醒
+                        </div>
+                      </div>
+                      <ToggleSwitch checked={notifyDesktop} onChange={handleToggleDesktopNotify} />
+                    </div>
+
+                    {/* Chime Sound */}
+                    <div
+                      className="flex items-center justify-between gap-4 px-3.5 py-3 border-t"
+                      style={{ borderColor: 'var(--border-subtle)' }}
+                    >
+                      <div className="min-w-0">
+                        <div className="text-[13px] font-medium">提示音</div>
+                        <div className="text-[11.5px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                          有新的待确认事项时播放轻柔提示音
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
                         <button
-                          key={acc.id}
                           type="button"
                           onClick={() => {
-                            setAccentPreset(acc.id);
-                            persistPatch({ accentPreset: acc.id }, `已切换点缀色：${acc.label}`);
+                            playGentleChime();
+                            flashNotice('已播放提示音');
                           }}
-                          className="p-2.5 rounded-xl flex items-center gap-2.5 text-left cursor-pointer transition-all hover:opacity-95"
-                          style={{
-                            background: 'var(--bg-surface)',
-                            boxShadow: active ? 'inset 0 0 0 1.5px var(--accent)' : 'inset 0 0 0 1px var(--border)',
-                          }}
+                          className="h-6 px-2 rounded-[6px] text-[11px] font-medium cursor-pointer hover:text-[var(--text-primary)]"
+                          style={{ background: 'var(--bg-hover)', color: 'var(--text-secondary)' }}
                         >
-                          <span
-                            className="w-4 h-4 rounded-full shrink-0"
-                            style={{ background: acc.swatch }}
-                          />
-                          <div className="min-w-0 flex-1">
-                            <div className="text-[12px] font-medium truncate" style={{ color: 'var(--text-primary)' }}>
-                              {acc.label}
-                            </div>
-                            <div className="text-[10.5px] truncate" style={{ color: 'var(--text-muted)' }}>
-                              {acc.desc}
-                            </div>
-                          </div>
+                          试听
                         </button>
-                      );
-                    })}
+                        <ToggleSwitch
+                          checked={notifySound}
+                          onChange={(v) => {
+                            setNotifySound(v);
+                            if (v) playGentleChime();
+                            persistPatch({ notifySound: v }, v ? '已开启提示音' : '已关闭提示音');
+                          }}
+                        />
+                      </div>
+                    </div>
+
+                    {/* Worker Done Badge */}
+                    <div
+                      className="flex items-center justify-between gap-4 px-3.5 py-3 border-t"
+                      style={{ borderColor: 'var(--border-subtle)' }}
+                    >
+                      <div className="min-w-0">
+                        <div className="text-[13px] font-medium">子 Worker 完成计入未读</div>
+                        <div className="text-[11.5px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                          开启后，子 Worker 正常完成也会点亮顶部铃铛未读红点
+                        </div>
+                      </div>
+                      <ToggleSwitch
+                        checked={notifyWorkerDone}
+                        onChange={(v) => {
+                          setNotifyWorkerDone(v);
+                          persistPatch({ notifyWorkerDone: v }, v ? '已开启完成计入未读' : '已设为静默记录');
+                        }}
+                      />
+                    </div>
                   </div>
                 </div>
+              </div>
+            )}
 
-                {/* Font Preset Selector with Live CJK+Latin Sample */}
+            {/* ==================== TAB 2: 编排与权限 ==================== */}
+            {section === 'orchestration' && (
+              <div className="space-y-5 max-w-[620px]">
+                {/* Group 1: 新会话默认权限 */}
                 <div>
-                  <div className="flex items-center justify-between mb-2.5">
-                    <div className="text-[12.5px] font-semibold">界面字体风格</div>
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-[11.5px] font-semibold" style={{ color: 'var(--text-muted)' }}>
+                      新会话默认权限
+                    </span>
                     <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                      英文与数字内置 Inter Variable + JetBrains Mono
+                      每个会话仍可在输入框底部临时覆盖
                     </span>
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    {FONT_PRESET_OPTIONS.map((opt) => {
-                      const active = fontPreset === opt.id;
+                  <div
+                    className="rounded-[12px] overflow-hidden grid grid-cols-1 sm:grid-cols-2 gap-[1px]"
+                    style={{
+                      background: 'var(--border-subtle)',
+                      boxShadow: '0 0 0 1px var(--border)',
+                    }}
+                  >
+                    {(
+                      [
+                        {
+                          value: 'bypassPermissions' as PermissionMode,
+                          label: '全部放行含 Bash',
+                          badge: '推荐',
+                          desc: '自动执行文件修改、构建与测试，免反复审批',
+                        },
+                        {
+                          value: 'acceptEdits' as PermissionMode,
+                          label: '允许改文件',
+                          desc: '自动放行代码编辑，执行 Shell 命令时拦截确认',
+                        },
+                        {
+                          value: 'default' as PermissionMode,
+                          label: '默认询问',
+                          desc: '完全遵循对应 CLI 自身的默认交互确认策略',
+                        },
+                        {
+                          value: 'plan' as PermissionMode,
+                          label: '只读规划',
+                          desc: '仅阅读与分析代码，禁止写文件或执行命令',
+                        },
+                      ] as const
+                    ).map((opt) => {
+                      const active = defaultPermissionMode === opt.value;
                       return (
                         <button
-                          key={opt.id}
+                          key={opt.value}
                           type="button"
                           onClick={() => {
-                            setFontPreset(opt.id);
-                            persistPatch({ fontPreset: opt.id }, `已切换字体：${opt.label}`);
+                            setDefaultPermissionMode(opt.value);
+                            persistPatch({ defaultPermissionMode: opt.value }, `默认权限：${opt.label}`);
                           }}
-                          className="p-3 rounded-xl text-left cursor-pointer transition-all hover:opacity-95"
-                          style={{
-                            background: active ? 'var(--accent-soft)' : 'var(--bg-surface)',
-                            boxShadow: active ? 'inset 0 0 0 1.5px var(--accent-border)' : 'inset 0 0 0 1px var(--border)',
-                          }}
+                          className="p-3 text-left cursor-pointer transition-colors flex items-start gap-2.5 hover:bg-[var(--bg-hover)]"
+                          style={{ background: active ? 'var(--bg-canvas)' : 'var(--bg-surface)' }}
                         >
-                          <div className="flex items-center justify-between gap-2 mb-1.5">
-                            <div className="flex items-center gap-1.5">
-                              <span
-                                className="text-[13px] font-semibold"
-                                style={{ color: active ? 'var(--accent)' : 'var(--text-primary)' }}
-                              >
-                                {opt.label}
-                              </span>
-                              {opt.badge && (
+                          <span
+                            className="w-[15px] h-[15px] rounded-full mt-0.5 shrink-0 transition-shadow"
+                            style={{
+                              boxShadow: active
+                                ? 'inset 0 0 0 4.5px var(--accent)'
+                                : 'inset 0 0 0 1.5px var(--border-strong)',
+                            }}
+                          />
+                          <div className="min-w-0">
+                            <div className="text-[12.5px] font-medium flex items-center gap-1.5">
+                              <span>{opt.label}</span>
+                              {'badge' in opt && opt.badge && (
                                 <span
-                                  className="text-[10px] font-medium px-1.5 py-0 rounded-full"
-                                  style={{ background: 'var(--accent)', color: '#fff' }}
+                                  className="text-[10px] font-medium px-1.5 py-[0.5px] rounded-full"
+                                  style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
                                 >
                                   {opt.badge}
                                 </span>
                               )}
                             </div>
-                            {active && <Check size={14} style={{ color: 'var(--accent)' }} />}
-                          </div>
-                          <div
-                            className="text-[14px] px-2.5 py-1.5 rounded-lg mb-1.5 truncate"
-                            style={{
-                              fontFamily: opt.previewFamily,
-                              background: 'var(--bg-canvas)',
-                              boxShadow: 'inset 0 0 0 1px var(--border)',
-                              color: 'var(--text-primary)',
-                            }}
-                          >
-                            {opt.sample}
-                          </div>
-                          <div className="text-[11px] leading-snug" style={{ color: 'var(--text-muted)' }}>
-                            {opt.desc}
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* 2. 身份与头像 */}
-            {section === 'identity' && (
-              <div className="space-y-6 max-w-[660px]">
-                <input
-                  ref={avatarInputRef}
-                  type="file"
-                  accept="image/png,image/jpeg,image/webp,image/gif"
-                  className="hidden"
-                  onChange={handleAvatarFileSelected}
-                />
-
-                {/* Lead Display Name */}
-                <div
-                  className="p-4 rounded-xl border space-y-3"
-                  style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
-                >
-                  <div className="text-[13px] font-semibold">协调角色名称</div>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="text"
-                      maxLength={24}
-                      value={leadDisplayName}
-                      onChange={(e) => setLeadDisplayName(e.target.value)}
-                      placeholder="Lead"
-                      className="flex-1 px-3 py-1.5 rounded-lg border text-[13px] outline-none"
-                      style={{ background: 'var(--bg-canvas)', borderColor: 'var(--border-strong)' }}
-                    />
-                    <button
-                      type="button"
-                      disabled={saving}
-                      onClick={() =>
-                        persistPatch({ leadDisplayName: leadDisplayName.trim() || 'Lead' }, '名称已保存')
-                      }
-                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-[12.5px] font-medium text-white cursor-pointer disabled:opacity-60"
-                      style={{ background: 'var(--accent)' }}
-                    >
-                      <Save size={13} />
-                      <span>保存</span>
-                    </button>
-                  </div>
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    <span className="text-[11.5px] mr-1" style={{ color: 'var(--text-muted)' }}>
-                      快捷名称：
-                    </span>
-                    {['Lead', '指挥官', '总管', '架构师'].map((presetName) => {
-                      const active = leadDisplayName.trim() === presetName;
-                      return (
-                        <button
-                          key={presetName}
-                          type="button"
-                          onClick={() => {
-                            setLeadDisplayName(presetName);
-                            persistPatch({ leadDisplayName: presetName }, `已设为「${presetName}」`);
-                          }}
-                          className="px-2.5 py-0.5 rounded-full border text-[11.5px] cursor-pointer transition-colors hover:border-[var(--accent)]"
-                          style={{
-                            background: active ? 'var(--accent-soft)' : 'var(--bg-elevated)',
-                            borderColor: active ? 'var(--accent)' : 'var(--border-strong)',
-                            color: active ? 'var(--accent)' : 'var(--text-secondary)',
-                          }}
-                        >
-                          {presetName}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* Role Avatars */}
-                <div className="space-y-3">
-                  <div>
-                    <div className="text-[13px] font-semibold">角色头像</div>
-                    <div className="text-[11.5px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
-                      先选中下方角色卡片，再点击内置头像（即时生效）或上传自定义图片
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                    {(
-                      [
-                        { role: 'lead' as AvatarRole, label: leadDisplayName.trim() || 'Lead', sub: '项目协调者' },
-                        { role: 'user' as AvatarRole, label: '我（用户）', sub: '聊天与侧栏底栏' },
-                        { role: 'worker' as AvatarRole, label: '子 Worker', sub: '隔离执行节点' },
-                      ] as const
-                    ).map((item) => {
-                      const selected = activeAvatarRole === item.role;
-                      const val = getRoleAvatarValue(item.role);
-                      const isUploading = uploadingAvatarRole === item.role;
-                      return (
-                        <div
-                          key={item.role}
-                          onClick={() => setActiveAvatarRole(item.role)}
-                          className="p-3 rounded-xl border flex items-center gap-2.5 cursor-pointer transition-all"
-                          style={{
-                            background: selected ? 'var(--accent-soft)' : 'var(--bg-surface)',
-                            borderColor: selected ? 'var(--accent)' : 'var(--border)',
-                          }}
-                        >
-                          <RoleAvatar
-                            value={val}
-                            role={item.role}
-                            size={40}
-                            rounded={item.role === 'user' ? 'full' : 'xl'}
-                            title={item.label}
-                          />
-                          <div className="min-w-0 flex-1">
-                            <div className="text-[12.5px] font-semibold truncate">{item.label}</div>
-                            <div className="text-[10.5px] truncate" style={{ color: 'var(--text-muted)' }}>
-                              {item.sub}
+                            <div className="text-[11.5px] mt-0.5 leading-snug" style={{ color: 'var(--text-muted)' }}>
+                              {opt.desc}
                             </div>
                           </div>
-                          {onUploadAvatar && (
-                            <button
-                              type="button"
-                              disabled={isUploading}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleTriggerAvatarUpload(item.role);
-                              }}
-                              className="p-1.5 rounded-lg border cursor-pointer hover:bg-[var(--bg-hover)] disabled:opacity-50 shrink-0"
-                              style={{
-                                background: 'var(--bg-elevated)',
-                                borderColor: 'var(--border-strong)',
-                                color: 'var(--text-secondary)',
-                              }}
-                              title="上传自定义图片 (PNG/JPG/WebP/GIF, ≤5MB)"
-                            >
-                              <Upload size={13} />
-                            </button>
-                          )}
-                        </div>
+                        </button>
                       );
                     })}
                   </div>
-
-                  {/* 10 Built-in SVG Avatar Presets */}
-                  <div
-                    className="p-3.5 rounded-xl border"
-                    style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
-                  >
-                    <div className="text-[11.5px] font-medium mb-2.5" style={{ color: 'var(--text-secondary)' }}>
-                      为「
-                      {activeAvatarRole === 'lead'
-                        ? leadDisplayName.trim() || 'Lead'
-                        : activeAvatarRole === 'user'
-                          ? '我（用户）'
-                          : '子 Worker'}
-                      」选择内置头像：
-                    </div>
-                    <div className="grid grid-cols-5 gap-2">
-                      {AVATAR_PRESETS.map((preset) => {
-                        const presetVal = `preset:${preset.id}`;
-                        const active = getRoleAvatarValue(activeAvatarRole) === presetVal;
-                        return (
-                          <button
-                            key={preset.id}
-                            type="button"
-                            onClick={() => handleSelectAvatarPreset(activeAvatarRole, presetVal)}
-                            className="flex flex-col items-center gap-1.5 py-2 px-1 rounded-xl border cursor-pointer transition-all hover:border-[var(--accent)]"
-                            style={{
-                              background: active ? 'var(--accent-soft)' : 'var(--bg-elevated)',
-                              borderColor: active ? 'var(--accent)' : 'var(--border)',
-                            }}
-                          >
-                            <RoleAvatar
-                              value={presetVal}
-                              role={activeAvatarRole}
-                              size={34}
-                              rounded={activeAvatarRole === 'user' ? 'full' : 'lg'}
-                            />
-                            <span
-                              className="text-[11px] font-medium"
-                              style={{ color: active ? 'var(--accent)' : 'var(--text-secondary)' }}
-                            >
-                              {preset.label}
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* 3. 编排与权限 */}
-            {section === 'orchestration' && (
-              <div className="space-y-6 max-w-[660px]">
-                {/* Orchestration Toggles */}
-                <div
-                  className="rounded-xl border divide-y"
-                  style={{
-                    background: 'var(--bg-surface)',
-                    borderColor: 'var(--border)',
-                  }}
-                >
-                  <div className="p-4 flex items-start justify-between gap-4">
-                    <div className="space-y-1">
-                      <div className="text-[13px] font-semibold">
-                        严格编排模式（Lead Strict Orchestration）
-                      </div>
-                      <div className="text-[12px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-                        开启后，{leadDisplayName.trim() || 'Lead'} 将在独立协调目录运行，并物理禁用
-                        Edit / Write / NotebookEdit / Agent / Task / Skill
-                        工具，强制通过隔离 Git Worktree 子 Worker 异步执行开发与审查，绝不污染主仓库。
-                      </div>
-                    </div>
-                    <ToggleSwitch
-                      checked={leadStrictOrchestration}
-                      onChange={(v) => {
-                        setLeadStrictOrchestration(v);
-                        persistPatch({ leadStrictOrchestration: v }, v ? '已开启严格编排模式' : '已关闭严格编排模式');
-                      }}
-                    />
-                  </div>
-
-                  <div className="p-4 flex items-start justify-between gap-4" style={{ borderColor: 'var(--border)' }}>
-                    <div className="space-y-1">
-                      <div className="text-[13px] font-semibold">
-                        子 Worker 完成后自动唤醒 {leadDisplayName.trim() || 'Lead'} 汇报
-                      </div>
-                      <div className="text-[12px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-                        子 Worker 完成或失败时自动发送 [worker_done] 汇报；若正在与你对话，会自动排队等待当前轮次结束，绝不中断输入。
-                      </div>
-                    </div>
-                    <ToggleSwitch
-                      checked={leadAutoReport}
-                      onChange={(v) => {
-                        setLeadAutoReport(v);
-                        persistPatch({ leadAutoReport: v }, v ? '已开启自动唤醒汇报' : '已关闭自动唤醒汇报');
-                      }}
-                    />
-                  </div>
                 </div>
 
-                {/* AI Reply & Dispatch Language */}
+                {/* Group 2: Lead 主控编排 */}
                 <div>
-                  <div className="text-[13px] font-semibold mb-1">AI 回复与子 Worker 派发语言</div>
-                  <div className="text-[11.5px] mb-2.5" style={{ color: 'var(--text-muted)' }}>
-                    默认强制简体中文，避免主控用英文派发 Worker 或中英混杂回复
+                  <div className="text-[11.5px] font-semibold mb-2" style={{ color: 'var(--text-muted)' }}>
+                    Lead 主控编排
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                    {(
-                      [
-                        { value: 'zh-CN', label: '简体中文（默认）', desc: '主控回复、派发指令与 Worker 输出统一中文' },
-                        { value: 'auto', label: '跟随用户输入', desc: '自动匹配当前用户提问所使用的语言' },
-                        { value: 'en', label: 'English', desc: '主控与子 Worker 统一使用英文沟通' },
-                      ] as const
-                    ).map((opt) => {
-                      const active = responseLanguage === opt.value;
-                      return (
-                        <button
-                          key={opt.value}
-                          type="button"
-                          onClick={() => {
-                            setResponseLanguage(opt.value);
-                            persistPatch({ responseLanguage: opt.value }, `语言已设为「${opt.label}」`);
-                          }}
-                          className="p-3 rounded-xl border text-left cursor-pointer transition-all hover:border-[var(--accent)]"
-                          style={{
-                            background: active ? 'var(--accent-soft)' : 'var(--bg-surface)',
-                            borderColor: active ? 'var(--accent)' : 'var(--border)',
-                          }}
-                        >
-                          <div className="flex items-center justify-between gap-1">
-                            <span className="text-[12.5px] font-semibold">{opt.label}</span>
-                            {active && <Check size={13} style={{ color: 'var(--accent)' }} />}
-                          </div>
-                          <div className="text-[11px] mt-1 leading-snug" style={{ color: 'var(--text-muted)' }}>
-                            {opt.desc}
-                          </div>
-                        </button>
-                      );
-                    })}
+                  <div
+                    className="rounded-[12px]"
+                    style={{ background: 'var(--bg-surface)', boxShadow: 'inset 0 0 0 1px var(--border)' }}
+                  >
+                    <div className="flex items-center justify-between gap-4 px-3.5 py-3">
+                      <div className="min-w-0">
+                        <div className="text-[13px] font-medium">严格编排模式</div>
+                        <div className="text-[11.5px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                          主控仅负责规划与派发，代码修改强制交由隔离 Git Worktree 子 Worker 执行
+                        </div>
+                      </div>
+                      <ToggleSwitch
+                        checked={leadStrictOrchestration}
+                        onChange={(v) => {
+                          setLeadStrictOrchestration(v);
+                          persistPatch(
+                            { leadStrictOrchestration: v },
+                            v ? '已开启严格编排模式' : '已关闭严格编排模式',
+                          );
+                        }}
+                      />
+                    </div>
+
+                    <div
+                      className="flex items-center justify-between gap-4 px-3.5 py-3 border-t"
+                      style={{ borderColor: 'var(--border-subtle)' }}
+                    >
+                      <div className="min-w-0">
+                        <div className="text-[13px] font-medium">子 Worker 完成后自动汇报</div>
+                        <div className="text-[11.5px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                          任务结束自动排队唤醒 Lead 汇总验收，不中断你的当前输入
+                        </div>
+                      </div>
+                      <ToggleSwitch
+                        checked={leadAutoReport}
+                        onChange={(v) => {
+                          setLeadAutoReport(v);
+                          persistPatch({ leadAutoReport: v }, v ? '已开启自动汇报' : '已关闭自动汇报');
+                        }}
+                      />
+                    </div>
                   </div>
                 </div>
 
-                {/* Worker Model Dispatch Strategy */}
-                <div className="space-y-2.5">
-                  <div>
-                    <div className="text-[13px] font-semibold">子 Worker 模型分派策略</div>
-                    <div className="text-[11.5px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
-                      决定主控派发子 Worker 时默认采用哪种 CLI 与模型
-                    </div>
+                {/* Group 3: 子 Worker 调度策略 */}
+                <div>
+                  <div className="text-[11.5px] font-semibold mb-2" style={{ color: 'var(--text-muted)' }}>
+                    子 Worker 调度策略
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                    {(
-                      [
-                        { value: 'inherit', label: '跟随主控（默认）', desc: '完整继承主控当前 CLI、模型、上下文窗口、推理强度与权限' },
-                        { value: 'fixed', label: '独立指定 Worker 参数', desc: '主控用强模型规划，子 Worker 按下方选定的引擎、模型与参数运行' },
-                        { value: 'smart', label: '智能按复杂度路由', desc: '向主控注入本机可用 CLI/模型清单，按任务难度自主选型' },
-                      ] as const
-                    ).map((opt) => {
-                      const active = workerModelStrategy === opt.value;
-                      return (
-                        <button
-                          key={opt.value}
-                          type="button"
-                          onClick={() => {
-                            setWorkerModelStrategy(opt.value);
-                            persistPatch({ workerModelStrategy: opt.value }, `子 Worker 策略已设为「${opt.label}」`);
-                          }}
-                          className="p-3 rounded-xl border text-left cursor-pointer transition-all hover:border-[var(--accent)]"
-                          style={{
-                            background: active ? 'var(--accent-soft)' : 'var(--bg-surface)',
-                            borderColor: active ? 'var(--accent)' : 'var(--border)',
-                          }}
-                        >
-                          <div className="flex items-center justify-between gap-1">
-                            <span className="text-[12.5px] font-semibold">{opt.label}</span>
-                            {active && <Check size={13} style={{ color: 'var(--accent)' }} />}
-                          </div>
-                          <div className="text-[11px] mt-1 leading-snug" style={{ color: 'var(--text-muted)' }}>
-                            {opt.desc}
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  {workerModelStrategy === 'fixed' && (
-                    <div
-                      className="p-4 rounded-xl border space-y-4"
-                      style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
-                    >
-                      {/* Row 1: Selectable CLI Engine Pills */}
-                      <div>
-                        <div className="text-[11.5px] font-semibold mb-1.5" style={{ color: 'var(--text-secondary)' }}>
-                          1. 默认 Worker CLI 引擎（仅展示本机已就绪 CLI）
+                  <div
+                    className="rounded-[12px]"
+                    style={{ background: 'var(--bg-surface)', boxShadow: 'inset 0 0 0 1px var(--border)' }}
+                  >
+                    <div className="flex items-center justify-between gap-4 px-3.5 py-3">
+                      <div className="min-w-0">
+                        <div className="text-[13px] font-medium">模型分派方式</div>
+                        <div className="text-[11.5px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                          {workerStrategyDesc}
                         </div>
-                        <div className="flex flex-wrap gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setWorkerDefaultAdapterId('');
-                              setWorkerDefaultModel('');
+                      </div>
+                      <div
+                        className="inline-flex items-center p-[2.5px] rounded-[8px] gap-0.5 shrink-0"
+                        style={{ background: 'var(--bg-hover)' }}
+                      >
+                        {(
+                          [
+                            { value: 'inherit', label: '跟随主控' },
+                            { value: 'fixed', label: '独立指定' },
+                            { value: 'smart', label: '智能路由' },
+                          ] as const
+                        ).map((opt) => {
+                          const active = workerModelStrategy === opt.value;
+                          return (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              onClick={() => {
+                                setWorkerModelStrategy(opt.value);
+                                persistPatch({ workerModelStrategy: opt.value }, `分派策略：${opt.label}`);
+                              }}
+                              className="h-[26px] px-2.5 rounded-[6px] text-[12px] cursor-pointer transition-all whitespace-nowrap"
+                              style={{
+                                background: active ? 'var(--bg-elevated)' : 'transparent',
+                                color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                                fontWeight: active ? 550 : 450,
+                                boxShadow: active ? 'var(--shadow-row)' : 'none',
+                              }}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Clean 5-Row Inline Drawer for 'fixed' Strategy (Zero native <select>) */}
+                    {workerModelStrategy === 'fixed' && (
+                      <div
+                        className="border-t rounded-b-[12px]"
+                        style={{ background: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
+                      >
+                        <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-[12px]">
+                          <span className="font-medium" style={{ color: 'var(--text-secondary)' }}>
+                            默认 CLI 引擎
+                          </span>
+                          <CustomSelect
+                            value={workerDefaultAdapterId}
+                            options={workerEngineOptions}
+                            onChange={(val) => {
+                              setWorkerDefaultAdapterId(val);
+                              const targetAd = adapters.find((a) => a.id === val);
+                              const nextModel = targetAd?.defaultModel || '';
+                              setWorkerDefaultModel(nextModel);
                               persistPatch(
                                 {
                                   workerModelStrategy: 'fixed',
-                                  workerDefaultAdapterId: '',
-                                  workerDefaultModel: '',
+                                  workerDefaultAdapterId: val,
+                                  workerDefaultModel: nextModel,
                                 },
-                                'Worker 引擎已设为跟随主控',
+                                val ? `Worker 引擎：${targetAd?.name || val}` : 'Worker 引擎已设为跟随主控',
                               );
                             }}
-                            className="px-2.5 py-1 rounded-lg border text-[12px] font-medium cursor-pointer transition-colors"
-                            style={{
-                              background: workerDefaultAdapterId === '' ? 'var(--accent-soft)' : 'var(--bg-elevated)',
-                              borderColor: workerDefaultAdapterId === '' ? 'var(--accent)' : 'var(--border-strong)',
-                              color: workerDefaultAdapterId === '' ? 'var(--accent)' : 'var(--text-primary)',
-                            }}
-                          >
-                            跟随主控引擎
-                          </button>
-                          {activeWorkerAdapters.map((a) => {
-                            const active = workerDefaultAdapterId === a.id;
-                            return (
-                              <button
-                                key={a.id}
-                                type="button"
-                                onClick={() => {
-                                  setWorkerDefaultAdapterId(a.id);
-                                  const nextModel = a.defaultModel || '';
-                                  setWorkerDefaultModel(nextModel);
-                                  persistPatch(
-                                    {
-                                      workerModelStrategy: 'fixed',
-                                      workerDefaultAdapterId: a.id,
-                                      workerDefaultModel: nextModel,
-                                    },
-                                    `默认 Worker 引擎已设为 ${a.name}`,
-                                  );
-                                }}
-                                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[12px] font-medium cursor-pointer transition-colors"
-                                style={{
-                                  background: active ? 'var(--accent-soft)' : 'var(--bg-elevated)',
-                                  borderColor: active ? 'var(--accent)' : 'var(--border-strong)',
-                                  color: active ? 'var(--accent)' : 'var(--text-primary)',
-                                }}
-                              >
-                                <span
-                                  className="w-1.5 h-1.5 rounded-full shrink-0"
-                                  style={{ background: a.available ? '#10b981' : '#94a3b8' }}
-                                />
-                                <span>{a.name}</span>
-                              </button>
-                            );
-                          })}
+                          />
                         </div>
-                      </div>
 
-                      {/* Row 2: Selectable Model Dropdown + Refresh */}
-                      <div>
-                        <div className="flex items-center justify-between gap-2 mb-1.5">
-                          <span className="text-[11.5px] font-semibold" style={{ color: 'var(--text-secondary)' }}>
-                            2. 默认 Worker 模型（{selectedWorkerAdapter?.name || '跟随主控'}）
-                          </span>
-                          {onRefreshAdapterModels && selectedWorkerAdapter && selectedWorkerAdapter.kind !== 'shell' && (
-                            <button
-                              type="button"
-                              disabled={refreshingWorkerModels}
-                              onClick={async () => {
-                                setRefreshingWorkerModels(true);
-                                try {
-                                  await onRefreshAdapterModels(selectedWorkerAdapter.id);
-                                  flashNotice(`已刷新 ${selectedWorkerAdapter.name} 模型列表`);
-                                } catch (err: any) {
-                                  flashNotice(`刷新失败: ${err.message}`);
-                                } finally {
-                                  setRefreshingWorkerModels(false);
-                                }
-                              }}
-                              className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded border cursor-pointer hover:bg-[var(--bg-hover)] disabled:opacity-50"
-                              style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
-                            >
-                              <RefreshCw size={10.5} className={refreshingWorkerModels ? 'animate-spin' : ''} />
-                              <span>刷新可选模型</span>
-                            </button>
-                          )}
-                        </div>
-                        <select
-                          value={workerDefaultModel}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            setWorkerDefaultModel(val);
-                            persistPatch(
-                              {
-                                workerModelStrategy: 'fixed',
-                                workerDefaultModel: val,
-                              },
-                              val ? `默认 Worker 模型已设为 ${val}` : 'Worker 模型已设为跟随 CLI 默认',
-                            );
-                          }}
-                          className="w-full px-3 py-1.5 rounded-lg border text-[12.5px] font-mono outline-none cursor-pointer"
-                          style={{ background: 'var(--bg-canvas)', borderColor: 'var(--border-strong)' }}
+                        <div
+                          className="flex items-center justify-between gap-3 px-3.5 py-2.5 border-t text-[12px]"
+                          style={{ borderColor: 'var(--border-subtle)' }}
                         >
-                          <option value="">
-                            {getAdapterDisplayDefault(selectedWorkerAdapter)
-                              ? `跟随该 CLI 默认模型 (${getAdapterDisplayDefault(selectedWorkerAdapter)})`
-                              : workerDefaultAdapterId === ''
-                                ? '跟随主控当前模型'
-                                : '跟随该 CLI 默认模型'}
-                          </option>
-                          {workerModelOptions.map((m) => (
-                            <option key={m.id} value={m.id}>
-                              {m.id}
-                              {m.contextWindow ? ` (${Math.round(m.contextWindow / 1000)}K)` : ''}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      {/* Row 3: Selectable Context Window & Effort */}
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                        <div>
-                          <div className="text-[11.5px] font-semibold mb-1.5" style={{ color: 'var(--text-secondary)' }}>
-                            3. 上下文窗口大小
+                          <span className="font-medium" style={{ color: 'var(--text-secondary)' }}>
+                            默认模型
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            {onRefreshAdapterModels &&
+                              selectedWorkerAdapter &&
+                              selectedWorkerAdapter.kind !== 'shell' && (
+                                <button
+                                  type="button"
+                                  disabled={refreshingWorkerModels}
+                                  onClick={async () => {
+                                    setRefreshingWorkerModels(true);
+                                    try {
+                                      await onRefreshAdapterModels(selectedWorkerAdapter.id);
+                                      flashNotice(`已刷新 ${selectedWorkerAdapter.name} 模型列表`);
+                                    } catch (err: any) {
+                                      flashNotice(`刷新失败: ${err.message}`);
+                                    } finally {
+                                      setRefreshingWorkerModels(false);
+                                    }
+                                  }}
+                                  className="cove-btn-ghost w-7 h-7 rounded-[7px] inline-flex items-center justify-center cursor-pointer disabled:opacity-50"
+                                  style={{ color: 'var(--text-muted)' }}
+                                  title="刷新可选模型"
+                                >
+                                  <RefreshCw
+                                    size={12.5}
+                                    className={refreshingWorkerModels ? 'animate-spin' : ''}
+                                  />
+                                </button>
+                              )}
+                            <CustomSelect
+                              mono
+                              minWidth={184}
+                              value={workerDefaultModel}
+                              options={workerModelSelectOptions}
+                              onChange={(val) => {
+                                setWorkerDefaultModel(val);
+                                persistPatch(
+                                  { workerModelStrategy: 'fixed', workerDefaultModel: val },
+                                  val ? `Worker 模型：${val}` : 'Worker 模型跟随 CLI 默认',
+                                );
+                              }}
+                            />
                           </div>
-                          <div className="flex flex-wrap gap-1.5">
+                        </div>
+
+                        <div
+                          className="flex items-center justify-between gap-3 px-3.5 py-2.5 border-t text-[12px]"
+                          style={{ borderColor: 'var(--border-subtle)' }}
+                        >
+                          <span className="font-medium" style={{ color: 'var(--text-secondary)' }}>
+                            上下文窗口
+                          </span>
+                          <div
+                            className="inline-flex items-center p-[2px] rounded-[7px] gap-0.5"
+                            style={{ background: 'var(--bg-hover)' }}
+                          >
                             {(
                               [
-                                { value: 0, label: '跟随主控' },
-                                { value: 64_000, label: '64K' },
+                                { value: 0, label: '跟随' },
                                 { value: 128_000, label: '128K' },
                                 { value: 200_000, label: '200K' },
                                 { value: 1_000_000, label: '1M' },
-                                { value: -1, label: '自动' },
                               ] as const
                             ).map((cw) => {
                               const active = workerDefaultContextWindow === cw.value;
@@ -1366,14 +1504,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                     setWorkerDefaultContextWindow(cw.value);
                                     persistPatch(
                                       { workerDefaultContextWindow: cw.value },
-                                      `Worker 上下文窗口已设为「${cw.label}」`,
+                                      `上下文：${cw.label}`,
                                     );
                                   }}
-                                  className="px-2.5 py-1 rounded-lg border text-[11.5px] font-mono font-medium cursor-pointer transition-colors"
+                                  className="h-[24px] px-2 rounded-[5px] text-[11.5px] font-mono cursor-pointer transition-all"
                                   style={{
-                                    background: active ? 'var(--accent-soft)' : 'var(--bg-elevated)',
-                                    borderColor: active ? 'var(--accent)' : 'var(--border-strong)',
-                                    color: active ? 'var(--accent)' : 'var(--text-primary)',
+                                    background: active ? 'var(--bg-elevated)' : 'transparent',
+                                    color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                                    fontWeight: active ? 550 : 450,
+                                    boxShadow: active ? 'var(--shadow-row)' : 'none',
                                   }}
                                 >
                                   {cw.label}
@@ -1383,18 +1522,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           </div>
                         </div>
 
-                        <div>
-                          <div className="text-[11.5px] font-semibold mb-1.5" style={{ color: 'var(--text-secondary)' }}>
-                            4. 推理思考强度
-                          </div>
-                          <div className="flex flex-wrap gap-1.5">
+                        <div
+                          className="flex items-center justify-between gap-3 px-3.5 py-2.5 border-t text-[12px]"
+                          style={{ borderColor: 'var(--border-subtle)' }}
+                        >
+                          <span className="font-medium" style={{ color: 'var(--text-secondary)' }}>
+                            推理强度
+                          </span>
+                          <div
+                            className="inline-flex items-center p-[2px] rounded-[7px] gap-0.5"
+                            style={{ background: 'var(--bg-hover)' }}
+                          >
                             {(
                               [
-                                { value: '' as const, label: '跟随主控' },
-                                { value: 'low' as const, label: '低 (Low)' },
-                                { value: 'medium' as const, label: '中 (Medium)' },
-                                { value: 'high' as const, label: '高 (High)' },
-                              ]
+                                { value: '' as const, label: '跟随' },
+                                { value: 'low' as const, label: '低' },
+                                { value: 'medium' as const, label: '中' },
+                                { value: 'high' as const, label: '高' },
+                              ] as const
                             ).map((ef) => {
                               const active = workerDefaultEffort === ef.value;
                               return (
@@ -1403,16 +1548,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                   type="button"
                                   onClick={() => {
                                     setWorkerDefaultEffort(ef.value);
-                                    persistPatch(
-                                      { workerDefaultEffort: ef.value },
-                                      `Worker 推理强度已设为「${ef.label}」`,
-                                    );
+                                    persistPatch({ workerDefaultEffort: ef.value }, `推理强度：${ef.label}`);
                                   }}
-                                  className="px-2.5 py-1 rounded-lg border text-[11.5px] font-medium cursor-pointer transition-colors"
+                                  className="h-[24px] px-2.5 rounded-[5px] text-[11.5px] cursor-pointer transition-all"
                                   style={{
-                                    background: active ? 'var(--accent-soft)' : 'var(--bg-elevated)',
-                                    borderColor: active ? 'var(--accent)' : 'var(--border-strong)',
-                                    color: active ? 'var(--accent)' : 'var(--text-primary)',
+                                    background: active ? 'var(--bg-elevated)' : 'transparent',
+                                    color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                                    fontWeight: active ? 550 : 450,
+                                    boxShadow: active ? 'var(--shadow-row)' : 'none',
                                   }}
                                 >
                                   {ef.label}
@@ -1421,799 +1564,757 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             })}
                           </div>
                         </div>
-                      </div>
 
-                      {/* Row 4: Selectable Worker Permission Mode */}
-                      <div>
-                        <div className="text-[11.5px] font-semibold mb-1.5" style={{ color: 'var(--text-secondary)' }}>
-                          5. 子 Worker 权限模式
-                        </div>
-                        <div className="flex flex-wrap gap-1.5">
-                          {(
-                            [
-                              { value: '' as const, label: '跟随主控' },
-                              { value: 'bypassPermissions' as const, label: '全部放行含 Bash' },
-                              { value: 'acceptEdits' as const, label: '允许改文件' },
-                              { value: 'default' as const, label: '默认询问' },
-                              { value: 'plan' as const, label: '只读规划' },
-                            ]
-                          ).map((pm) => {
-                            const active = workerDefaultPermissionMode === pm.value;
-                            return (
-                              <button
-                                key={pm.value || 'inherit'}
-                                type="button"
-                                onClick={() => {
-                                  setWorkerDefaultPermissionMode(pm.value);
-                                  persistPatch(
-                                    { workerDefaultPermissionMode: pm.value },
-                                    `Worker 权限已设为「${pm.label}」`,
-                                  );
-                                }}
-                                className="px-2.5 py-1 rounded-lg border text-[11.5px] font-medium cursor-pointer transition-colors"
-                                style={{
-                                  background: active ? 'var(--accent-soft)' : 'var(--bg-elevated)',
-                                  borderColor: active ? 'var(--accent)' : 'var(--border-strong)',
-                                  color: active ? 'var(--accent)' : 'var(--text-primary)',
-                                }}
-                              >
-                                {pm.label}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                {/* Default Permission Mode */}
-                <div>
-                  <div className="text-[13px] font-semibold mb-1">默认权限模式（新建会话与子 Worker）</div>
-                  <div className="text-[11.5px] mb-3" style={{ color: 'var(--text-muted)' }}>
-                    每个会话仍可在输入框底部独立调整权限策略
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    {(
-                      [
-                        {
-                          value: 'bypassPermissions',
-                          label: '全部放行含 Bash',
-                          badge: '推荐',
-                          desc: '自动执行构建、测试与文件修改，无需反复手动放行',
-                        },
-                        {
-                          value: 'acceptEdits',
-                          label: '允许改文件',
-                          desc: '自动放行文件编辑，执行 Shell 命令时拦截并提醒确认',
-                        },
-                        {
-                          value: 'default',
-                          label: '默认询问',
-                          desc: '完全遵循对应 CLI 自身默认的交互确认策略',
-                        },
-                        {
-                          value: 'plan',
-                          label: '只读规划',
-                          desc: '仅阅读与分析代码，禁止修改文件或执行命令',
-                        },
-                      ] as { value: PermissionMode; label: string; badge?: string; desc: string }[]
-                    ).map((opt) => {
-                      const active = defaultPermissionMode === opt.value;
-                      return (
-                        <button
-                          key={opt.value}
-                          type="button"
-                          onClick={() => {
-                            setDefaultPermissionMode(opt.value);
-                            persistPatch({ defaultPermissionMode: opt.value }, `默认权限已设为「${opt.label}」`);
-                          }}
-                          className="p-3.5 rounded-xl border text-left cursor-pointer transition-all hover:border-[var(--accent)]"
-                          style={{
-                            background: active ? 'var(--accent-soft)' : 'var(--bg-surface)',
-                            borderColor: active ? 'var(--accent)' : 'var(--border)',
-                          }}
+                        <div
+                          className="flex items-center justify-between gap-3 px-3.5 py-2.5 border-t text-[12px]"
+                          style={{ borderColor: 'var(--border-subtle)' }}
                         >
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-1.5">
-                              <span className="text-[13px] font-semibold">{opt.label}</span>
-                              {opt.badge && (
-                                <span
-                                  className="text-[10px] font-medium px-1.5 py-0 rounded-full text-white"
-                                  style={{ background: 'var(--accent)' }}
-                                >
-                                  {opt.badge}
-                                </span>
-                              )}
-                            </div>
-                            {active && <Check size={14} style={{ color: 'var(--accent)' }} />}
-                          </div>
-                          <div className="text-[11.5px] mt-1 leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-                            {opt.desc}
-                          </div>
-                        </button>
-                      );
-                    })}
+                          <span className="font-medium" style={{ color: 'var(--text-secondary)' }}>
+                            Worker 权限
+                          </span>
+                          <CustomSelect
+                            openUp
+                            value={workerDefaultPermissionMode}
+                            options={workerPermOptions}
+                            onChange={(val) => {
+                              const pm = val as '' | PermissionMode;
+                              setWorkerDefaultPermissionMode(pm);
+                              const lbl = workerPermOptions.find((o) => o.value === val)?.label || val;
+                              persistPatch({ workerDefaultPermissionMode: pm }, `Worker 权限：${lbl}`);
+                            }}
+                          />
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>
             )}
 
-            {/* 4. CLI 与模型 */}
+            {/* ==================== TAB 3: CLI 与模型 (Master-Detail) ==================== */}
             {section === 'adapters' && (
-              <div className="space-y-4">
-                {/* Horizontal Scrollable CLI Pills (active CLIs shown by default; inactive collapsed) */}
-                <div className="flex items-center gap-1.5 flex-wrap pb-1">
-                  {sortedAdapters
-                    .filter((ad) => ad.available || showInactiveCLIs || (!isCreatingNew && ad.id === selectedId))
-                    .map((ad) => {
-                      const active = !isCreatingNew && ad.id === selectedId;
-                      return (
-                        <button
-                          key={ad.id}
-                          type="button"
-                          onClick={() => {
-                            setIsCreatingNew(false);
-                            setSelectedId(ad.id);
-                          }}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-[12px] font-medium cursor-pointer transition-all"
-                          style={{
-                            background: active ? 'var(--accent-soft)' : 'var(--bg-surface)',
-                            borderColor: active ? 'var(--accent)' : 'var(--border)',
-                            color: active ? 'var(--accent)' : 'var(--text-primary)',
-                            opacity: ad.available ? 1 : 0.72,
-                          }}
-                        >
-                          <span
-                            className="w-1.5 h-1.5 rounded-full shrink-0"
-                            style={{ background: ad.available ? '#10b981' : '#94a3b8' }}
-                          />
-                          <span>{ad.name}</span>
-                        </button>
-                      );
-                    })}
+              <div className="flex flex-1 min-h-0 w-full">
+                {/* Left Master List */}
+                <aside
+                  className="w-[204px] shrink-0 border-r flex flex-col"
+                  style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+                >
+                  <div className="flex-1 min-h-0 overflow-y-auto px-2 py-2.5">
+                    <div
+                      className="px-2 pb-1.5 text-[10.5px] font-semibold"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      已就绪 · {readyAdapters.length}
+                    </div>
+                    <div className="space-y-0.5">
+                      {readyAdapters.map((ad) => {
+                        const active = !isCreatingNew && ad.id === selectedId;
+                        const subModel = getAdapterDisplayDefault(ad) || ad.command;
+                        return (
+                          <button
+                            key={ad.id}
+                            type="button"
+                            onClick={() => {
+                              setIsCreatingNew(false);
+                              setSelectedId(ad.id);
+                            }}
+                            className={`cove-row w-full px-2.5 py-1.5 rounded-[8px] flex items-center gap-2 text-left cursor-pointer ${
+                              active ? 'is-active' : ''
+                            }`}
+                          >
+                            <span
+                              className="w-[7px] h-[7px] rounded-full shrink-0"
+                              style={{ background: 'var(--status-ok-dot)' }}
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div
+                                className="text-[12.5px] font-medium truncate"
+                                style={{ color: 'var(--text-primary)' }}
+                              >
+                                {ad.name}
+                              </div>
+                              <div
+                                className="text-[10.5px] font-mono truncate"
+                                style={{ color: 'var(--text-muted)' }}
+                              >
+                                {subModel}
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
 
-                  {inactiveAdapterCount > 0 && (
+                    {inactiveAdapters.length > 0 && (
+                      <div className="mt-3">
+                        <button
+                          type="button"
+                          onClick={() => setShowInactiveCLIs((v) => !v)}
+                          className="w-full px-2 py-1 text-[10.5px] font-semibold flex items-center justify-between cursor-pointer hover:text-[var(--text-secondary)]"
+                          style={{ color: 'var(--text-muted)' }}
+                        >
+                          <span>未检出 · {inactiveAdapters.length}</span>
+                          <span>{showInactiveCLIs ? '▾' : '▸'}</span>
+                        </button>
+                        {showInactiveCLIs && (
+                          <div className="space-y-0.5 mt-0.5">
+                            {inactiveAdapters.map((ad) => {
+                              const active = !isCreatingNew && ad.id === selectedId;
+                              return (
+                                <button
+                                  key={ad.id}
+                                  type="button"
+                                  onClick={() => {
+                                    setIsCreatingNew(false);
+                                    setSelectedId(ad.id);
+                                  }}
+                                  className={`cove-row w-full px-2.5 py-1.5 rounded-[8px] flex items-center gap-2 text-left cursor-pointer ${
+                                    active ? 'is-active' : ''
+                                  }`}
+                                >
+                                  <span
+                                    className="w-[7px] h-[7px] rounded-full shrink-0 opacity-45"
+                                    style={{ background: 'var(--text-muted)' }}
+                                  />
+                                  <div className="min-w-0 flex-1">
+                                    <div
+                                      className="text-[12.5px] font-medium truncate"
+                                      style={{ color: 'var(--text-secondary)' }}
+                                    >
+                                      {ad.name}
+                                    </div>
+                                    <div
+                                      className="text-[10.5px] truncate"
+                                      style={{ color: 'var(--text-muted)' }}
+                                    >
+                                      未在 PATH 中检出
+                                    </div>
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Unified Single Add CLI / Gateway Popover */}
+                  <div
+                    ref={addCliMenuRef}
+                    className="p-2 border-t relative shrink-0"
+                    style={{ borderColor: 'var(--border-subtle)' }}
+                  >
+                    {addCliMenuOpen && (
+                      <div
+                        className="cove-pop absolute bottom-[calc(100%+4px)] left-2 right-2 p-1 rounded-[10px] z-30 space-y-0.5"
+                        style={{ background: 'var(--bg-elevated)', boxShadow: 'var(--shadow-popover)' }}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => handleStartNew()}
+                          className="w-full px-2.5 py-1.5 rounded-[6px] text-left text-[12px] cursor-pointer hover:bg-[var(--bg-hover)]"
+                          style={{ color: 'var(--text-primary)' }}
+                        >
+                          空白自定义 CLI
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleStartGatewayTemplate('deepseek')}
+                          className="w-full px-2.5 py-1.5 rounded-[6px] text-left text-[12px] cursor-pointer hover:bg-[var(--bg-hover)]"
+                          style={{ color: 'var(--text-primary)' }}
+                        >
+                          DeepSeek 网关模板
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleStartGatewayTemplate('glm')}
+                          className="w-full px-2.5 py-1.5 rounded-[6px] text-left text-[12px] cursor-pointer hover:bg-[var(--bg-hover)]"
+                          style={{ color: 'var(--text-primary)' }}
+                        >
+                          智谱 GLM 网关模板
+                        </button>
+                      </div>
+                    )}
                     <button
                       type="button"
-                      onClick={() => setShowInactiveCLIs((v) => !v)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full border text-[11.5px] cursor-pointer hover:bg-[var(--bg-hover)] transition-colors"
-                      style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
-                      title="展开或隐藏本机尚未安装的 CLI 预设"
+                      onClick={() => setAddCliMenuOpen((v) => !v)}
+                      className="w-full h-[30px] rounded-[7px] border border-dashed inline-flex items-center justify-center gap-1.5 text-[11.5px] font-medium cursor-pointer transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                      style={{
+                        borderColor: isCreatingNew ? 'var(--accent)' : 'var(--border-strong)',
+                        color: isCreatingNew ? 'var(--accent)' : 'var(--text-secondary)',
+                      }}
                     >
-                      <span>{showInactiveCLIs ? '收起未激活 CLI' : `展开未激活 CLI (${inactiveAdapterCount})`}</span>
+                      <Plus size={13} />
+                      <span>添加 CLI 或网关</span>
                     </button>
-                  )}
+                  </div>
+                </aside>
 
-                  <button
-                    type="button"
-                    onClick={() => handleStartNew()}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full border border-dashed text-[12px] font-medium cursor-pointer hover:border-[var(--accent)] hover:text-[var(--accent)] transition-colors"
-                    style={{
-                      background: isCreatingNew ? 'var(--accent-soft)' : 'transparent',
-                      borderColor: isCreatingNew ? 'var(--accent)' : 'var(--border-strong)',
-                      color: isCreatingNew ? 'var(--accent)' : 'var(--text-secondary)',
-                    }}
-                  >
-                    <Plus size={12.5} />
-                    <span>新建</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => handleStartGatewayTemplate('deepseek')}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full border border-dashed text-[11.5px] cursor-pointer hover:border-[var(--accent)] hover:text-[var(--accent)] transition-colors"
-                    style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
-                    title="快速新建可删除的 DeepSeek Anthropic 兼容网关预设"
-                  >
-                    <Plus size={11.5} />
-                    <span>DeepSeek 网关模板</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => handleStartGatewayTemplate('glm')}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full border border-dashed text-[11.5px] cursor-pointer hover:border-[var(--accent)] hover:text-[var(--accent)] transition-colors"
-                    style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
-                    title="快速新建可删除的智谱 GLM Anthropic 兼容网关预设"
-                  >
-                    <Plus size={11.5} />
-                    <span>智谱 GLM 网关模板</span>
-                  </button>
-                </div>
-
-                {/* Selected CLI Status & Quick Actions Bar */}
-                {!isCreatingNew && selectedAdapter && (
+                {/* Right Focused Detail */}
+                <div className="flex-1 min-w-0 overflow-y-auto px-5 py-4 space-y-4">
+                  {/* Top Status Header */}
                   <div
-                    className="px-3.5 py-2.5 rounded-xl border flex flex-wrap items-center justify-between gap-2"
-                    style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
+                    className="pb-3.5 border-b flex items-start justify-between gap-3"
+                    style={{ borderColor: 'var(--border-subtle)' }}
                   >
-                    <div className="min-w-0 flex items-center gap-2 text-[12px]">
-                      <span
-                        className="px-2 py-0.5 rounded-full text-[11px] font-medium shrink-0"
-                        style={{
-                          background: selectedAdapter.available ? 'rgba(16,185,129,0.14)' : 'rgba(148,163,184,0.18)',
-                          color: selectedAdapter.available ? '#059669' : 'var(--text-muted)',
-                        }}
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[14px] font-semibold truncate">
+                          {isCreatingNew ? adName || '新建 CLI 预设' : selectedAdapter?.name || adName}
+                        </span>
+                        <span
+                          className="text-[10.5px] font-medium px-2 py-[1px] rounded-full shrink-0"
+                          style={{
+                            background: isCreatingNew
+                              ? 'var(--accent-soft)'
+                              : selectedAdapter?.available
+                                ? 'var(--status-ok-bg)'
+                                : 'var(--bg-hover)',
+                            color: isCreatingNew
+                              ? 'var(--accent)'
+                              : selectedAdapter?.available
+                                ? 'var(--status-ok)'
+                                : 'var(--text-muted)',
+                          }}
+                        >
+                          {isCreatingNew ? '新建' : selectedAdapter?.available ? '已就绪' : '未检出'}
+                        </span>
+                      </div>
+                      <div
+                        className="text-[11px] font-mono mt-1 truncate"
+                        style={{ color: 'var(--text-muted)' }}
+                        title={selectedAdapter?.resolvedPath || adCommand}
                       >
-                        {selectedAdapter.available ? '已就绪' : '未检出'}
-                      </span>
-                      <span className="font-mono text-[11.5px] truncate" style={{ color: 'var(--text-secondary)' }}>
-                        {selectedAdapter.resolvedPath || selectedAdapter.command || '尚未配置命令路径'}
-                      </span>
+                        {isCreatingNew
+                          ? '填写下方命令或网关环境变量后保存生效'
+                          : selectedAdapter?.resolvedPath || selectedAdapter?.command || '尚未配置命令路径'}
+                      </div>
                     </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => handleStartNew(selectedAdapter)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11.5px] cursor-pointer hover:bg-[var(--bg-hover)]"
-                        style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
-                      >
-                        <Copy size={11.5} />
-                        <span>克隆副本</span>
-                      </button>
-                      {!selectedAdapter.builtin && (
+
+                    {!isCreatingNew && selectedAdapter && (
+                      <div className="flex items-center gap-1.5 shrink-0">
                         <button
                           type="button"
-                          onClick={handleDeleteCurrentAdapter}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11.5px] text-red-500 cursor-pointer hover:bg-red-500/10"
-                          style={{ borderColor: 'rgba(239,68,68,0.3)' }}
+                          onClick={() => handleStartNew(selectedAdapter)}
+                          className="h-7 px-2.5 rounded-[7px] inline-flex items-center gap-1 text-[11.5px] font-medium cursor-pointer hover:bg-[var(--bg-hover)]"
+                          style={{
+                            background: 'var(--bg-elevated)',
+                            boxShadow: 'var(--shadow-card)',
+                            color: 'var(--text-secondary)',
+                          }}
                         >
-                          <Trash2 size={11.5} />
-                          <span>删除</span>
+                          <Copy size={11.5} />
+                          <span>克隆</span>
                         </button>
-                      )}
-                    </div>
+                        {!selectedAdapter.builtin && (
+                          <button
+                            type="button"
+                            onClick={handleDeleteCurrentAdapter}
+                            className="h-7 px-2.5 rounded-[7px] inline-flex items-center gap-1 text-[11.5px] font-medium cursor-pointer hover:opacity-85"
+                            style={{
+                              background: 'var(--status-err-bg)',
+                              color: 'var(--status-err)',
+                            }}
+                          >
+                            <Trash2 size={11.5} />
+                            <span>删除</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
-                )}
 
-                <form onSubmit={handleSaveAdapterForm} className="space-y-4">
-                  {/* Card 1: Discovered Models */}
+                  {/* Available Models Quick Picker */}
                   {!isCreatingNew && selectedAdapter && selectedAdapter.kind !== 'shell' && (
-                    <div
-                      className="p-4 rounded-xl border space-y-2.5"
-                      style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="text-[12.5px] font-semibold">
-                          实时探测到的模型
-                          {selectedAdapter.modelSources && selectedAdapter.modelSources.length > 0 && (
-                            <span className="ml-2 text-[11px] font-normal" style={{ color: 'var(--text-muted)' }}>
-                              来源: {selectedAdapter.modelSources.join(', ')}
-                            </span>
-                          )}
-                        </div>
+                    <div>
+                      <div className="flex items-center justify-between gap-2 mb-2">
+                        <span className="text-[11.5px] font-semibold" style={{ color: 'var(--text-muted)' }}>
+                          可用模型（点击设为默认覆盖）
+                        </span>
                         {onRefreshAdapterModels && (
                           <button
                             type="button"
                             onClick={handleRefreshSelectedModels}
                             disabled={refreshingModels}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11.5px] cursor-pointer hover:bg-[var(--bg-hover)] disabled:opacity-50"
-                            style={{ borderColor: 'var(--border-strong)', background: 'var(--bg-elevated)' }}
+                            className="h-6 px-2 rounded-[6px] inline-flex items-center gap-1 text-[11px] font-medium cursor-pointer hover:text-[var(--text-primary)] disabled:opacity-50"
+                            style={{ background: 'var(--bg-hover)', color: 'var(--text-secondary)' }}
                           >
-                            <RefreshCw size={11.5} className={refreshingModels ? 'animate-spin' : ''} />
+                            <RefreshCw size={11} className={refreshingModels ? 'animate-spin' : ''} />
                             <span>重新探测</span>
                           </button>
                         )}
                       </div>
-
-                      {selectedAdapter.detectedDefault && (
-                        <div className="text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
-                          CLI 当前默认模型：
-                          <span className="font-mono font-semibold">{selectedAdapter.detectedDefault}</span>
-                        </div>
-                      )}
-
-                      {(selectedAdapter.discoveredModels || []).filter((m) => m.source !== 'custom').length > 0 ? (
-                        <div className="flex flex-wrap gap-1.5">
-                          {(selectedAdapter.discoveredModels || [])
-                            .filter((m) => m.source !== 'custom')
-                            .map((m) => {
+                      <div
+                        className="rounded-[12px] p-3"
+                        style={{ background: 'var(--bg-surface)', boxShadow: 'inset 0 0 0 1px var(--border)' }}
+                      >
+                        {discoveredModelsList.length > 0 ? (
+                          <div className="flex flex-wrap gap-1.5">
+                            {discoveredModelsList.map((m) => {
                               const picked = adDefaultModel === m.id;
                               return (
                                 <button
                                   key={m.id}
                                   type="button"
-                                  onClick={() => setAdDefaultModel(picked ? '' : m.id)}
-                                  className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border text-[11.5px] font-mono cursor-pointer transition-colors hover:border-[var(--accent)]"
+                                  disabled={saving}
+                                  onClick={() => handleQuickPickDefaultModel(m.id)}
+                                  className="h-[26px] px-2.5 rounded-[7px] font-mono text-[11.5px] inline-flex items-center gap-1 cursor-pointer transition-all"
                                   style={{
                                     background: picked ? 'var(--accent-soft)' : 'var(--bg-elevated)',
-                                    borderColor: picked ? 'var(--accent)' : 'var(--border-strong)',
-                                    color: picked ? 'var(--accent)' : 'var(--text-primary)',
+                                    color: picked ? 'var(--accent)' : 'var(--text-secondary)',
+                                    boxShadow: picked
+                                      ? 'inset 0 0 0 1px var(--accent-border)'
+                                      : 'var(--shadow-card)',
+                                    fontWeight: picked ? 550 : 400,
                                   }}
-                                  title={`点击设为默认覆盖模型（再点取消）${m.source ? ` · ${m.source}` : ''}`}
+                                  title="点击设为默认覆盖模型（再点取消）"
                                 >
                                   <span>{m.id}</span>
                                 </button>
                               );
                             })}
-                        </div>
-                      ) : (
-                        <div className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-                          {selectedAdapter.available
-                            ? '暂未自动探测到模型，可点击「重新探测」或在下方手动补充。'
-                            : '当前未在 PATH 中检测到该 CLI，安装或填写可执行路径后保存即可自动探测。'}
-                        </div>
-                      )}
-
-                      {selectedAdapter.modelErrors && selectedAdapter.modelErrors.length > 0 && (
-                        <div className="text-[11px] font-mono break-all" style={{ color: '#d97706' }}>
-                          探测提示: {selectedAdapter.modelErrors.join(' ; ')}
-                        </div>
-                      )}
+                          </div>
+                        ) : (
+                          <div className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                            {selectedAdapter.available
+                              ? '暂未探测到模型，可点击「重新探测」或在下方高级参数中手动补充。'
+                              : '未在 PATH 中检出该 CLI，可在下方高级参数填写绝对路径后保存。'}
+                          </div>
+                        )}
+                      </div>
                     </div>
                   )}
 
-                  {/* Card 2: Command & Parameters */}
+                  {/* Collapsible Disclosure: Command Parameters & Isolated Env Vars */}
                   <div
-                    className="p-4 rounded-xl border space-y-3"
-                    style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
+                    className="rounded-[12px]"
+                    style={{ background: 'var(--bg-surface)', boxShadow: 'inset 0 0 0 1px var(--border)' }}
                   >
-                    <div className="text-[12.5px] font-semibold">命令与参数</div>
+                    <button
+                      type="button"
+                      onClick={() => setCliAdvOpen((v) => !v)}
+                      className={`w-full px-3.5 py-2.5 flex items-center justify-between text-[12.5px] font-medium cursor-pointer transition-colors hover:bg-[var(--bg-hover)] ${
+                        cliAdvOpen ? 'rounded-t-[12px]' : 'rounded-[12px]'
+                      }`}
+                      style={{ color: 'var(--text-secondary)' }}
+                    >
+                      <span>高级命令参数与隔离环境变量</span>
+                      <ChevronRight
+                        size={14}
+                        className="transition-transform"
+                        style={{
+                          color: 'var(--text-muted)',
+                          transform: cliAdvOpen ? 'rotate(90deg)' : 'none',
+                        }}
+                      />
+                    </button>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                      <div>
-                        <label className="block text-[11.5px] font-medium mb-1" style={{ color: 'var(--text-secondary)' }}>
-                          预设 ID
-                        </label>
-                        <input
-                          type="text"
-                          required
-                          disabled={!isCreatingNew}
-                          value={adId}
-                          onChange={(e) => setAdId(e.target.value)}
-                          className="w-full px-2.5 py-1.5 rounded-lg border text-[12.5px] font-mono outline-none disabled:opacity-60"
-                          style={{ background: 'var(--bg-canvas)', borderColor: 'var(--border-strong)' }}
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[11.5px] font-medium mb-1" style={{ color: 'var(--text-secondary)' }}>
-                          显示名称
-                        </label>
-                        <input
-                          type="text"
-                          required
-                          value={adName}
-                          onChange={(e) => setAdName(e.target.value)}
-                          className="w-full px-2.5 py-1.5 rounded-lg border text-[12.5px] outline-none"
-                          style={{ background: 'var(--bg-canvas)', borderColor: 'var(--border-strong)' }}
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[11.5px] font-medium mb-1" style={{ color: 'var(--text-secondary)' }}>
-                          CLI 协议类型
-                        </label>
-                        <select
-                          value={adKind}
-                          onChange={(e) => setAdKind(e.target.value)}
-                          className="w-full px-2.5 py-1.5 rounded-lg border text-[12.5px] outline-none"
-                          style={{ background: 'var(--bg-canvas)', borderColor: 'var(--border-strong)' }}
-                        >
-                          <option value="trae">Trae 2.0 CLI</option>
-                          <option value="claude">Claude Code</option>
-                          <option value="claude-deepseek">Claude Code (DeepSeek/兼容网关)</option>
-                          <option value="codebuddy">CodeBuddy Code</option>
-                          <option value="opencode">OpenCode 2 CLI</option>
-                          <option value="codex">Codex CLI</option>
-                          <option value="gemini">Gemini CLI</option>
-                          <option value="shell">PowerShell</option>
-                          <option value="custom">自定义命令</option>
-                        </select>
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <div>
-                        <label className="block text-[11.5px] font-medium mb-1" style={{ color: 'var(--text-secondary)' }}>
-                          可执行命令 / 绝对路径
-                        </label>
-                        <input
-                          type="text"
-                          required
-                          value={adCommand}
-                          onChange={(e) => setAdCommand(e.target.value)}
-                          placeholder="例如 claude、codebuddy 或 D:\tools\agent.exe"
-                          className="w-full px-2.5 py-1.5 rounded-lg border text-[12.5px] font-mono outline-none"
-                          style={{ background: 'var(--bg-canvas)', borderColor: 'var(--border-strong)' }}
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[11.5px] font-medium mb-1" style={{ color: 'var(--text-secondary)' }}>
-                          默认附加参数（空格分隔）
-                        </label>
-                        <input
-                          type="text"
-                          value={adArgs}
-                          onChange={(e) => setAdArgs(e.target.value)}
-                          placeholder="例如 interactive 或 --config-file ..."
-                          className="w-full px-2.5 py-1.5 rounded-lg border text-[12.5px] font-mono outline-none"
-                          style={{ background: 'var(--bg-canvas)', borderColor: 'var(--border-strong)' }}
-                        />
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <div>
-                        <label className="block text-[11.5px] font-medium mb-1" style={{ color: 'var(--text-secondary)' }}>
-                          默认模型覆盖（留空跟随 CLI 默认）
-                        </label>
-                        <input
-                          type="text"
-                          value={adDefaultModel}
-                          onChange={(e) => setAdDefaultModel(e.target.value)}
-                          placeholder={
-                            selectedAdapter?.detectedDefault
-                              ? `跟随 CLI 默认 (${selectedAdapter.detectedDefault})`
-                              : '跟随 CLI 自身默认配置'
-                          }
-                          className="w-full px-2.5 py-1.5 rounded-lg border text-[12.5px] font-mono outline-none"
-                          style={{ background: 'var(--bg-canvas)', borderColor: 'var(--border-strong)' }}
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[11.5px] font-medium mb-1" style={{ color: 'var(--text-secondary)' }}>
-                          手动补充模型（可选，逗号或换行分隔）
-                        </label>
-                        <input
-                          type="text"
-                          value={adModels.replace(/\n+/g, ', ')}
-                          onChange={(e) => setAdModels(e.target.value)}
-                          placeholder="额外模型 ID，如 deepseek-reasoner"
-                          className="w-full px-2.5 py-1.5 rounded-lg border text-[12.5px] font-mono outline-none"
-                          style={{ background: 'var(--bg-canvas)', borderColor: 'var(--border-strong)' }}
-                        />
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Card 3: Isolated Env Vars */}
-                  <div
-                    className="p-4 rounded-xl border space-y-2.5"
-                    style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <div>
-                        <div className="text-[12.5px] font-semibold">会话隔离环境变量</div>
-                        <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                          仅注入此预设子进程，不污染系统全局环境
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setShowSecrets((v) => !v)}
-                          className="inline-flex items-center gap-1 text-[11.5px] cursor-pointer hover:opacity-80"
-                          style={{ color: 'var(--text-secondary)' }}
-                        >
-                          {showSecrets ? <EyeOff size={12.5} /> : <Eye size={12.5} />}
-                          <span>{showSecrets ? '隐藏密钥' : '显示密钥'}</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setEnvRows((rows) => [...rows, { key: '', value: '' }])}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11.5px] cursor-pointer hover:bg-[var(--bg-hover)]"
-                          style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
-                        >
-                          <Plus size={11.5} />
-                          <span>添加变量</span>
-                        </button>
-                      </div>
-                    </div>
-
-                    {envRows.length === 0 ? (
-                      <div
-                        className="px-3 py-2.5 rounded-lg border border-dashed text-[11.5px]"
-                        style={{ borderColor: 'var(--border-strong)', color: 'var(--text-muted)' }}
+                    {cliAdvOpen && (
+                      <form
+                        onSubmit={handleSaveAdapterForm}
+                        className="p-3.5 border-t rounded-b-[12px] space-y-3"
+                        style={{ background: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
                       >
-                        暂无自定义变量（可配置 ANTHROPIC_BASE_URL、ANTHROPIC_AUTH_TOKEN、HTTP_PROXY 等）
-                      </div>
-                    ) : (
-                      <div className="space-y-1.5">
-                        {envRows.map((row, idx) => (
-                          <div key={idx} className="flex items-center gap-2">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <div>
+                            <label className="block text-[11px] font-medium mb-1" style={{ color: 'var(--text-muted)' }}>
+                              显示名称
+                            </label>
                             <input
                               type="text"
-                              value={row.key}
-                              onChange={(e) =>
-                                setEnvRows((prev) => prev.map((r, i) => (i === idx ? { ...r, key: e.target.value } : r)))
-                              }
-                              placeholder="KEY"
-                              className="w-[42%] px-2.5 py-1.5 rounded-lg border text-[12px] font-mono outline-none"
-                              style={{ background: 'var(--bg-canvas)', borderColor: 'var(--border-strong)' }}
+                              required
+                              value={adName}
+                              onChange={(e) => setAdName(e.target.value)}
+                              className="w-full h-[30px] px-2.5 rounded-[8px] border text-[12px] outline-none"
+                              style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-strong)' }}
                             />
-                            <input
-                              type={!showSecrets && isSecretKey(row.key) ? 'password' : 'text'}
-                              value={row.value}
-                              onChange={(e) =>
-                                setEnvRows((prev) =>
-                                  prev.map((r, i) => (i === idx ? { ...r, value: e.target.value } : r)),
-                                )
-                              }
-                              placeholder="VALUE"
-                              className="flex-1 px-2.5 py-1.5 rounded-lg border text-[12px] font-mono outline-none"
-                              style={{ background: 'var(--bg-canvas)', borderColor: 'var(--border-strong)' }}
-                            />
-                            <button
-                              type="button"
-                              onClick={() => setEnvRows((prev) => prev.filter((_, i) => i !== idx))}
-                              className="p-1.5 rounded-lg hover:text-red-500 cursor-pointer"
-                              style={{ color: 'var(--text-muted)' }}
-                            >
-                              <Trash2 size={13} />
-                            </button>
                           </div>
-                        ))}
-                      </div>
+                          <div>
+                            <label className="block text-[11px] font-medium mb-1" style={{ color: 'var(--text-muted)' }}>
+                              可执行命令 / 绝对路径
+                            </label>
+                            <input
+                              type="text"
+                              required
+                              value={adCommand}
+                              onChange={(e) => setAdCommand(e.target.value)}
+                              placeholder="如 claude 或 D:\tools\agent.exe"
+                              className="w-full h-[30px] px-2.5 rounded-[8px] border text-[11.5px] font-mono outline-none"
+                              style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-strong)' }}
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-medium mb-1" style={{ color: 'var(--text-muted)' }}>
+                              协议类型
+                            </label>
+                            <CustomSelect
+                              value={adKind}
+                              options={PROTOCOL_OPTIONS}
+                              minWidth={170}
+                              onChange={setAdKind}
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-medium mb-1" style={{ color: 'var(--text-muted)' }}>
+                              默认附加参数（空格分隔）
+                            </label>
+                            <input
+                              type="text"
+                              value={adArgs}
+                              onChange={(e) => setAdArgs(e.target.value)}
+                              placeholder="可选"
+                              className="w-full h-[30px] px-2.5 rounded-[8px] border text-[11.5px] font-mono outline-none"
+                              style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-strong)' }}
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-medium mb-1" style={{ color: 'var(--text-muted)' }}>
+                              默认模型覆盖
+                            </label>
+                            <input
+                              type="text"
+                              value={adDefaultModel}
+                              onChange={(e) => setAdDefaultModel(e.target.value)}
+                              placeholder="留空跟随 CLI 默认"
+                              className="w-full h-[30px] px-2.5 rounded-[8px] border text-[11.5px] font-mono outline-none"
+                              style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-strong)' }}
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-medium mb-1" style={{ color: 'var(--text-muted)' }}>
+                              手动补充模型（逗号分隔）
+                            </label>
+                            <input
+                              type="text"
+                              value={adModels.replace(/\n+/g, ', ')}
+                              onChange={(e) => setAdModels(e.target.value)}
+                              placeholder="如 deepseek-reasoner"
+                              className="w-full h-[30px] px-2.5 rounded-[8px] border text-[11.5px] font-mono outline-none"
+                              style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-strong)' }}
+                            />
+                          </div>
+                        </div>
+
+                        {isCreatingNew && (
+                          <div>
+                            <label className="block text-[11px] font-medium mb-1" style={{ color: 'var(--text-muted)' }}>
+                              预设唯一 ID
+                            </label>
+                            <input
+                              type="text"
+                              required
+                              value={adId}
+                              onChange={(e) => setAdId(e.target.value)}
+                              className="w-full h-[30px] px-2.5 rounded-[8px] border text-[11.5px] font-mono outline-none"
+                              style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-strong)' }}
+                            />
+                          </div>
+                        )}
+
+                        {/* Isolated Env Vars */}
+                        <div className="pt-3 border-t space-y-2" style={{ borderColor: 'var(--border-subtle)' }}>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11.5px] font-semibold" style={{ color: 'var(--text-muted)' }}>
+                              会话隔离环境变量（不污染系统环境）
+                            </span>
+                            <div className="flex items-center gap-2">
+                              {envRows.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => setShowSecrets((v) => !v)}
+                                  className="inline-flex items-center gap-1 text-[11px] cursor-pointer hover:text-[var(--text-primary)]"
+                                  style={{ color: 'var(--text-muted)' }}
+                                >
+                                  {showSecrets ? <EyeOff size={12} /> : <Eye size={12} />}
+                                  <span>{showSecrets ? '隐藏密钥' : '显示密钥'}</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setEnvRows((rows) => [...rows, { key: '', value: '' }])}
+                                className="h-6 px-2 rounded-[6px] text-[11px] font-medium cursor-pointer hover:text-[var(--text-primary)]"
+                                style={{ background: 'var(--bg-hover)', color: 'var(--text-secondary)' }}
+                              >
+                                + 添加变量
+                              </button>
+                            </div>
+                          </div>
+
+                          {envRows.length === 0 ? (
+                            <div
+                              className="px-3 py-2 rounded-[8px] border border-dashed text-[11.5px]"
+                              style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
+                            >
+                              暂无自定义变量（可配置 ANTHROPIC_BASE_URL、ANTHROPIC_AUTH_TOKEN、HTTP_PROXY 等）
+                            </div>
+                          ) : (
+                            <div className="space-y-1.5">
+                              {envRows.map((row, idx) => (
+                                <div key={idx} className="flex items-center gap-1.5">
+                                  <input
+                                    type="text"
+                                    value={row.key}
+                                    onChange={(e) =>
+                                      setEnvRows((prev) =>
+                                        prev.map((r, i) => (i === idx ? { ...r, key: e.target.value } : r)),
+                                      )
+                                    }
+                                    placeholder="KEY"
+                                    className="w-[44%] h-[28px] px-2 rounded-[7px] border text-[11.5px] font-mono outline-none"
+                                    style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-strong)' }}
+                                  />
+                                  <input
+                                    type={!showSecrets && isSecretKey(row.key) ? 'password' : 'text'}
+                                    value={row.value}
+                                    onChange={(e) =>
+                                      setEnvRows((prev) =>
+                                        prev.map((r, i) => (i === idx ? { ...r, value: e.target.value } : r)),
+                                      )
+                                    }
+                                    placeholder="VALUE"
+                                    className="flex-1 h-[28px] px-2 rounded-[7px] border text-[11.5px] font-mono outline-none"
+                                    style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-strong)' }}
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => setEnvRows((prev) => prev.filter((_, i) => i !== idx))}
+                                    className="w-7 h-7 rounded-[7px] inline-flex items-center justify-center hover:text-red-500 cursor-pointer shrink-0"
+                                    style={{ color: 'var(--text-muted)' }}
+                                  >
+                                    <Trash2 size={12.5} />
+                                  </button>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="flex justify-end pt-1">
+                          <button
+                            type="submit"
+                            disabled={saving}
+                            className="h-[30px] px-3.5 rounded-[8px] text-[12px] font-medium cursor-pointer hover:opacity-90 disabled:opacity-55 transition-opacity"
+                            style={{ background: 'var(--ink-bg)', color: 'var(--ink-fg)' }}
+                          >
+                            {isCreatingNew ? '创建预设' : '保存更改'}
+                          </button>
+                        </div>
+                      </form>
                     )}
                   </div>
-
-                  <div className="flex justify-end pt-1">
-                    <button
-                      type="submit"
-                      disabled={saving}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-[13px] font-medium text-white cursor-pointer disabled:opacity-60"
-                      style={{ background: 'var(--accent)' }}
-                    >
-                      <Save size={14} />
-                      <span>{isCreatingNew ? '创建 CLI 预设' : '保存 CLI 预设'}</span>
-                    </button>
-                  </div>
-                </form>
+                </div>
               </div>
             )}
 
-            {/* 4.5 Skills 与提示词 */}
+            {/* ==================== TAB 4: SKILLS ==================== */}
             {section === 'skills' && (
               <SkillsSettingsPanel
                 onFlashNotice={flashNotice}
-                onConfigUpdated={() => {
-                  onReloadConfig?.();
-                }}
+                onConfigUpdated={() => onReloadConfig?.()}
+                onCountChange={(enabled, total) => setSkillCount({ enabled, total })}
               />
             )}
 
-            {/* 5. 通知与系统 */}
-            {section === 'notifications' && (
-              <div className="space-y-6 max-w-[660px]">
-                {/* Notification Toggles */}
+            {/* ==================== TAB 5: 存储与系统 ==================== */}
+            {section === 'system' && (
+              <div className="space-y-5 max-w-[620px]">
+                {/* Group 1: 便携存储 */}
                 <div>
-                  <div className="text-[12.5px] font-semibold mb-2">AI 待确认提醒</div>
+                  <div className="text-[11.5px] font-semibold mb-2" style={{ color: 'var(--text-muted)' }}>
+                    便携存储（零注册表 · 零 AppData）
+                  </div>
                   <div
-                    className="rounded-xl border divide-y"
-                    style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
+                    className="rounded-[12px]"
+                    style={{ background: 'var(--bg-surface)', boxShadow: 'inset 0 0 0 1px var(--border)' }}
                   >
-                    <div className="p-4 flex items-start justify-between gap-4">
-                      <div className="space-y-1">
-                        <div className="flex items-center gap-2">
-                          <span className="text-[13px] font-semibold">浏览器桌面通知</span>
-                          {notifPerm !== 'unsupported' && (
-                            <span
-                              className="text-[10.5px] px-1.5 py-0 rounded-full"
-                              style={{
-                                background:
-                                  notifPerm === 'granted'
-                                    ? 'rgba(16,185,129,0.14)'
-                                    : notifPerm === 'denied'
-                                      ? 'rgba(239,68,68,0.14)'
-                                      : 'rgba(148,163,184,0.18)',
-                                color:
-                                  notifPerm === 'granted'
-                                    ? '#059669'
-                                    : notifPerm === 'denied'
-                                      ? '#dc2626'
-                                      : 'var(--text-muted)',
-                              }}
-                            >
-                              {notifPerm === 'granted' ? '已授权' : notifPerm === 'denied' ? '已被浏览器拦截' : '待授权'}
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-[12px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-                          当后台会话需要权限审批、提问确认或出错，且你切到了其他窗口或会话时，弹出系统通知；点击通知直达对应会话。
+                    <div className="px-3.5 py-3.5 flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="text-[13px] font-medium">统一数据目录</div>
+                        <div
+                          className="text-[12.5px] font-mono font-medium mt-0.5 truncate"
+                          style={{ color: 'var(--text-primary)' }}
+                          title={configRes.dataDir}
+                        >
+                          {configRes.dataDir}
                         </div>
                       </div>
-                      <ToggleSwitch checked={notifyDesktop} onChange={handleToggleDesktopNotify} />
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleCopyPath('data', configRes.dataDir)}
+                          className="cove-btn-ghost w-7 h-7 rounded-[7px] inline-flex items-center justify-center cursor-pointer"
+                          style={{
+                            color: copiedPathKey === 'data' ? 'var(--status-ok)' : 'var(--text-muted)',
+                          }}
+                          title="复制路径"
+                        >
+                          {copiedPathKey === 'data' ? <Check size={13.5} /> : <Copy size={13.5} />}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={relocatingDir}
+                          onClick={handlePickAndRelocateDataDir}
+                          className="h-7 px-2.5 rounded-[7px] inline-flex items-center gap-1.5 text-[12px] font-medium cursor-pointer hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                          style={{
+                            background: 'var(--bg-elevated)',
+                            boxShadow: 'var(--shadow-card)',
+                            color: 'var(--text-primary)',
+                          }}
+                        >
+                          <FolderOpen size={12.5} />
+                          <span>{relocatingDir ? '切换中...' : '更改目录'}</span>
+                        </button>
+                      </div>
                     </div>
 
-                    <div className="p-4 flex items-start justify-between gap-4" style={{ borderColor: 'var(--border)' }}>
-                      <div className="space-y-1">
-                        <div className="flex items-center gap-2">
-                          <span className="text-[13px] font-semibold">柔和提示音</span>
+                    <div
+                      className="px-3.5 py-1.5 border-t rounded-b-[12px]"
+                      style={{ background: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
+                    >
+                      {(
+                        [
+                          { key: 'cfg', label: '配置文件', val: configRes.configPath },
+                          { key: 'ws', label: 'Worktrees', val: configRes.workspacesDir },
+                        ] as const
+                      ).map((row) => (
+                        <div key={row.key} className="py-1.5 flex items-center justify-between gap-2 text-[11.5px]">
+                          <span className="w-[74px] shrink-0" style={{ color: 'var(--text-muted)' }}>
+                            {row.label}
+                          </span>
+                          <span
+                            className="font-mono truncate flex-1"
+                            style={{ color: 'var(--text-secondary)' }}
+                            title={row.val}
+                          >
+                            {row.val}
+                          </span>
                           <button
                             type="button"
-                            onClick={() => playGentleChime()}
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] cursor-pointer hover:bg-[var(--bg-hover)]"
-                            style={{
-                              background: 'var(--bg-elevated)',
-                              borderColor: 'var(--border-strong)',
-                              color: 'var(--text-secondary)',
-                            }}
+                            onClick={() => handleCopyPath(row.key, row.val)}
+                            className="h-6 px-2 rounded-[6px] text-[11px] font-medium cursor-pointer shrink-0 hover:text-[var(--text-primary)]"
+                            style={{ background: 'var(--bg-hover)', color: 'var(--text-secondary)' }}
                           >
-                            <Volume2 size={11} />
-                            <span>试听</span>
+                            {copiedPathKey === row.key ? '已复制' : '复制'}
                           </button>
                         </div>
-                        <div className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                          有新的 AI 待确认事项时播放一声轻柔短音提示。
-                        </div>
-                      </div>
-                      <ToggleSwitch
-                        checked={notifySound}
-                        onChange={(v) => {
-                          setNotifySound(v);
-                          if (v) playGentleChime();
-                          persistPatch({ notifySound: v }, v ? '已开启提示音' : '已关闭提示音');
-                        }}
-                      />
-                    </div>
-
-                    <div className="p-4 flex items-start justify-between gap-4" style={{ borderColor: 'var(--border)' }}>
-                      <div className="space-y-1">
-                        <div className="text-[13px] font-semibold">子 Worker 完成计入未读红点</div>
-                        <div className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                          默认仅「需审批 / 提问 / 出错」计入顶部铃铛未读红点；开启后，子 Worker 正常完成也会计入。
-                        </div>
-                      </div>
-                      <ToggleSwitch
-                        checked={notifyWorkerDone}
-                        onChange={(v) => {
-                          setNotifyWorkerDone(v);
-                          persistPatch({ notifyWorkerDone: v }, v ? '已计入未读红点' : '已设为静默记录');
-                        }}
-                      />
+                      ))}
                     </div>
                   </div>
                 </div>
 
-                {/* System Paths & Port */}
-                <form onSubmit={handleSaveSystemFields} className="space-y-3">
-                  <div className="text-[12.5px] font-semibold">运行环境与启动</div>
-                  <div
-                    className="p-4 rounded-xl border space-y-3.5"
-                    style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
-                  >
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <div>
-                        <label className="block text-[11.5px] font-medium mb-1" style={{ color: 'var(--text-secondary)' }}>
-                          自定义 git.exe 路径（可选）
-                        </label>
-                        <input
-                          type="text"
-                          value={gitPath}
-                          onChange={(e) => setGitPath(e.target.value)}
-                          placeholder="留空自动从 PATH 查找"
-                          className="w-full px-2.5 py-1.5 rounded-lg border text-[12px] font-mono outline-none"
-                          style={{ background: 'var(--bg-canvas)', borderColor: 'var(--border-strong)' }}
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[11.5px] font-medium mb-1" style={{ color: 'var(--text-secondary)' }}>
-                          Worktree 存放目录
-                        </label>
-                        <input
-                          type="text"
-                          value={workspacesDir}
-                          onChange={(e) => setWorkspacesDir(e.target.value)}
-                          placeholder="./data/workspaces"
-                          className="w-full px-2.5 py-1.5 rounded-lg border text-[12px] font-mono outline-none"
-                          style={{ background: 'var(--bg-canvas)', borderColor: 'var(--border-strong)' }}
-                        />
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
-                      <div>
-                        <label className="block text-[11.5px] font-medium mb-1" style={{ color: 'var(--text-secondary)' }}>
-                          本机监听端口（0 为自动分配，下次启动生效）
-                        </label>
-                        <input
-                          type="number"
-                          min={0}
-                          max={65535}
-                          value={port}
-                          onChange={(e) => setPort(e.target.value)}
-                          className="w-full px-2.5 py-1.5 rounded-lg border text-[12px] font-mono outline-none"
-                          style={{ background: 'var(--bg-canvas)', borderColor: 'var(--border-strong)' }}
-                        />
-                      </div>
-                      <div className="flex items-center justify-between pt-4 px-1">
-                        <span className="text-[12.5px] font-medium">启动时自动打开浏览器</span>
-                        <ToggleSwitch
-                          checked={autoOpen}
-                          onChange={(v) => {
-                            setAutoOpen(v);
-                            persistPatch({ autoOpenBrowser: v }, v ? '已开启自动打开浏览器' : '已关闭自动打开浏览器');
-                          }}
-                        />
-                      </div>
-                    </div>
-
-                    <div className="flex justify-end pt-1">
-                      <button
-                        type="submit"
-                        disabled={saving}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-[12.5px] font-medium text-white cursor-pointer disabled:opacity-60"
-                        style={{ background: 'var(--accent)' }}
-                      >
-                        <Save size={13} />
-                        <span>保存路径与端口</span>
-                      </button>
-                    </div>
-                  </div>
-                </form>
-
-                {/* Portable Paths Card with Relocate + Copy + Graceful Shutdown */}
+                {/* Group 2: Collapsible Advanced Runtime */}
                 <div
-                  className="p-4 rounded-xl border space-y-2.5"
-                  style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
+                  className="rounded-[12px]"
+                  style={{ background: 'var(--bg-surface)', boxShadow: 'inset 0 0 0 1px var(--border)' }}
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="text-[12.5px] font-semibold">绿色便携目录（零注册表、零 AppData）</div>
-                    <button
-                      type="button"
-                      disabled={relocatingDir}
-                      onClick={handlePickAndRelocateDataDir}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11.5px] font-medium cursor-pointer hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                  <button
+                    type="button"
+                    onClick={() => setSysAdvOpen((v) => !v)}
+                    className={`w-full px-3.5 py-2.5 flex items-center justify-between text-[12.5px] font-medium cursor-pointer transition-colors hover:bg-[var(--bg-hover)] ${
+                      sysAdvOpen ? 'rounded-t-[12px]' : 'rounded-[12px]'
+                    }`}
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    <span>高级运行环境（Git 路径与本地端口）</span>
+                    <ChevronRight
+                      size={14}
+                      className="transition-transform"
                       style={{
-                        background: 'var(--bg-elevated)',
-                        borderColor: 'var(--border-strong)',
-                        color: 'var(--text-primary)',
+                        color: 'var(--text-muted)',
+                        transform: sysAdvOpen ? 'rotate(90deg)' : 'none',
                       }}
-                      title="更改 Cove 所有生成文件与数据的统一存放目录（默认 D:\cove）"
+                    />
+                  </button>
+
+                  {sysAdvOpen && (
+                    <form
+                      onSubmit={handleSaveSystemFields}
+                      className="p-3.5 border-t rounded-b-[12px] space-y-3"
+                      style={{ background: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
                     >
-                      <FolderOpen size={12} />
-                      <span>{relocatingDir ? '切换中...' : '更改目录'}</span>
-                    </button>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-[11px] font-medium mb-1" style={{ color: 'var(--text-muted)' }}>
+                            自定义 git.exe 路径（可选）
+                          </label>
+                          <input
+                            type="text"
+                            value={gitPath}
+                            onChange={(e) => setGitPath(e.target.value)}
+                            placeholder="留空自动从 PATH 查找"
+                            className="w-full h-[30px] px-2.5 rounded-[8px] border text-[11.5px] font-mono outline-none"
+                            style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-strong)' }}
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-medium mb-1" style={{ color: 'var(--text-muted)' }}>
+                            本机监听端口（0 = 自动分配）
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={65535}
+                            value={port}
+                            onChange={(e) => setPort(e.target.value)}
+                            className="w-full h-[30px] px-2.5 rounded-[8px] border text-[11.5px] font-mono outline-none"
+                            style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-strong)' }}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex justify-end">
+                        <button
+                          type="submit"
+                          disabled={saving}
+                          className="h-[30px] px-3.5 rounded-[8px] text-[12px] font-medium cursor-pointer hover:opacity-90 disabled:opacity-55 transition-opacity"
+                          style={{ background: 'var(--ink-bg)', color: 'var(--ink-fg)' }}
+                        >
+                          保存
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </div>
+
+                {/* Group 3: 服务控制 */}
+                <div>
+                  <div className="text-[11.5px] font-semibold mb-2" style={{ color: 'var(--text-muted)' }}>
+                    服务控制
                   </div>
-                  {(
-                    [
-                      { key: 'data', label: '数据目录', val: configRes.dataDir },
-                      { key: 'cfg', label: '配置文件', val: configRes.configPath },
-                      { key: 'ws', label: 'Worktrees', val: configRes.workspacesDir },
-                    ] as const
-                  ).map((row) => (
-                    <div key={row.key} className="flex items-center justify-between gap-2 text-[11.5px]">
-                      <div className="min-w-0 flex items-center gap-2">
-                        <span className="shrink-0 w-16" style={{ color: 'var(--text-muted)' }}>
-                          {row.label}
-                        </span>
-                        <span className="font-mono truncate" style={{ color: 'var(--text-secondary)' }} title={row.val}>
-                          {row.val}
-                        </span>
+                  <div
+                    className="rounded-[12px]"
+                    style={{ background: 'var(--bg-surface)', boxShadow: 'inset 0 0 0 1px var(--border)' }}
+                  >
+                    <div className="px-3.5 py-3 flex items-center justify-between gap-4">
+                      <div className="min-w-0">
+                        <div className="text-[13px] font-medium">停止 Cove 本地服务</div>
+                        <div className="text-[11.5px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                          优雅关闭所有运行中的会话并退出托盘进程
+                        </div>
                       </div>
                       <button
                         type="button"
-                        onClick={() => handleCopyPath(row.key, row.val)}
-                        className="p-1 rounded hover:bg-[var(--bg-hover)] cursor-pointer shrink-0"
-                        style={{ color: copiedPathKey === row.key ? '#059669' : 'var(--text-muted)' }}
-                        title="复制路径"
+                        onClick={async () => {
+                          if (!window.confirm('确定要优雅退出 Cove 本地服务并关闭所有运行中的会话吗？')) return;
+                          try {
+                            await api.shutdownServer();
+                            flashNotice('正在安全退出 Cove 服务...');
+                          } catch {
+                            flashNotice('服务已停止');
+                          }
+                        }}
+                        className="h-7 px-3 rounded-[7px] inline-flex items-center gap-1.5 text-[12px] font-medium cursor-pointer hover:opacity-85 shrink-0"
+                        style={{
+                          background: 'var(--status-err-bg)',
+                          color: 'var(--status-err)',
+                          boxShadow: 'inset 0 0 0 1px rgba(200,40,41,0.22)',
+                        }}
                       >
-                        {copiedPathKey === row.key ? <Check size={12.5} /> : <Copy size={12.5} />}
+                        <Power size={12.5} />
+                        <span>退出服务</span>
                       </button>
                     </div>
-                  ))}
-
-                  <div className="pt-2.5 border-t flex items-center justify-between gap-2" style={{ borderColor: 'var(--border)' }}>
-                    <span className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-                      若以托盘版或独立桌面版运行，可在此安全停止本地服务进程
-                    </span>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        if (!window.confirm('确定要优雅退出 Cove 本地服务并关闭所有运行中的会话吗？')) return;
-                        try {
-                          await api.shutdownServer();
-                          flashNotice('正在安全退出 Cove 服务...');
-                        } catch {
-                          flashNotice('服务已停止');
-                        }
-                      }}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11.5px] font-medium text-red-500 cursor-pointer hover:bg-red-500/10 shrink-0"
-                      style={{ borderColor: 'rgba(239,68,68,0.3)' }}
-                    >
-                      <Power size={12} />
-                      <span>退出 Cove 服务</span>
-                    </button>
                   </div>
                 </div>
               </div>

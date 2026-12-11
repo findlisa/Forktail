@@ -102,55 +102,91 @@ var starPoly = []vec2{
 	{59.9, 51.4},
 }
 
-func sampleProposalA(x, y float64) rgba {
-	// 1. Sculpted Obsidian Squircle Container: rect(3,3,102,102, rx=24)
-	sdf := roundedRectSDF(x, y, 54, 54, 51, 51, 24)
+func sampleProposalA(u, v float64, size int) rgba {
+	// Optical-size pixel snapping: avoid half-pixel outer edge blur at small tray/taskbar sizes.
+	var margin float64
+	switch {
+	case size <= 32:
+		margin = 0.0
+	case size <= 64:
+		margin = 108.0 / float64(size) // exact 1 physical pixel inset
+	default:
+		margin = 2.5
+	}
+	half := 54.0 - margin
+	rx := half * 2.0 * 0.23
+
+	// 1. Sculpted Obsidian Squircle Container
+	sdf := roundedRectSDF(u, v, 54, 54, half, half, rx)
 	if sdf > 0 {
 		return rgba{}
 	}
 
-	// Vertical obsidian gradient: #262933 (0%) -> #16181E (52%) -> #0B0C10 (100%)
-	bgT := clamp01((y - 2) / 104.0)
+	// Deep high-contrast obsidian gradient so the white mark pops sharply on both light and dark taskbars.
+	bgT := clamp01((v - margin) / (2 * half))
 	var c rgba
-	cTop := hexColor(0x26, 0x29, 0x33, 1)
-	cMid := hexColor(0x16, 0x18, 0x1E, 1)
-	cBot := hexColor(0x0B, 0x0C, 0x10, 1)
+	cTop := hexColor(0x1E, 0x22, 0x2C, 1)
+	cMid := hexColor(0x11, 0x13, 0x19, 1)
+	cBot := hexColor(0x08, 0x09, 0x0D, 1)
 	if bgT <= 0.52 {
 		c = lerpColor(cTop, cMid, bgT/0.52)
 	} else {
 		c = lerpColor(cMid, cBot, (bgT-0.52)/0.48)
 	}
 
-	// Radial top indigo glow: cx=54, cy=3 + 102*0.14 = 17.28, r = 102*0.72 = 73.44
-	glowDist := math.Hypot(x-54.0, y-17.28) / 73.44
+	// Subtle top-center indigo ambient sheen (restrained at small sizes for crisp contrast)
+	glowStrength := 0.20
+	if size <= 32 {
+		glowStrength = 0.14
+	}
+	glowDist := math.Hypot(u-54.0, v-(margin+half*0.26)) / (half * 1.42)
 	if glowDist < 1 {
-		ga := 0.28 * (1 - glowDist) * (1 - glowDist)
+		ga := glowStrength * (1 - glowDist) * (1 - glowDist)
 		c = over(c, hexColor(110, 149, 255, ga))
 	}
 
-	// Specular Rim Stroke: rect(3.75,3.75,100.5,100.5,rx=23.25) strokeWidth=1.5
-	rimSdf := roundedRectSDF(x, y, 54, 54, 50.25, 50.25, 23.25)
-	if math.Abs(rimSdf) <= 0.75 {
-		rt := clamp01((y - 3) / 102.0)
-		var rimA float64
-		if rt <= 0.45 {
-			rimA = lerp(0.24, 0.04, rt/0.45)
-		} else {
-			rimA = 0.04
+	// Crisp 1-physical-pixel specular rim stroke (omitted at <=24px so outer edge stays razor-sharp)
+	if size >= 32 {
+		pxUnit := 108.0 / float64(size)
+		rimHalf := half - pxUnit*0.5
+		rimRx := math.Max(1, rx-pxUnit*0.5)
+		rimSdf := roundedRectSDF(u, v, 54, 54, rimHalf, rimHalf, rimRx)
+		if math.Abs(rimSdf) <= pxUnit*0.55 {
+			rt := clamp01((v - margin) / (2 * half))
+			rimA := 0.05
+			if rt <= 0.45 {
+				rimA = lerp(0.24, 0.05, rt/0.45)
+			}
+			c = over(c, rgba{1, 1, 1, rimA})
 		}
-		c = over(c, rgba{1, 1, 1, rimA})
 	}
 
-	// 2. Outer Sculpted Crescent C: annulus 17.5..30.5 around (54,54), |angle| > 45 deg
-	dx, dy := x-54.0, y-54.0
+	// 2. Outer Sculpted Crescent C — optically tuned stroke weight & contrast by target pixel size
+	rIn, rOut := 17.5, 30.5
+	arc1 := hexColor(0xFF, 0xFF, 0xFF, 1)
+	arc2 := hexColor(0xE8, 0xED, 0xF7, 1)
+	arc3 := hexColor(0xB6, 0xC1, 0xD6, 1)
+	switch {
+	case size <= 24:
+		rIn, rOut = 16.5, 34.5
+		arc2 = hexColor(0xF5, 0xF7, 0xFC, 1)
+		arc3 = hexColor(0xDE, 0xE5, 0xF4, 1)
+	case size <= 48:
+		rIn, rOut = 17.0, 32.5
+		arc2 = hexColor(0xF1, 0xF4, 0xFA, 1)
+		arc3 = hexColor(0xD2, 0xDB, 0xEC, 1)
+	case size <= 64:
+		rIn, rOut = 17.2, 31.5
+		arc2 = hexColor(0xEE, 0xF2, 0xFA, 1)
+		arc3 = hexColor(0xC8, 0xD2, 0xE6, 1)
+	}
+
+	dx, dy := u-54.0, v-54.0
 	r := math.Hypot(dx, dy)
 	ang := math.Atan2(dy, dx)
 	const openAngle = math.Pi / 4.0 // 45 deg exact
-	if r >= 17.5 && r <= 30.5 && math.Abs(ang) >= openAngle {
-		at := linGradT(x, y, 22, 18, 88, 96)
-		arc1 := hexColor(0xFF, 0xFF, 0xFF, 1)
-		arc2 := hexColor(0xD4, 0xD9, 0xE6, 1)
-		arc3 := hexColor(0x8B, 0x95, 0xAC, 1)
+	if r >= rIn && r <= rOut && math.Abs(ang) >= openAngle {
+		at := linGradT(u, v, 22, 18, 88, 96)
 		var ac rgba
 		if at <= 0.55 {
 			ac = lerpColor(arc1, arc2, at/0.55)
@@ -160,31 +196,41 @@ func sampleProposalA(x, y float64) rgba {
 		c = over(c, ac)
 	}
 
-	// 3. Precision Inner Harbor Echo Arc: r=12.5, width=1.6, from (-12.5,0) to (0,-12.5) (upper-left quadrant)
-	if math.Abs(r-12.5) <= 0.8 && dx <= 0 && dy <= 0 {
-		c = over(c, rgba{1, 1, 1, 0.22})
-	} else {
-		// Round linecaps at (41.5, 54) and (54, 41.5)
-		if math.Hypot(x-41.5, y-54.0) <= 0.8 || math.Hypot(x-54.0, y-41.5) <= 0.8 {
+	// 3. Precision Inner Harbor Echo Arc — only at large sizes (>=96px) so small icons stay crystal clear
+	if size >= 96 {
+		if math.Abs(r-12.5) <= 0.8 && dx <= 0 && dy <= 0 {
+			c = over(c, rgba{1, 1, 1, 0.22})
+		} else if math.Hypot(u-41.5, v-54.0) <= 0.8 || math.Hypot(u-54.0, v-41.5) <= 0.8 {
 			c = over(c, rgba{1, 1, 1, 0.22})
 		}
 	}
 
-	// 4. Calm Harbor 4-Point Star Beacon
-	if pointInPolygon(x, y, starPoly) {
-		st := linGradT(x, y, 56, 42, 72, 70)
-		sc := lerpColor(hexColor(0xA5, 0xC0, 0xFF, 1), hexColor(0x6E, 0x95, 0xFF, 1), st)
+	// 4. Calm Harbor 4-Point Star Beacon (optically boosted slightly at small sizes)
+	su, sv := u, v
+	if size <= 32 {
+		// Scale star 1.22x around its center (63.5, 54) for crisp legibility at 16–32px
+		su = 62.5 + (u-64.0)/1.22
+		sv = 54.0 + (v-54.0)/1.22
+	} else if size <= 48 {
+		su = 62.5 + (u-63.2)/1.12
+		sv = 54.0 + (v-54.0)/1.12
+	}
+	if pointInPolygon(su, sv, starPoly) {
+		st := linGradT(u, v, 56, 42, 72, 70)
+		sc := lerpColor(hexColor(0xBC, 0xD2, 0xFF, 1), hexColor(0x74, 0x9B, 0xFF, 1), st)
 		c = over(c, sc)
 	}
 
 	return c
 }
 
-func renderPNG(size int) []byte {
+func renderImage(size int) *image.NRGBA {
 	img := image.NewNRGBA(image.Rect(0, 0, size, size))
-	ss := 6 // 6x6 supersampling (36 samples/px)
-	if size <= 48 {
-		ss = 8 // 8x8 supersampling (64 samples/px) for crisp small icons
+	ss := 6
+	if size <= 64 {
+		ss = 8 // 8x8 supersampling (64 samples/px) for razor-sharp small icons
+	} else if size >= 256 {
+		ss = 4
 	}
 	invSS := 1.0 / float64(ss)
 	scale := 108.0 / float64(size)
@@ -196,8 +242,7 @@ func renderPNG(size int) []byte {
 				for sx := 0; sx < ss; sx++ {
 					u := (float64(px) + (float64(sx)+0.5)*invSS) * scale
 					v := (float64(py) + (float64(sy)+0.5)*invSS) * scale
-					s := sampleProposalA(u, v)
-					// Premultiply before averaging for accurate anti-aliasing
+					s := sampleProposalA(u, v, size)
 					sumR += s.r * s.a
 					sumG += s.g * s.a
 					sumB += s.b * s.a
@@ -219,10 +264,63 @@ func renderPNG(size int) []byte {
 			}
 		}
 	}
+	return img
+}
 
+func encodePNG(img *image.NRGBA) []byte {
 	var buf bytes.Buffer
 	if err := png.Encode(&buf, img); err != nil {
 		panic(err)
+	}
+	return buf.Bytes()
+}
+
+// encodeBMPDIB encodes a standard uncompressed 32-bit BGRA icon DIB (BITMAPINFOHEADER + XOR BGRA + 1bpp AND mask)
+// following Microsoft's official Windows icon specification for sizes <= 48px.
+func encodeBMPDIB(img *image.NRGBA) []byte {
+	w := img.Bounds().Dx()
+	h := img.Bounds().Dy()
+	andRowBytes := ((w + 31) / 32) * 4
+	xorBytes := w * h * 4
+	andBytes := andRowBytes * h
+
+	var buf bytes.Buffer
+	// BITMAPINFOHEADER (40 bytes)
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(40))               // biSize
+	_ = binary.Write(&buf, binary.LittleEndian, int32(w))                 // biWidth
+	_ = binary.Write(&buf, binary.LittleEndian, int32(h*2))               // biHeight (XOR + AND)
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(1))                // biPlanes
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(32))               // biBitCount
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))                // biCompression (BI_RGB)
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(xorBytes+andBytes)) // biSizeImage
+	_ = binary.Write(&buf, binary.LittleEndian, int32(0))                 // biXPelsPerMeter
+	_ = binary.Write(&buf, binary.LittleEndian, int32(0))                 // biYPelsPerMeter
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))                // biClrUsed
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))                // biClrImportant
+
+	// XOR mask: bottom-up BGRA
+	for y := h - 1; y >= 0; y-- {
+		for x := 0; x < w; x++ {
+			c := img.NRGBAAt(x, y)
+			buf.WriteByte(c.B)
+			buf.WriteByte(c.G)
+			buf.WriteByte(c.R)
+			buf.WriteByte(c.A)
+		}
+	}
+
+	// AND mask: bottom-up 1bpp (1 = transparent when alpha == 0)
+	row := make([]byte, andRowBytes)
+	for y := h - 1; y >= 0; y-- {
+		for i := range row {
+			row[i] = 0
+		}
+		for x := 0; x < w; x++ {
+			if img.NRGBAAt(x, y).A == 0 {
+				row[x/8] |= 0x80 >> uint(x%8)
+			}
+		}
+		buf.Write(row)
 	}
 	return buf.Bytes()
 }
@@ -446,34 +544,79 @@ func buildRsrcSysoAMD64(entries []iconEntry) []byte {
 }
 
 func main() {
-	sizes := []int{16, 24, 32, 48, 64, 128, 256}
-	entries := make([]iconEntry, 0, len(sizes))
-	var png64, png256 []byte
-	for _, s := range sizes {
-		data := renderPNG(s)
-		entries = append(entries, iconEntry{size: s, png: data})
-		if s == 64 {
-			png64 = data
+	// Include every native Windows 10/11 DPI scaling size (100%=16/32, 125%=20/40, 150%=24/48, 200%=32/64, plus 96/128/256)
+	icoSizes := []int{16, 20, 24, 32, 40, 48, 64, 96, 128, 256}
+	webPNGSizes := map[int]bool{32: true, 48: true, 64: true, 128: true, 192: true, 256: true, 512: true}
+
+	entries := make([]iconEntry, 0, len(icoSizes))
+	pngBySize := make(map[int][]byte)
+
+	for _, s := range icoSizes {
+		img := renderImage(s)
+		pngData := encodePNG(img)
+		pngBySize[s] = pngData
+		payload := pngData
+		if s <= 48 {
+			payload = encodeBMPDIB(img)
 		}
-		if s == 256 {
-			png256 = data
-		}
-		fmt.Printf("Rendered %dx%d PNG (%d bytes)\n", s, s, len(data))
+		entries = append(entries, iconEntry{size: s, png: payload})
+		fmt.Printf("Rendered ICO %dx%d (%d bytes)\n", s, s, len(payload))
+	}
+	for _, s := range []int{192, 512} {
+		img := renderImage(s)
+		pngBySize[s] = encodePNG(img)
+		fmt.Printf("Rendered Web PNG %dx%d (%d bytes)\n", s, s, len(pngBySize[s]))
 	}
 
+	icoBytes := buildICO(entries)
+
 	outDir := filepath.Join("cmd", "cove")
-	if err := os.WriteFile(filepath.Join(outDir, "cove_tray_icon.png"), png64, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(outDir, "cove_tray_icon.png"), pngBySize[256], 0o644); err != nil {
 		panic(err)
 	}
-	if err := os.WriteFile(filepath.Join(outDir, "cove.ico"), buildICO(entries), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(outDir, "cove.ico"), icoBytes, 0o644); err != nil {
 		panic(err)
 	}
 	if err := os.WriteFile(filepath.Join(outDir, "rsrc_windows_amd64.syso"), buildRsrcSysoAMD64(entries), 0o644); err != nil {
 		panic(err)
 	}
 
-	if len(os.Args) > 1 {
-		_ = os.WriteFile(os.Args[1], png256, 0o644)
+	webPubDir := filepath.Join("web", "public")
+	if err := os.MkdirAll(webPubDir, 0o755); err != nil {
+		panic(err)
 	}
-	fmt.Println("Successfully generated cmd/cove/cove_tray_icon.png, cove.ico, and rsrc_windows_amd64.syso")
+	if err := os.WriteFile(filepath.Join(webPubDir, "favicon.ico"), icoBytes, 0o644); err != nil {
+		panic(err)
+	}
+	for s := range webPNGSizes {
+		name := fmt.Sprintf("icon-%d.png", s)
+		if err := os.WriteFile(filepath.Join(webPubDir, name), pngBySize[s], 0o644); err != nil {
+			panic(err)
+		}
+	}
+
+	manifest := `{
+  "name": "Cove",
+  "short_name": "Cove",
+  "display": "standalone",
+  "background_color": "#0b0c10",
+  "theme_color": "#111319",
+  "icons": [
+    { "src": "/icon-48.png", "sizes": "48x48", "type": "image/png" },
+    { "src": "/icon-64.png", "sizes": "64x64", "type": "image/png" },
+    { "src": "/icon-128.png", "sizes": "128x128", "type": "image/png" },
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/icon-256.png", "sizes": "256x256", "type": "image/png" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}
+`
+	if err := os.WriteFile(filepath.Join(webPubDir, "manifest.webmanifest"), []byte(manifest), 0o644); err != nil {
+		panic(err)
+	}
+
+	if len(os.Args) > 1 {
+		_ = os.WriteFile(os.Args[1], pngBySize[256], 0o644)
+	}
+	fmt.Println("Successfully generated crisp HiDPI cmd/cove/* and web/public/* icons")
 }

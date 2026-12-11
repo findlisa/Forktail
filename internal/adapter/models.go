@@ -498,16 +498,378 @@ func discoverCodeBuddyModels(ctx context.Context, ad config.AdapterConfig, b *ca
 	}
 }
 
-func discoverTraeModels(ctx context.Context, ad config.AdapterConfig, b *catalogBuilder) {
-	if _, ok := ResolveCommand(ad); !ok {
-		return
+// ---------- TRAE CLI 2.0 (traecli / traex) ----------
+
+var (
+	tomlAnyModelRe    = regexp.MustCompile(`(?m)^\s*(?:model|default_model)\s*=\s*["']([^"']+)["']`)
+	tomlModelsArrayRe = regexp.MustCompile(`(?s)\bmodels\s*=\s*\[([^\]]*)\]`)
+	tomlQuotedStrRe   = regexp.MustCompile(`["']([^"']+)["']`)
+	tomlKVRe          = regexp.MustCompile(`^\s*([A-Za-z0-9_.-]+)\s*=\s*["']([^"']+)["']`)
+	yamlModelLineRe   = regexp.MustCompile(`(?m)^\s*(?:-\s*)?(?:model|default_model)\s*:\s*["']?([A-Za-z0-9][A-Za-z0-9._:/\-\[\]]*)["']?\s*$`)
+)
+
+type traeProviderEndpoint struct {
+	baseURL string
+	envKey  string
+	apiKey  string
+}
+
+func traeHomeDirs(ad config.AdapterConfig) []string {
+	raw := []string{
+		strings.TrimSpace(ad.Env["TRAE_HOME"]),
+		strings.TrimSpace(os.Getenv("TRAE_HOME")),
 	}
-	for _, args := range [][]string{{"run", "--help"}, {"--help"}} {
-		help, _ := runCLIHelp(ctx, ad, args...)
-		discoverFromHelpText(help, b)
-		if len(b.cat.Models) > 0 {
-			return
+	if h := homeDir(); h != "" {
+		raw = append(raw,
+			filepath.Join(h, ".trae"),
+			filepath.Join(h, ".trae", "cli"),
+			filepath.Join(h, ".trae-cn"),
+			filepath.Join(h, ".trae-cn", "cli"),
+		)
+	}
+	out := make([]string, 0, len(raw))
+	seen := map[string]bool{}
+	for _, d := range raw {
+		if d == "" {
+			continue
 		}
+		clean := filepath.Clean(d)
+		key := strings.ToLower(clean)
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, clean)
+		}
+	}
+	return out
+}
+
+func parseTraeTOML(raw string, b *catalogBuilder) []traeProviderEndpoint {
+	norm := strings.ReplaceAll(raw, "\r\n", "\n")
+	// 1. Top-level default model (before the first [table]).
+	top := norm
+	if idx := strings.Index(top, "\n["); idx >= 0 {
+		top = top[:idx]
+	}
+	if m := tomlModelRe.FindStringSubmatch(top); m != nil {
+		b.setDefault(m[1])
+		b.add(ModelInfo{ID: m[1], Source: "config"})
+	}
+
+	// 2. Any model/default_model keys in profiles or provider blocks.
+	for _, m := range tomlAnyModelRe.FindAllStringSubmatch(norm, -1) {
+		if len(m) >= 2 && modelTokenRe.MatchString(strings.TrimSpace(m[1])) {
+			b.add(ModelInfo{ID: m[1], Source: "config"})
+		}
+	}
+	for _, arr := range tomlModelsArrayRe.FindAllStringSubmatch(norm, -1) {
+		if len(arr) < 2 {
+			continue
+		}
+		for _, q := range tomlQuotedStrRe.FindAllStringSubmatch(arr[1], -1) {
+			if len(q) >= 2 && modelTokenRe.MatchString(strings.TrimSpace(q[1])) {
+				b.add(ModelInfo{ID: q[1], Source: "config"})
+			}
+		}
+	}
+
+	// 3. Extract [model_providers.*] base_url + env_key/api_key for intranet gateway probing.
+	var providers []traeProviderEndpoint
+	var cur *traeProviderEndpoint
+	inProvider := false
+	for _, line := range strings.Split(norm, "\n") {
+		trim := strings.TrimSpace(line)
+		if trim == "" || strings.HasPrefix(trim, "#") {
+			continue
+		}
+		if strings.HasPrefix(trim, "[") && strings.HasSuffix(trim, "]") {
+			if cur != nil && cur.baseURL != "" {
+				providers = append(providers, *cur)
+			}
+			sec := strings.ToLower(strings.TrimSpace(trim[1 : len(trim)-1]))
+			inProvider = strings.HasPrefix(sec, "model_providers.") || strings.HasPrefix(sec, "providers.")
+			if inProvider {
+				cur = &traeProviderEndpoint{}
+			} else {
+				cur = nil
+			}
+			continue
+		}
+		if !inProvider || cur == nil {
+			continue
+		}
+		if kv := tomlKVRe.FindStringSubmatch(trim); kv != nil {
+			switch strings.ToLower(kv[1]) {
+			case "base_url", "api_base", "endpoint":
+				cur.baseURL = strings.TrimRight(strings.TrimSpace(kv[2]), "/")
+			case "env_key", "api_key_env":
+				cur.envKey = strings.TrimSpace(kv[2])
+			case "api_key", "token":
+				cur.apiKey = strings.TrimSpace(kv[2])
+			}
+		}
+	}
+	if cur != nil && cur.baseURL != "" {
+		providers = append(providers, *cur)
+	}
+	return providers
+}
+
+func parseTraeYAML(raw string, b *catalogBuilder) {
+	norm := strings.ReplaceAll(raw, "\r\n", "\n")
+	for _, m := range yamlModelLineRe.FindAllStringSubmatch(norm, -1) {
+		if len(m) >= 2 {
+			id := strings.TrimSpace(m[1])
+			if id != "" {
+				b.setDefault(id)
+				b.add(ModelInfo{ID: id, Source: "config"})
+			}
+		}
+	}
+}
+
+func parseTraeModelsJSON(raw string) ([]ModelInfo, string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, ""
+	}
+	// Strip any leading CLI warning lines before the JSON payload.
+	start := strings.IndexAny(trimmed, "[{")
+	if start < 0 {
+		return nil, ""
+	}
+	payload := []byte(trimmed[start:])
+
+	var defaultID string
+	if payload[0] == '[' {
+		var objArr []map[string]any
+		if err := json.Unmarshal(payload, &objArr); err == nil {
+			out := make([]ModelInfo, 0, len(objArr))
+			for _, it := range objArr {
+				id := firstString(it, "id", "slug", "model", "name")
+				if id == "" {
+					continue
+				}
+				id = strings.TrimPrefix(id, "models/")
+				name := firstString(it, "display_name", "displayName")
+				if name == "" {
+					if n := firstString(it, "name"); n != "" && n != id {
+						name = n
+					}
+				}
+				cw := firstInt(it, "context_window", "contextWindow", "inputTokenLimit", "max_context_window")
+				out = append(out, ModelInfo{ID: id, Name: name, ContextWindow: cw, Source: "cli"})
+				for _, dk := range []string{"default", "is_default", "isDefault", "active", "selected"} {
+					if v, ok := it[dk].(bool); ok && v && defaultID == "" {
+						defaultID = id
+					}
+				}
+			}
+			return out, defaultID
+		}
+		var strArr []string
+		if err := json.Unmarshal(payload, &strArr); err == nil {
+			out := make([]ModelInfo, 0, len(strArr))
+			for _, s := range strArr {
+				s = strings.TrimSpace(s)
+				if s != "" && modelTokenRe.MatchString(s) {
+					out = append(out, ModelInfo{ID: s, Source: "cli"})
+				}
+			}
+			return out, ""
+		}
+		return nil, ""
+	}
+
+	if models, err := parseModelListJSON(payload); err == nil {
+		for i := range models {
+			models[i].Source = "cli"
+		}
+		return models, ""
+	}
+	return nil, ""
+}
+
+func parseTraeModelsText(raw string) ([]ModelInfo, string) {
+	var out []ModelInfo
+	var defaultID string
+	skipWords := map[string]bool{
+		"id": true, "model": true, "models": true, "name": true, "slug": true,
+		"provider": true, "available": true, "default": true, "usage": true,
+		"error": true, "warning": true, "no": true, "none": true,
+	}
+	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" || strings.HasPrefix(t, "#") || strings.HasPrefix(t, "---") || strings.HasPrefix(t, "===") {
+			continue
+		}
+		lowerLine := strings.ToLower(t)
+		isDefault := strings.HasPrefix(t, "*") || strings.Contains(lowerLine, "(default)") || strings.Contains(lowerLine, "[default]")
+		cleaned := strings.TrimLeft(t, "*-•·> \t")
+		fields := strings.Fields(cleaned)
+		if len(fields) == 0 {
+			continue
+		}
+		tok := strings.Trim(fields[0], ",;:()[]`\"'")
+		if tok == "" || len(tok) > 120 || skipWords[strings.ToLower(tok)] {
+			continue
+		}
+		// Require at least one hyphen/slash/dot/digit so plain prose sentences aren't misread as model IDs.
+		if !modelTokenRe.MatchString(tok) || !strings.ContainsAny(tok, "-/.0123456789") {
+			continue
+		}
+		out = append(out, ModelInfo{ID: tok, Source: "cli"})
+		if isDefault && defaultID == "" {
+			defaultID = tok
+		}
+	}
+	return out, defaultID
+}
+
+func discoverTraeModels(ctx context.Context, ad config.AdapterConfig, b *catalogBuilder) {
+	var providers []traeProviderEndpoint
+
+	// 1. Inspect local TRAE config & cache files (~/.trae/traecli.toml, models_cache.json, legacy yaml).
+	for _, dir := range traeHomeDirs(ad) {
+		for _, tomlName := range []string{"traecli.toml", "config.toml"} {
+			if data, err := os.ReadFile(filepath.Join(dir, tomlName)); err == nil {
+				providers = append(providers, parseTraeTOML(string(data), b)...)
+				b.source("config")
+			}
+		}
+		for _, yamlName := range []string{"traecli.yaml", "trae_config.yaml"} {
+			if data, err := os.ReadFile(filepath.Join(dir, yamlName)); err == nil {
+				parseTraeYAML(string(data), b)
+				b.source("config")
+			}
+		}
+		var jsonCfg struct {
+			DefaultModel string `json:"default_model"`
+			Model        string `json:"model"`
+		}
+		if readJSONFile(filepath.Join(dir, "trae_config.json"), &jsonCfg) {
+			if m := strings.TrimSpace(jsonCfg.Model); m != "" {
+				b.setDefault(m)
+				b.add(ModelInfo{ID: m, Source: "config"})
+				b.source("config")
+			}
+			if m := strings.TrimSpace(jsonCfg.DefaultModel); m != "" {
+				b.setDefault(m)
+				b.add(ModelInfo{ID: m, Source: "config"})
+				b.source("config")
+			}
+		}
+
+		var cache struct {
+			Models []struct {
+				ID            string `json:"id"`
+				Slug          string `json:"slug"`
+				DisplayName   string `json:"display_name"`
+				Visibility    string `json:"visibility"`
+				Priority      int    `json:"priority"`
+				ContextWindow int    `json:"context_window"`
+			} `json:"models"`
+		}
+		if readJSONFile(filepath.Join(dir, "models_cache.json"), &cache) && len(cache.Models) > 0 {
+			sort.SliceStable(cache.Models, func(i, j int) bool { return cache.Models[i].Priority < cache.Models[j].Priority })
+			for _, m := range cache.Models {
+				if m.Visibility != "" && m.Visibility != "list" {
+					continue
+				}
+				id := strings.TrimSpace(m.Slug)
+				if id == "" {
+					id = strings.TrimSpace(m.ID)
+				}
+				b.add(ModelInfo{ID: id, Name: m.DisplayName, ContextWindow: m.ContextWindow, Source: "cache"})
+			}
+			b.source("cache")
+			if len(b.cat.Models) > 0 {
+				b.cat.Authoritative = true
+			}
+		}
+	}
+
+	// 2. Live CLI discovery via `trae-cli models --json` (and plain-text `trae-cli models` fallback).
+	if _, ok := ResolveCommand(ad); ok {
+		gotCLI := false
+		if out, err := runCLIHelp(ctx, ad, "models", "--json"); err == nil || strings.TrimSpace(out) != "" {
+			if models, defID := parseTraeModelsJSON(out); len(models) > 0 {
+				for _, m := range models {
+					b.add(m)
+				}
+				if defID != "" {
+					b.setDefault(defID)
+				}
+				b.source("cli")
+				b.cat.Authoritative = true
+				gotCLI = true
+			}
+		}
+		if !gotCLI {
+			if out, err := runCLIHelp(ctx, ad, "models"); err == nil || strings.TrimSpace(out) != "" {
+				if models, defID := parseTraeModelsText(out); len(models) > 0 {
+					for _, m := range models {
+						b.add(m)
+					}
+					if defID != "" {
+						b.setDefault(defID)
+					}
+					b.source("cli")
+					b.cat.Authoritative = true
+					gotCLI = true
+				}
+			}
+		}
+	}
+
+	// 3. Probe configured corporate/custom OpenAI-compatible gateway endpoints when CLI/cache returned empty.
+	env := effectiveEnvMap(ad, nil)
+	if !b.cat.Authoritative {
+		for _, p := range providers {
+			key := p.apiKey
+			if key == "" && p.envKey != "" {
+				key = strings.TrimSpace(env[strings.ToUpper(p.envKey)])
+			}
+			if key == "" {
+				key = strings.TrimSpace(env["OPENAI_API_KEY"])
+			}
+			headers := map[string]string{}
+			if key != "" {
+				headers["Authorization"] = "Bearer " + key
+			}
+			if models, err := fetchModelList(ctx, p.baseURL+"/models", headers); err == nil && len(models) > 0 {
+				for _, m := range models {
+					m.Source = "api"
+					b.add(m)
+				}
+				b.source("api")
+				b.cat.Authoritative = true
+				break
+			}
+		}
+	}
+	if !b.cat.Authoritative {
+		key := strings.TrimSpace(env["TRAE_API_KEY"])
+		if key == "" {
+			key = strings.TrimSpace(env["OPENAI_API_KEY"])
+		}
+		base := strings.TrimRight(strings.TrimSpace(env["TRAE_BASE_URL"]), "/")
+		if base == "" {
+			base = strings.TrimRight(strings.TrimSpace(env["OPENAI_BASE_URL"]), "/")
+		}
+		if key != "" && base != "" {
+			if models, err := fetchModelList(ctx, base+"/models", map[string]string{"Authorization": "Bearer " + key}); err == nil && len(models) > 0 {
+				for _, m := range models {
+					m.Source = "api"
+					b.add(m)
+				}
+				b.source("api")
+				b.cat.Authoritative = true
+			}
+		}
+	}
+
+	if b.cat.DefaultModel != "" {
+		b.add(ModelInfo{ID: b.cat.DefaultModel, Source: "config"})
 	}
 }
 
@@ -574,6 +936,13 @@ func discoverCodexModels(ctx context.Context, ad config.AdapterConfig, b *catalo
 	}
 	if b.cat.DefaultModel != "" {
 		b.add(ModelInfo{ID: b.cat.DefaultModel, Source: "config"})
+	}
+	// If user pointed a codex-protocol profile at a trae/coco CLI binary, also run Trae model discovery.
+	if len(b.cat.Models) == 0 {
+		cmdLower := strings.ToLower(ad.Command + " " + ad.ID)
+		if strings.Contains(cmdLower, "trae") || strings.Contains(cmdLower, "coco") {
+			discoverTraeModels(ctx, ad, b)
+		}
 	}
 	if len(b.cat.Models) == 0 {
 		if _, ok := ResolveCommand(ad); ok {

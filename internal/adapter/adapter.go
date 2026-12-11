@@ -134,7 +134,7 @@ func DetectAllWithModels(ctx context.Context, adapters map[string]config.Adapter
 			continue
 		}
 		// Skip shelling out to uninstalled CLI-only adapters.
-		if !statuses[i].Available && kind != "claude" && kind != "claude-deepseek" && kind != "codex" && kind != "gemini" {
+		if !statuses[i].Available && kind != "claude" && kind != "claude-deepseek" && kind != "codex" && kind != "gemini" && kind != "trae" {
 			continue
 		}
 		wg.Add(1)
@@ -184,6 +184,12 @@ func ResolveCommand(ad config.AdapterConfig) (string, bool) {
 				candidates = append(candidates, "pwsh.exe")
 			}
 			candidates = append(candidates, "powershell.exe")
+		}
+	} else if kind == "trae" {
+		for _, alt := range []string{"trae-cli", "traecli", "trae-agent", "traex"} {
+			if !strings.EqualFold(cmd, alt) {
+				candidates = append(candidates, alt)
+			}
 		}
 	} else if kind == "opencode" {
 		for _, alt := range []string{"opencode", "opencode2"} {
@@ -249,7 +255,7 @@ func effectiveKind(ad config.AdapterConfig) string {
 	base = strings.TrimSuffix(base, ".exe")
 	base = strings.TrimSuffix(base, ".cmd")
 	switch base {
-	case "trae", "trae-cli":
+	case "trae", "trae-cli", "traecli", "trae-agent", "traex":
 		return "trae"
 	case "claude":
 		if strings.Contains(strings.ToLower(ad.ID), "deepseek") {
@@ -352,14 +358,15 @@ func BuildInteractiveSpecWithOptions(ad config.AdapterConfig, cwd string, opts I
 
 	switch kind {
 	case "trae":
-		if len(args) == 0 {
-			args = append(args, "interactive")
+		args = filterExtraArgs(args, []string{"interactive", "run", "--working-dir"})
+		if cwd != "" && !containsArg(args, "-C") && !containsArg(args, "--cd") {
+			args = append(args, "-C", cwd)
 		}
-		if !containsArg(args, "--working-dir") && cwd != "" {
-			args = append(args, "--working-dir", cwd)
-		}
-		if model != "" && !containsArg(args, "--model") {
+		if model != "" && !containsArg(args, "--model") && !containsArg(args, "-m") {
 			args = append(args, "--model", model)
+		}
+		if opts.PermissionMode != "" {
+			args = appendTraePermissionArgs(args, perm, true)
 		}
 	case "claude", "codebuddy":
 		if model != "" && !containsArg(args, "--model") {
@@ -398,7 +405,7 @@ func BuildInteractiveSpecWithOptions(ad config.AdapterConfig, cwd string, opts I
 			args = append(args, "--model", model)
 		}
 		if opts.PermissionMode != "" {
-			args = appendCodexPermissionArgs(args, perm)
+			args = appendCodexPermissionArgs(args, perm, true)
 		}
 	case "gemini":
 		if model != "" && !containsArg(args, "--model") {
@@ -509,27 +516,64 @@ func BuildChatSpecWithOptions(ad config.AdapterConfig, cwd string, opts ChatOpti
 			"--append-system-prompt", "--tools", "--disallowedTools", "--disallowed-tools", "--effort",
 		})...)
 	case "trae":
-		args = append(args, "run", effectivePrompt)
-		if cwd != "" {
-			args = append(args, "--working-dir", cwd)
-		}
-		if model != "" {
-			args = append(args, "--model", model)
-		}
-		for _, a := range ad.DefaultArgs {
-			if a == "interactive" || a == "run" {
-				continue
+		// Modern TRAE CLI (traecli / traex) uses the Codex-derived `exec --json` / `exec resume --json` protocol.
+		if cliSession != "" {
+			args = append(args, "exec", "resume", "--json", "--skip-git-repo-check")
+			if model != "" {
+				args = append(args, "--model", model)
 			}
-			args = append(args, a)
+			args = appendTraePermissionArgs(args, perm, false)
+			args = append(args, filterExtraArgs(ad.DefaultArgs, []string{
+				"interactive", "run", "exec", "resume", "--working-dir", "-C", "--cd",
+				"--json", "--skip-git-repo-check", "--model", "-m", "--sandbox", "-s",
+				"--permission-mode", "-y", "--dangerously-bypass-approvals-and-sandbox", "--full-auto",
+			})...)
+			args = append(args, cliSession, effectivePrompt)
+		} else {
+			args = append(args, "exec", "--json", "--skip-git-repo-check")
+			if cwd != "" {
+				args = append(args, "-C", cwd)
+			}
+			if model != "" {
+				args = append(args, "--model", model)
+			}
+			args = appendTraePermissionArgs(args, perm, true)
+			args = append(args, filterExtraArgs(ad.DefaultArgs, []string{
+				"interactive", "run", "exec", "resume", "--working-dir", "-C", "--cd",
+				"--json", "--skip-git-repo-check", "--model", "-m", "--sandbox", "-s",
+				"--permission-mode", "-y", "--dangerously-bypass-approvals-and-sandbox", "--full-auto",
+			})...)
+			args = append(args, effectivePrompt)
 		}
 	case "codex":
-		args = append(args, "exec", "--json")
-		if model != "" {
-			args = append(args, "--model", model)
+		if cliSession != "" {
+			args = append(args, "exec", "resume", "--json", "--skip-git-repo-check")
+			if model != "" {
+				args = append(args, "--model", model)
+			}
+			args = appendCodexPermissionArgs(args, perm, false)
+			args = append(args, filterExtraArgs(ad.DefaultArgs, []string{
+				"exec", "resume", "--json", "--skip-git-repo-check", "-C", "--cd",
+				"--model", "-m", "--sandbox", "-s", "--full-auto",
+				"--dangerously-bypass-approvals-and-sandbox",
+			})...)
+			args = append(args, cliSession, effectivePrompt)
+		} else {
+			args = append(args, "exec", "--json", "--skip-git-repo-check")
+			if cwd != "" {
+				args = append(args, "-C", cwd)
+			}
+			if model != "" {
+				args = append(args, "--model", model)
+			}
+			args = appendCodexPermissionArgs(args, perm, true)
+			args = append(args, filterExtraArgs(ad.DefaultArgs, []string{
+				"exec", "resume", "--json", "--skip-git-repo-check", "-C", "--cd",
+				"--model", "-m", "--sandbox", "-s", "--full-auto",
+				"--dangerously-bypass-approvals-and-sandbox",
+			})...)
+			args = append(args, effectivePrompt)
 		}
-		args = appendCodexPermissionArgs(args, perm)
-		args = append(args, filterExtraArgs(ad.DefaultArgs, []string{"exec", "--json", "--model", "--sandbox", "--full-auto"})...)
-		args = append(args, effectivePrompt)
 	case "gemini":
 		args = append(args, "-p", effectivePrompt, "--output-format", "stream-json")
 		if model != "" {
@@ -617,22 +661,86 @@ func supportsClaudeEffort(kind, model string) bool {
 	return true
 }
 
-func appendCodexPermissionArgs(args []string, perm string) []string {
+func appendTraePermissionArgs(args []string, perm string, allowSandbox bool) []string {
 	switch perm {
 	case "plan":
-		if !containsArg(args, "--sandbox") {
+		if allowSandbox && !containsArg(args, "--sandbox") && !containsArg(args, "-s") {
 			args = append(args, "--sandbox", "read-only")
 		}
 	case "acceptEdits":
-		if !containsArg(args, "--sandbox") {
+		if allowSandbox && !containsArg(args, "--sandbox") && !containsArg(args, "-s") {
 			args = append(args, "--sandbox", "workspace-write")
 		}
 	case "bypassPermissions":
-		if !containsArg(args, "--full-auto") {
+		if !containsArg(args, "--dangerously-bypass-approvals-and-sandbox") && !containsArg(args, "-y") {
+			args = append(args, "--dangerously-bypass-approvals-and-sandbox")
+		}
+	}
+	return args
+}
+
+func appendCodexPermissionArgs(args []string, perm string, allowSandbox bool) []string {
+	switch perm {
+	case "plan":
+		if allowSandbox && !containsArg(args, "--sandbox") && !containsArg(args, "-s") {
+			args = append(args, "--sandbox", "read-only")
+		}
+	case "acceptEdits":
+		if allowSandbox && !containsArg(args, "--sandbox") && !containsArg(args, "-s") {
+			args = append(args, "--sandbox", "workspace-write")
+		}
+	case "bypassPermissions":
+		if !containsArg(args, "--full-auto") && !containsArg(args, "--dangerously-bypass-approvals-and-sandbox") {
 			args = append(args, "--full-auto")
 		}
 	}
 	return args
+}
+
+// BuildTraeACPSpec builds a CommandSpec to launch a resident `traecli acp serve` process over stdio.
+// When the resolved command is a Windows `.cmd` wrapper with a sibling `traex.exe`, it invokes
+// `traex.exe` directly to eliminate cmd.exe overhead and ensure clean stdio + Job Object lifecycle.
+func BuildTraeACPSpec(ad config.AdapterConfig, cwd, model, permMode string, disallowedTools []string) (CommandSpec, error) {
+	inv, ok := ResolveInvocation(ad)
+	if !ok {
+		return CommandSpec{}, fmt.Errorf("executable %q for adapter %q was not found in PATH", ad.Command, ad.Name)
+	}
+	exe := inv.Executable
+	prefix := slices.Clone(inv.PrefixArgs)
+
+	// Unwrap traecli.cmd / trae-cli.cmd -> sibling traex.exe when present for faster spawn & clean stdio.
+	if len(prefix) >= 2 && strings.EqualFold(filepath.Base(exe), "cmd.exe") {
+		wrapped := prefix[len(prefix)-1]
+		ext := strings.ToLower(filepath.Ext(wrapped))
+		if ext == ".cmd" || ext == ".bat" {
+			sibling := filepath.Join(filepath.Dir(wrapped), "traex.exe")
+			if fi, err := os.Stat(sibling); err == nil && !fi.IsDir() {
+				exe = sibling
+				prefix = nil
+			}
+		}
+	}
+
+	perm := NormalizePermissionMode(permMode)
+	args := []string{"acp", "serve"}
+	if m := strings.TrimSpace(model); m != "" {
+		// Pass model via TOML override (-c model="...") supported natively by `traecli acp serve`.
+		args = append(args, "-c", fmt.Sprintf("model=%q", m))
+	}
+	if perm == "bypassPermissions" {
+		args = append(args, "-y")
+	}
+	for _, dt := range cleanToolList(disallowedTools) {
+		args = append(args, "--disallowed-tool", dt)
+	}
+
+	return CommandSpec{
+		Executable: exe,
+		Args:       append(prefix, args...),
+		Env:        BuildEnv(os.Environ(), ad.Env, nil),
+		Cwd:        cwd,
+		Kind:       "trae",
+	}, nil
 }
 
 func containsArg(args []string, flag string) bool {
@@ -648,8 +756,9 @@ func filterExtraArgs(args []string, skipFlags []string) []string {
 	out := make([]string, 0, len(args))
 	valueFlags := map[string]bool{
 		"-p": true, "--output-format": true, "--resume": true, "--model": true, "-m": true,
-		"--permission-mode": true, "--effort": true, "--autocompact": true, "--sandbox": true,
-		"--format": true, "--session": true, "-s": true, "--agent": true,
+		"--permission-mode": true, "--effort": true, "--autocompact": true, "--sandbox": true, "-s": true,
+		"--working-dir": true, "-C": true, "--cd": true,
+		"--format": true, "--session": true, "--agent": true,
 		"--append-system-prompt": true, "--tools": true, "--disallowedTools": true, "--disallowed-tools": true,
 	}
 	for i := 0; i < len(args); i++ {

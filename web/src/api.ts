@@ -380,6 +380,14 @@ export const api = {
     request<{ stopped: boolean; session: Session }>(`/api/sessions/${encodeURIComponent(id)}/stop`, {
       method: 'POST',
     }),
+  recallMessage: (sessionId: string, messageId?: string) =>
+    request<{ recalled: ChatMessage; messages: ChatMessage[]; session: Session; deletedCount: number }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/recall`,
+      {
+        method: 'POST',
+        body: JSON.stringify(messageId ? { messageId } : {}),
+      },
+    ),
   compactSession: (id: string) =>
     request<{ session: Session; memory: string; message: ChatMessage }>(
       `/api/sessions/${encodeURIComponent(id)}/compact`,

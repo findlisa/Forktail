@@ -41,8 +41,53 @@ type PromptTemplate struct {
 	Content     string `json:"content"`
 }
 
+// legacyBuiltinIDs lists pre-v0.5 built-in skill directories that were superseded by the curated 8-skill catalog.
+var legacyBuiltinIDs = []string{
+	"context-handoff-memory",
+	"doc-synthesis",
+	"frontend-ui-craft",
+	"git-worktree-hygiene",
+	"lead-task-decomposition",
+	"prd-to-architecture",
+	"systematic-debugging",
+	"test-driven-verification",
+}
+
+func isLegacyBuiltinSource(raw string) bool {
+	sk := parseSkillMarkdown("", raw)
+	switch strings.ToLower(strings.TrimSpace(sk.Source)) {
+	case "claude-code", "zhipu-glm", "antigravity":
+		return true
+	default:
+		return false
+	}
+}
+
+func skillOrderRank(id string) int {
+	switch id {
+	case "lead-orchestration":
+		return 1
+	case "memory-handoff":
+		return 2
+	case "rfc-architecture":
+		return 3
+	case "systematic-debug":
+		return 4
+	case "worktree-hygiene":
+		return 5
+	case "frontend-craft":
+		return 6
+	case "code-review-gate":
+		return 7
+	case "security-audit":
+		return 8
+	default:
+		return 99
+	}
+}
+
 // EnsureMaterialized writes embedded built-in SKILL.md files into <skillsDir>/<id>/SKILL.md
-// if they do not already exist on disk, so CLI agents can read them via progressive disclosure.
+// if they do not already exist on disk, and cleans up superseded pre-v0.5 built-in templates.
 func EnsureMaterialized(skillsDir string) error {
 	if strings.TrimSpace(skillsDir) == "" {
 		return nil
@@ -50,6 +95,21 @@ func EnsureMaterialized(skillsDir string) error {
 	if err := os.MkdirAll(skillsDir, 0o755); err != nil {
 		return err
 	}
+
+	// Clean up deprecated pre-v0.5 built-in skill folders if untouched by user.
+	for _, oldID := range legacyBuiltinIDs {
+		oldDir := filepath.Join(skillsDir, oldID)
+		rawBytes, err := os.ReadFile(filepath.Join(oldDir, "SKILL.md"))
+		if err != nil {
+			continue
+		}
+		sk := parseSkillMarkdown(oldID, string(rawBytes))
+		src := strings.ToLower(strings.TrimSpace(sk.Source))
+		if src == "claude-code" || src == "zhipu-glm" || src == "antigravity" || src == "cove" {
+			_ = os.RemoveAll(oldDir)
+		}
+	}
+
 	entries, err := fs.ReadDir(builtinFS, "builtin")
 	if err != nil {
 		return err
@@ -65,7 +125,8 @@ func EnsureMaterialized(skillsDir string) error {
 		id := strings.TrimSuffix(de.Name(), filepath.Ext(de.Name()))
 		targetDir := filepath.Join(skillsDir, id)
 		targetFile := filepath.Join(targetDir, "SKILL.md")
-		if _, statErr := os.Stat(targetFile); errors.Is(statErr, os.ErrNotExist) {
+		existing, readErr := os.ReadFile(targetFile)
+		if errors.Is(readErr, os.ErrNotExist) || (readErr == nil && isLegacyBuiltinSource(string(existing))) {
 			_ = os.MkdirAll(targetDir, 0o755)
 			_ = os.WriteFile(targetFile, raw, 0o644)
 		}
@@ -148,6 +209,10 @@ func List(skillsDir string, disabledIDs []string) ([]Skill, error) {
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Builtin != out[j].Builtin {
 			return out[i].Builtin
+		}
+		ri, rj := skillOrderRank(out[i].ID), skillOrderRank(out[j].ID)
+		if ri != rj {
+			return ri < rj
 		}
 		if out[i].Category != out[j].Category {
 			return out[i].Category < out[j].Category
@@ -249,66 +314,9 @@ func BuildIndexPrompt(skillsDir string, disabledIDs []string, role, lang string)
 	return sb.String()
 }
 
-// BuiltinPromptTemplates returns curated prompt engineering patterns synthesized from mainstream agent tools.
+// BuiltinPromptTemplates returns an empty list (deprecated in v0.5 settings simplification).
 func BuiltinPromptTemplates() []PromptTemplate {
-	return []PromptTemplate{
-		{
-			ID:          "progressive-skill-disclosure",
-			Name:        "三级渐进式 Skill 按需加载架构",
-			Source:      "agentskills",
-			Category:    "standard",
-			Description: "Claude Code、Antigravity 与智谱 GLM-skills 共同遵循的开放标准：启动仅注入轻量索引，命中意图再按需读取完整 SKILL.md。",
-			Content:     "【第一级：元数据索引（常驻 ~100 tokens/项）】\n启动时仅向 System Prompt 注入已启用 Skill 的 id、简述与本地 SKILL.md 路径。\n\n【第二级：完整流程指令（命中时按需 Read）】\n当任务命中某个 Skill 场景时，Agent 主动调用 Read 读取对应 SKILL.md 的完整步骤与检查清单。\n\n【第三级：脚本与参考模板（执行时按需引用）】\n高频全局硬约束写在 System Prompt / AGENTS.md；低频专业多步工作流沉淀在 SKILL.md。",
-		},
-		{
-			ID:          "claude-verification-before-claim",
-			Name:        "实证闭环与防幻觉工程护栏",
-			Source:      "claude-code",
-			Category:    "claude-code",
-			Description: "Claude Code 核心编码准则：先读后改、最小改动、真实命令验证后才能宣称完成。",
-			Content:     "1. 先读后改：修改任何文件前必须先读取目标文件上下文，严禁臆测函数签名、字段名或配置项。\n2. 最小变更：聚焦当前需求根因，不做无关顺手重构或过度抽象。\n3. 实证门禁：完成修改后必须运行真实构建/测试命令核对输出；未跑通或未覆盖的边界如实汇报，绝不凭猜测宣称“已通过”。",
-		},
-		{
-			ID:          "claude-tool-boundary-hygiene",
-			Name:        "工具权限分级与上下文精简策略",
-			Source:      "claude-code",
-			Category:    "claude-code",
-			Description: "利用专用工具替代裸 Shell 抓取大文件，配合 --autocompact 与 MEMORY.md 控制长会话信噪比。",
-			Content:     "- 优先使用精确检索（Glob / Grep / Read 指定行区间），避免一次性把超大日志或生成产物灌入上下文。\n- 角色工具物理隔离：协调者禁用 Edit/Write，执行者在独立 Worktree 内放开完整读写与测试工具。\n- 当上下文占用升高时，提炼四段式交接记忆（目标/已拍板决策/分支状态/待办）写入 MEMORY.md 后开启干净轮次。",
-		},
-		{
-			ID:          "antigravity-async-orchestration",
-			Name:        "主控/Worker 物理隔离与异步响应式编排",
-			Source:      "antigravity",
-			Category:    "antigravity",
-			Description: "Antigravity / Cove 多 Agent 协作模式：主控只做拆解、派发与验收，子任务在独立 Git Worktree 异步并行。",
-			Content:     "1. 边界互不重叠：派发多个并行 Worker 前，先按模块或目录切分职责，确保不同 Worker 不改同一批文件。\n2. 严禁同步轮询：派发 Worker 后立即结束当前轮次，等待系统推送 [worker_done] 自动唤醒验收，零 Token 空转。\n3. 禁止嵌套建树：子 Worker 已处于独立分支目录，严禁再次执行 git worktree add。",
-		},
-		{
-			ID:          "antigravity-structured-artifact-delivery",
-			Name:        "结构化交付物与可点击文件锚点规范",
-			Source:      "antigravity",
-			Category:    "antigravity",
-			Description: "复杂分析、架构评审与阶段汇报沉淀为结构化 Markdown 文档，并在回复中给出精确相对路径。",
-			Content:     "- 汇报结论先行：先给 3~5 条核心结论与风险分级（P0/P1/P2），再展开关键依据。\n- 引用仓库内文档或代码时，统一书写相对于仓库根目录的完整路径（如 `docs/execution-engine/立项报告.md`），方便一键预览与定位。",
-		},
-		{
-			ID:          "glm-prd-to-milestone",
-			Name:        "复杂需求分阶段推进（PRD → RFC 方案 → 里程碑实施）",
-			Source:      "zhipu-glm",
-			Category:    "zhipu-glm",
-			Description: "智谱 GLM-skills 企业工程范式：先产出含多方案对比与迁移回滚的技术方案，确认后再按 M0/M1/M2 落地。",
-			Content:     "1. 现状勘察：结合真实代码与表结构列出锚点与约束。\n2. 多方案权衡：给出至少 2 套备选架构对比表（复杂度/性能/兼容性）及明确推荐方案。\n3. 数据与接口契约：明确表结构变更、兼容迁移（如 Flyway 基线）与回滚预案。\n4. 里程碑拆解：按 M0（基础设施）→ M1（核心闭环）→ M2（边界与压测）设置硬性验收门禁。",
-		},
-		{
-			ID:          "glm-frontend-visual-craft",
-			Name:        "前端视觉一致性与交互状态完整性规范",
-			Source:      "zhipu-glm",
-			Category:    "zhipu-glm",
-			Description: "智谱 GLM 前端构建 Skill 核心要求：统一设计 Token、兼顾深浅主题与全交互状态。",
-			Content:     "- 严格复用项目既有 CSS 变量与色板 Token，深色/浅色主题同步适配，杜绝硬编码刺眼色值。\n- 所有列表、弹窗与异步操作必须覆盖「加载中 / 空状态 / 错误提示 / 正常态」四类状态。\n- 交付前必须通过 TypeScript 类型检查（tsc --noEmit）与生产打包构建验证。",
-		},
-	}
+	return []PromptTemplate{}
 }
 
 func parseSkillMarkdown(fallbackID, raw string) Skill {

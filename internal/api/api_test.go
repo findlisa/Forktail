@@ -1012,9 +1012,37 @@ func TestV04SkillsCompactMemoryAndDataDirRelocationAPI(t *testing.T) {
 	}
 	_ = json.NewDecoder(skResp.Body).Decode(&skList)
 	skResp.Body.Close()
-	if len(skList.Skills) < 8 || len(skList.Templates) < 3 {
-		t.Fatalf("expected builtin skills & templates, got skills=%d templates=%d", len(skList.Skills), len(skList.Templates))
+	if len(skList.Skills) != 8 {
+		t.Fatalf("expected 8 curated builtin skills, got skills=%d", len(skList.Skills))
 	}
+
+	// Verify non-Git plain local directory can be added as a project seamlessly.
+	plainDir := filepath.Join(t.TempDir(), "plain-notes")
+	if err := os.MkdirAll(plainDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	plainReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/repos", strings.NewReader(`{"rootPath":`+mustJSONStr(plainDir)+`}`))
+	plainReq.Header.Set("Content-Type", "application/json")
+	plainReq.AddCookie(authCookie)
+	plainResp, err := http.DefaultClient.Do(plainReq)
+	if err != nil || plainResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/repos (non-git) failed: err=%v status=%v", err, plainResp)
+	}
+	var plainOut struct {
+		Repo store.Repo `json:"repo"`
+	}
+	_ = json.NewDecoder(plainResp.Body).Decode(&plainOut)
+	plainResp.Body.Close()
+	if plainOut.Repo.IsGit || plainOut.Repo.DefaultBranch != "" {
+		t.Fatalf("expected non-git repo metadata, got %+v", plainOut.Repo)
+	}
+	brReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/repos/"+plainOut.Repo.ID+"/branches", nil)
+	brReq.AddCookie(authCookie)
+	brResp, err := http.DefaultClient.Do(brReq)
+	if err != nil || brResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET branches for non-git repo failed: err=%v status=%v", err, brResp)
+	}
+	brResp.Body.Close()
 
 	createSkillReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/skills", strings.NewReader(`{"id":"custom-check","content":"---\nname: 自定义检查\ndescription: 测试技能\n---\n\n内容"}`))
 	createSkillReq.Header.Set("Content-Type", "application/json")
@@ -1199,4 +1227,132 @@ func TestV04SkillsCompactMemoryAndDataDirRelocationAPI(t *testing.T) {
 func mustJSONStr(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
+}
+
+func TestRecallMessageAPI(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	cfgMgr, err := config.NewManager(dataDir)
+	if err != nil {
+		t.Fatalf("config.NewManager: %v", err)
+	}
+	st, err := store.Open(cfgMgr.DBPath())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	events := NewEventHub()
+	ptyMgr := pty.NewManager(nil)
+	chatRun := chat.NewRunner(st, events.Publish)
+	defer chatRun.CloseAll()
+	gitMgr := git.NewManager(func() string { return cfgMgr.Get().GitPath })
+
+	token, _ := GenerateAuthToken()
+	srv := NewServer(Options{
+		Version:   "0.5.0-test",
+		AuthToken: token,
+		Config:    cfgMgr,
+		Store:     st,
+		Git:       gitMgr,
+		PTY:       ptyMgr,
+		Chat:      chatRun,
+		Events:    events,
+	})
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	// Auth cookie
+	authReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/auth/session", strings.NewReader(`{"token":"`+token+`"}`))
+	authReq.Header.Set("Content-Type", "application/json")
+	authResp, err := http.DefaultClient.Do(authReq)
+	if err != nil || authResp.StatusCode != http.StatusOK {
+		t.Fatalf("auth failed: err=%v resp=%v", err, authResp)
+	}
+	authCookie := authResp.Cookies()[0]
+	authResp.Body.Close()
+
+	// Seed repo, worktree, session with CLISession + todos, and 2 conversation turns.
+	projDir := t.TempDir()
+	_ = st.CreateRepo(ctx, store.Repo{ID: "repo_rc", Name: "rc-demo", RootPath: projDir, DefaultBranch: "main"})
+	_ = st.CreateWorktree(ctx, store.Worktree{ID: "wt_rc", RepoID: "repo_rc", Name: "main", Branch: "main", Path: projDir})
+	_ = st.CreateSession(ctx, store.Session{
+		ID:            "sess_rc",
+		WorktreeID:    "wt_rc",
+		AdapterID:     "claude",
+		Title:         "Recall Test",
+		Status:        "waiting",
+		Mode:          "chat",
+		CLISession:    "cli-session-xyz",
+		ContextTokens: 9000,
+		TodosJSON:     `[{"id":"t1","content":"do x","status":"in_progress"}]`,
+	})
+	_ = st.CreateMessage(ctx, store.Message{ID: "u1", SessionID: "sess_rc", Role: "user", Content: "第一轮需求", CreatedAt: 1000})
+	_ = st.CreateMessage(ctx, store.Message{ID: "a1", SessionID: "sess_rc", Role: "assistant", Content: "第一轮回复", CreatedAt: 1001})
+	_ = st.CreateMessage(ctx, store.Message{ID: "u2", SessionID: "sess_rc", Role: "user", Content: "第二轮打错字了", CreatedAt: 2000})
+	_ = st.CreateMessage(ctx, store.Message{ID: "a2", SessionID: "sess_rc", Role: "assistant", Content: "第二轮错误回复", CreatedAt: 2001})
+
+	// 1. Recall latest user turn with empty body.
+	rc1Req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/sessions/sess_rc/recall", strings.NewReader(`{}`))
+	rc1Req.Header.Set("Content-Type", "application/json")
+	rc1Req.AddCookie(authCookie)
+	rc1Resp, err := http.DefaultClient.Do(rc1Req)
+	if err != nil || rc1Resp.StatusCode != http.StatusOK {
+		t.Fatalf("recall latest failed: err=%v status=%v", err, rc1Resp)
+	}
+	var rc1 struct {
+		Recalled     store.Message   `json:"recalled"`
+		Messages     []store.Message `json:"messages"`
+		Session      store.Session   `json:"session"`
+		DeletedCount int             `json:"deletedCount"`
+	}
+	_ = json.NewDecoder(rc1Resp.Body).Decode(&rc1)
+	rc1Resp.Body.Close()
+
+	if rc1.Recalled.ID != "u2" || rc1.Recalled.Content != "第二轮打错字了" {
+		t.Fatalf("unexpected recalled message: %+v", rc1.Recalled)
+	}
+	if rc1.DeletedCount != 2 || len(rc1.Messages) != 2 || rc1.Messages[0].ID != "u1" || rc1.Messages[1].ID != "a1" {
+		t.Fatalf("unexpected remaining messages: deleted=%d msgs=%+v", rc1.DeletedCount, rc1.Messages)
+	}
+	if rc1.Session.CLISession != "" || rc1.Session.Status != "idle" {
+		t.Fatalf("expected cleared CLISession and idle status, got %+v", rc1.Session)
+	}
+
+	// 2. Recall earlier turn by explicit messageId (empties entire session and resets todos/tokens).
+	rc2Req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/sessions/sess_rc/recall", strings.NewReader(`{"messageId":"u1"}`))
+	rc2Req.Header.Set("Content-Type", "application/json")
+	rc2Req.AddCookie(authCookie)
+	rc2Resp, err := http.DefaultClient.Do(rc2Req)
+	if err != nil || rc2Resp.StatusCode != http.StatusOK {
+		t.Fatalf("recall u1 failed: err=%v status=%v", err, rc2Resp)
+	}
+	var rc2 struct {
+		Recalled     store.Message   `json:"recalled"`
+		Messages     []store.Message `json:"messages"`
+		Session      store.Session   `json:"session"`
+		DeletedCount int             `json:"deletedCount"`
+	}
+	_ = json.NewDecoder(rc2Resp.Body).Decode(&rc2)
+	rc2Resp.Body.Close()
+
+	if rc2.Recalled.ID != "u1" || rc2.DeletedCount != 2 || len(rc2.Messages) != 0 {
+		t.Fatalf("unexpected rc2 result: %+v", rc2)
+	}
+	if rc2.Session.ContextTokens != 0 || rc2.Session.TodosJSON != "[]" {
+		t.Fatalf("expected reset contextTokens=0 and todosJson=[], got %+v", rc2.Session)
+	}
+
+	// 3. Recalling on an empty session returns 404.
+	rc3Req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/sessions/sess_rc/recall", strings.NewReader(`{}`))
+	rc3Req.Header.Set("Content-Type", "application/json")
+	rc3Req.AddCookie(authCookie)
+	rc3Resp, err := http.DefaultClient.Do(rc3Req)
+	if err != nil {
+		t.Fatalf("recall empty request error: %v", err)
+	}
+	rc3Resp.Body.Close()
+	if rc3Resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on empty session recall, got %d", rc3Resp.StatusCode)
+	}
 }

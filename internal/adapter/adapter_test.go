@@ -90,15 +90,63 @@ func TestBuildChatSpecs(t *testing.T) {
 
 	trae := config.DefaultAdapters()["trae"]
 	trae.Command = shellExe
+	trae.DefaultArgs = []string{"interactive"} // legacy saved arg must be stripped automatically
 	traeSpec, err := BuildChatSpec(trae, `C:\work`, "fix bug", "doubao-seed-code", "")
 	if err != nil {
 		t.Fatalf("BuildChatSpec(trae) failed: %v", err)
 	}
-	if traeSpec.Args[0] != "run" || !slices.Contains(traeSpec.Args, "--working-dir") || !slices.Contains(traeSpec.Args, "--model") {
-		t.Fatalf("unexpected trae args: %v", traeSpec.Args)
+	if traeSpec.Args[0] != "exec" || !slices.Contains(traeSpec.Args, "--json") || !slices.Contains(traeSpec.Args, "--skip-git-repo-check") || !slices.Contains(traeSpec.Args, "-C") || !slices.Contains(traeSpec.Args, "--model") {
+		t.Fatalf("unexpected trae exec args: %v", traeSpec.Args)
 	}
-	if slices.Contains(traeSpec.Args, "interactive") {
-		t.Fatalf("interactive arg should be excluded in trae run mode: %v", traeSpec.Args)
+	if !slices.Contains(traeSpec.Args, "--dangerously-bypass-approvals-and-sandbox") {
+		t.Fatalf("expected bypass flag for default trae bypassPermissions: %v", traeSpec.Args)
+	}
+	if slices.Contains(traeSpec.Args, "interactive") || slices.Contains(traeSpec.Args, "run") || slices.Contains(traeSpec.Args, "--working-dir") {
+		t.Fatalf("legacy trae args should be stripped: %v", traeSpec.Args)
+	}
+
+	// Trae multi-turn resume must use `exec resume --json --skip-git-repo-check ... <session_id> <prompt>`
+	traeResume, err := BuildChatSpec(trae, `C:\work`, "continue", "doubao-seed-code", "thread-42")
+	if err != nil {
+		t.Fatalf("BuildChatSpec(trae resume) failed: %v", err)
+	}
+	if len(traeResume.Args) < 4 || traeResume.Args[0] != "exec" || traeResume.Args[1] != "resume" || !slices.Contains(traeResume.Args, "--json") {
+		t.Fatalf("unexpected trae resume args: %v", traeResume.Args)
+	}
+	if traeResume.Args[len(traeResume.Args)-2] != "thread-42" || traeResume.Args[len(traeResume.Args)-1] != "continue" {
+		t.Fatalf("expected trailing <session_id> <prompt> in trae resume args: %v", traeResume.Args)
+	}
+}
+
+func TestTraeModelDiscoveryParsers(t *testing.T) {
+	b := newCatalogBuilder("trae")
+	tomlSample := `
+model = "corp-deepseek-v3"
+
+[model_providers.intranet]
+base_url = "http://llm.corp.internal/v1"
+env_key = "CORP_LLM_KEY"
+models = ["corp-deepseek-v3", "corp-qwen3-coder"]
+`
+	providers := parseTraeTOML(tomlSample, b)
+	if b.cat.DefaultModel != "corp-deepseek-v3" {
+		t.Fatalf("expected default model corp-deepseek-v3, got %q", b.cat.DefaultModel)
+	}
+	if !b.cat.Has("corp-qwen3-coder") {
+		t.Fatalf("expected corp-qwen3-coder from TOML models array, got %+v", b.cat.Models)
+	}
+	if len(providers) != 1 || providers[0].baseURL != "http://llm.corp.internal/v1" || providers[0].envKey != "CORP_LLM_KEY" {
+		t.Fatalf("unexpected parsed TOML providers: %+v", providers)
+	}
+
+	jsonModels, defID := parseTraeModelsJSON("warning: update available\n[{\"slug\":\"doubao-seed-code\",\"display_name\":\"Doubao Seed Code\",\"context_window\":200000,\"is_default\":true},{\"id\":\"deepseek-v3.2\"}]")
+	if len(jsonModels) != 2 || defID != "doubao-seed-code" || jsonModels[0].ContextWindow != 200000 {
+		t.Fatalf("unexpected parseTraeModelsJSON: models=%+v def=%q", jsonModels, defID)
+	}
+
+	textModels, textDef := parseTraeModelsText("Available models:\n* gpt-5.3-codex (default)\n  claude-sonnet-4-5   Anthropic\n")
+	if len(textModels) != 2 || textDef != "gpt-5.3-codex" || textModels[1].ID != "claude-sonnet-4-5" {
+		t.Fatalf("unexpected parseTraeModelsText: models=%+v def=%q", textModels, textDef)
 	}
 }
 
@@ -383,4 +431,67 @@ func TestOpenCode2BuildChatSpec(t *testing.T) {
 	if spec.Args[len(spec.Args)-1] != "fix login timeout" {
 		t.Fatalf("expected prompt as final arg, got %v", spec.Args)
 	}
+}
+
+func TestCodexResumeAndTraeACPSpec(t *testing.T) {
+	shellExe, ok := ResolveCommand(config.DefaultAdapters()["shell"])
+	if !ok {
+		t.Skip("powershell not found")
+	}
+
+	codex := config.DefaultAdapters()["codex"]
+	codex.Command = shellExe
+
+	// Turn 1: exec --json --skip-git-repo-check -C <cwd>
+	t1, err := BuildChatSpecWithOptions(codex, `C:\proj`, ChatOptions{
+		Prompt:         "inspect auth",
+		Model:          "o3",
+		PermissionMode: "acceptEdits",
+	})
+	if err != nil {
+		t.Fatalf("codex turn1: %v", err)
+	}
+	if len(t1.Args) < 3 || t1.Args[0] != "exec" || !slices.Contains(t1.Args, "--skip-git-repo-check") {
+		t.Fatalf("unexpected codex turn1 args: %v", t1.Args)
+	}
+	assertFlagPair(t, t1.Args, "-C", `C:\proj`)
+	assertFlagPair(t, t1.Args, "--sandbox", "workspace-write")
+
+	// Turn 2: exec resume --json --skip-git-repo-check --model o3 --full-auto <cliSession> <prompt>
+	t2, err := BuildChatSpecWithOptions(codex, `C:\proj`, ChatOptions{
+		Prompt:         "now add tests",
+		Model:          "o3",
+		CLISession:     "thread_xyz_42",
+		PermissionMode: "bypassPermissions",
+	})
+	if err != nil {
+		t.Fatalf("codex resume: %v", err)
+	}
+	if len(t2.Args) < 5 || t2.Args[0] != "exec" || t2.Args[1] != "resume" {
+		t.Fatalf("expected codex exec resume, got %v", t2.Args)
+	}
+	if !slices.Contains(t2.Args, "--skip-git-repo-check") || !slices.Contains(t2.Args, "--full-auto") {
+		t.Fatalf("expected --skip-git-repo-check and --full-auto on codex resume, got %v", t2.Args)
+	}
+	if slices.Contains(t2.Args, "--sandbox") {
+		t.Fatalf("did not expect --sandbox on codex exec resume, got %v", t2.Args)
+	}
+	if t2.Args[len(t2.Args)-2] != "thread_xyz_42" || t2.Args[len(t2.Args)-1] != "now add tests" {
+		t.Fatalf("expected trailing [sessionId, prompt], got %v", t2.Args)
+	}
+
+	// BuildTraeACPSpec produces `acp serve -c model="..." -y --disallowed-tool Edit`
+	trae := config.DefaultAdapters()["trae"]
+	trae.Command = shellExe
+	acpSpec, err := BuildTraeACPSpec(trae, `C:\proj`, "doubao-seed", "bypassPermissions", []string{"Edit", "Write"})
+	if err != nil {
+		t.Fatalf("BuildTraeACPSpec: %v", err)
+	}
+	if len(acpSpec.Args) < 2 || acpSpec.Args[0] != "acp" || acpSpec.Args[1] != "serve" {
+		t.Fatalf("expected acp serve args, got %v", acpSpec.Args)
+	}
+	if !slices.Contains(acpSpec.Args, "-y") {
+		t.Fatalf("expected -y for bypassPermissions, got %v", acpSpec.Args)
+	}
+	assertFlagPair(t, acpSpec.Args, "-c", `model="doubao-seed"`)
 }

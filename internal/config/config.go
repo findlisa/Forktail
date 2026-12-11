@@ -101,6 +101,15 @@ func stripLegacyPresets(id string, ad AdapterConfig) AdapterConfig {
 	if ad.DefaultModel == p.DefaultModel {
 		ad.DefaultModel = ""
 	}
+	if id == "trae" {
+		if slices.Equal(ad.DefaultArgs, []string{"interactive"}) {
+			ad.DefaultArgs = []string{}
+		}
+		if ad.Env != nil && ad.Env["NO_PROXY"] == "localhost,127.0.0.1" && strings.TrimSpace(ad.Env["HTTP_PROXY"]) == "" {
+			delete(ad.Env, "NO_PROXY")
+			delete(ad.Env, "HTTP_PROXY")
+		}
+	}
 	if id == "claude-deepseek" && ad.Env != nil {
 		for _, k := range []string{"ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"} {
 			if v, ok := ad.Env[k]; ok && slices.Contains(p.Models, v) {
@@ -120,13 +129,10 @@ func DefaultAdapters() map[string]AdapterConfig {
 			Name:        "Trae 2.0 CLI",
 			Kind:        "trae",
 			Command:     "trae-cli",
-			DefaultArgs: []string{"interactive"},
+			DefaultArgs: []string{},
 			Models:      []string{},
-			Env: map[string]string{
-				"HTTP_PROXY": "",
-				"NO_PROXY":   "localhost,127.0.0.1",
-			},
-			Builtin: true,
+			Env:         map[string]string{},
+			Builtin:     true,
 		},
 		"claude": {
 			ID:          "claude",

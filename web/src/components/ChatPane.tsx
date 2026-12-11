@@ -17,6 +17,7 @@ import {
   Search,
   ShieldCheck,
   Terminal as TermIcon,
+  Undo2,
   Wrench,
   X,
   Zap,
@@ -34,6 +35,7 @@ import type {
 } from '../types';
 import { MarkdownView } from './MarkdownView';
 import { ModelIcon } from './ModelIcon';
+import { parseLeadingSlashCommand } from './slashCommands';
 
 interface ChatPaneProps {
   session: Session;
@@ -47,6 +49,8 @@ interface ChatPaneProps {
   userAvatar?: string;
   workerAvatar?: string;
   onActionClick?: (session: Session, message: ChatMessage, action: MessageAction) => Promise<void> | void;
+  onRecallMessage?: (session: Session, message: ChatMessage, laterTurnsCount: number) => Promise<void> | void;
+  recallingMessageId?: string | null;
   onOpenFile: (relPath: string, sourceWorktreeId?: string) => void;
   onOpenDiff: (initialFile?: string) => void;
   onScrolledUpChange?: (scrolledUp: boolean) => void;
@@ -651,6 +655,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   liveProgress,
   leadDisplayName = 'Lead',
   onActionClick,
+  onRecallMessage,
+  recallingMessageId,
   onOpenFile,
   onOpenDiff,
   onScrolledUpChange,
@@ -662,9 +668,15 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const turnRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const pinnedToBottomRef = useRef(true);
   const needsInstantJumpRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
+  const isAutoScrollingRef = useRef(false);
+  const autoScrollRafRef = useRef<number | null>(null);
+  const userDraggingScrollbarRef = useRef(false);
+  const touchStartYRef = useRef<number | null>(null);
+  const lastMsgCountRef = useRef(0);
   const streamFirstTextRef = useRef<{ msgId: string; startedAt: number } | null>(null);
 
-  const [clickedActions, setClickedActions] = useState<Record<string, string>>({});
+  const [clickedActions, setClickedActions] = useState<Record<string, string[]>>({});
   const [previewImg, setPreviewImg] = useState<AttachmentItem | null>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
@@ -737,30 +749,155 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     return () => window.clearInterval(t);
   }, [isRunning, session.id]);
 
+  const jumpToBottom = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    isAutoScrollingRef.current = true;
+    el.scrollTop = el.scrollHeight;
+    lastScrollTopRef.current = el.scrollTop;
+    if (autoScrollRafRef.current !== null) {
+      window.cancelAnimationFrame(autoScrollRafRef.current);
+    }
+    autoScrollRafRef.current = window.requestAnimationFrame(() => {
+      autoScrollRafRef.current = null;
+      isAutoScrollingRef.current = false;
+      if (scrollRef.current) {
+        lastScrollTopRef.current = scrollRef.current.scrollTop;
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (autoScrollRafRef.current !== null) {
+        window.cancelAnimationFrame(autoScrollRafRef.current);
+      }
+    };
+  }, []);
+
+  const unpinImmediately = useCallback(() => {
+    if (pinnedToBottomRef.current) {
+      pinnedToBottomRef.current = false;
+      onScrolledUpChange?.(true);
+    }
+  }, [onScrolledUpChange]);
+
+  const handleWheel = useCallback(
+    (e: React.WheelEvent<HTMLDivElement>) => {
+      if (e.deltaY < 0) {
+        unpinImmediately();
+      }
+    },
+    [unpinImmediately],
+  );
+
+  const handlePointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      const el = scrollRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      // clientWidth excludes the vertical scrollbar track, so clicking on/right of left+clientWidth hits the scrollbar.
+      if (e.clientX >= rect.left + el.clientWidth - 2) {
+        userDraggingScrollbarRef.current = true;
+        unpinImmediately();
+        const finishDrag = () => {
+          userDraggingScrollbarRef.current = false;
+          window.removeEventListener('pointerup', finishDrag);
+          window.removeEventListener('mouseup', finishDrag);
+          window.removeEventListener('pointercancel', finishDrag);
+          window.removeEventListener('blur', finishDrag);
+          window.removeEventListener('pointermove', checkReleased);
+          const cur = scrollRef.current;
+          if (cur) {
+            const dist = cur.scrollHeight - cur.scrollTop - cur.clientHeight;
+            lastScrollTopRef.current = cur.scrollTop;
+            if (dist <= 16) {
+              pinnedToBottomRef.current = true;
+              onScrolledUpChange?.(false);
+            }
+          }
+        };
+        const checkReleased = (mv: PointerEvent) => {
+          // Chromium on Windows may swallow pointerup on native scrollbars; detect release via buttons bitmask.
+          if ((mv.buttons & 1) === 0) {
+            finishDrag();
+          }
+        };
+        window.addEventListener('pointerup', finishDrag);
+        window.addEventListener('mouseup', finishDrag);
+        window.addEventListener('pointercancel', finishDrag);
+        window.addEventListener('blur', finishDrag);
+        window.addEventListener('pointermove', checkReleased);
+      }
+    },
+    [unpinImmediately, onScrolledUpChange],
+  );
+
+  const handleTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    touchStartYRef.current = e.touches[0]?.clientY ?? null;
+  }, []);
+
+  const handleTouchMove = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      if (touchStartYRef.current === null) return;
+      const y = e.touches[0]?.clientY ?? touchStartYRef.current;
+      if (y - touchStartYRef.current > 4) {
+        unpinImmediately();
+      }
+    },
+    [unpinImmediately],
+  );
+
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const isNearBottom = distFromBottom < 80;
-    pinnedToBottomRef.current = isNearBottom;
-    onScrolledUpChange?.(!isNearBottom);
-    syncActiveTurn();
-  }, [onScrolledUpChange, syncActiveTurn]);
+    const curTop = el.scrollTop;
+    const distFromBottom = el.scrollHeight - curTop - el.clientHeight;
+    const prevTop = lastScrollTopRef.current;
+    lastScrollTopRef.current = curTop;
 
-  // Instant jump to bottom on session switch & live updates when pinned (zero slow top-to-bottom animation)
+    if (isAutoScrollingRef.current) {
+      return;
+    }
+
+    // Any upward scroll immediately breaks auto-follow so streaming never fights the user.
+    if (curTop < prevTop - 1) {
+      unpinImmediately();
+    } else if (!userDraggingScrollbarRef.current && curTop > prevTop && distFromBottom <= 16) {
+      // Only re-pin when the user actively scrolls back down to the bottom edge.
+      if (!pinnedToBottomRef.current) {
+        pinnedToBottomRef.current = true;
+        onScrolledUpChange?.(false);
+      }
+    } else if (distFromBottom > 24 && pinnedToBottomRef.current) {
+      unpinImmediately();
+    }
+    syncActiveTurn();
+  }, [onScrolledUpChange, syncActiveTurn, unpinImmediately]);
+
+  // Instant jump to bottom on session switch, new user prompt, & live updates ONLY while pinned
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
+
+    // If the user just sent a new prompt, snap back to bottom to follow the new turn.
+    const lastMsg = messages[messages.length - 1];
+    if (messages.length > lastMsgCountRef.current && lastMsg?.role === 'user') {
+      pinnedToBottomRef.current = true;
+      onScrolledUpChange?.(false);
+    }
+    lastMsgCountRef.current = messages.length;
+
     if (needsInstantJumpRef.current) {
-      el.scrollTop = el.scrollHeight;
+      jumpToBottom();
       if (messages.length > 0) {
         needsInstantJumpRef.current = false;
       }
       syncActiveTurn();
       return;
     }
-    if (pinnedToBottomRef.current) {
-      el.scrollTop = el.scrollHeight;
+    if (pinnedToBottomRef.current && !userDraggingScrollbarRef.current) {
+      jumpToBottom();
       syncActiveTurn();
     }
   }, [
@@ -769,41 +906,66 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     messages[messages.length - 1]?.content,
     messages[messages.length - 1]?.stepsJson,
     messages[messages.length - 1]?.actionsJson,
+    jumpToBottom,
+    onScrolledUpChange,
     syncActiveTurn,
   ]);
 
   useEffect(() => {
     if (!scrollToBottomSignal) return;
     pinnedToBottomRef.current = true;
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     onScrolledUpChange?.(false);
-  }, [scrollToBottomSignal, onScrolledUpChange]);
+    if (isRunning) {
+      jumpToBottom();
+    } else {
+      isAutoScrollingRef.current = true;
+      bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+      window.setTimeout(() => {
+        isAutoScrollingRef.current = false;
+        if (scrollRef.current) {
+          lastScrollTopRef.current = scrollRef.current.scrollTop;
+        }
+      }, 320);
+    }
+  }, [scrollToBottomSignal, isRunning, jumpToBottom, onScrolledUpChange]);
 
   useLayoutEffect(() => {
     pinnedToBottomRef.current = true;
     needsInstantJumpRef.current = true;
+    userDraggingScrollbarRef.current = false;
+    lastMsgCountRef.current = messages.length;
     onScrolledUpChange?.(false);
-    const el = scrollRef.current;
-    if (el) {
-      el.scrollTop = el.scrollHeight;
-    }
-  }, [session.id, onScrolledUpChange]);
+    jumpToBottom();
+  }, [session.id, onScrolledUpChange, jumpToBottom]);
 
   const handleActionTrigger = async (msg: ChatMessage, act: MessageAction) => {
     if (act.kind === 'open_worker') {
       await onActionClick?.(session, msg, act);
       return;
     }
-    if (clickedActions[msg.id] || isRunning) return;
-    setClickedActions((prev) => ({ ...prev, [msg.id]: act.id }));
+    if (isRunning) return;
+    const prevIds = clickedActions[msg.id] || [];
+    if (!act.nonBlocking && prevIds.length > 0) return;
+
+    const alreadyRecorded = prevIds.includes(act.id);
+    if (!alreadyRecorded) {
+      setClickedActions((prev) => ({
+        ...prev,
+        [msg.id]: [...(prev[msg.id] || []), act.id],
+      }));
+    }
     try {
       await onActionClick?.(session, msg, act);
     } catch {
-      setClickedActions((prev) => {
-        const next = { ...prev };
-        delete next[msg.id];
-        return next;
-      });
+      if (!alreadyRecorded) {
+        setClickedActions((prev) => {
+          const filtered = (prev[msg.id] || []).filter((id) => id !== act.id);
+          const next = { ...prev };
+          if (filtered.length > 0) next[msg.id] = filtered;
+          else delete next[msg.id];
+          return next;
+        });
+      }
     }
   };
 
@@ -889,6 +1051,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       <div
         ref={scrollRef}
         onScroll={handleScroll}
+        onWheel={handleWheel}
+        onPointerDown={handlePointerDown}
+        onTouchStart={handleTouchStart}
+        onTouchMove={handleTouchMove}
+        style={{ overflowAnchor: 'none' }}
         className="flex-1 min-h-0 overflow-y-auto px-5 md:px-10 py-6"
       >
         {messages.length === 0 ? (
@@ -946,7 +1113,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                 !isWorkerReport &&
                 isRunning &&
                 (streamingMessageId ? msg.id === streamingMessageId : idx === lastAssistantIdx);
-              const chosenActionId = clickedActions[msg.id];
+              const chosenActionIds = clickedActions[msg.id] || [];
               const hasLaterUserReply = messages.slice(idx + 1).some((m) => m.role === 'user');
 
               if (isSystem) {
@@ -1021,6 +1188,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
               if (isUser) {
                 const fileRefs = attachments.filter((a) => a.type === 'file_ref');
                 const mediaAtts = attachments.filter((a) => a.type !== 'file_ref');
+                const laterTurnsCount = messages.slice(idx + 1).filter((m) => m.role === 'user').length;
+                const isRecallingThis = recallingMessageId === msg.id;
 
                 return (
                   <div
@@ -1028,7 +1197,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                     ref={(el) => {
                       turnRefs.current[msg.id] = el;
                     }}
-                    className="flex justify-end scroll-mt-4"
+                    className="group flex flex-col items-end scroll-mt-4"
                   >
                     <div
                       className="max-w-[82%] rounded-2xl rounded-tr-[6px] px-4 py-3"
@@ -1112,10 +1281,78 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                         </div>
                       )}
 
+                      {msg.content && (() => {
+                        const parsedSlash = parseLeadingSlashCommand(msg.content);
+                        if (!parsedSlash) {
+                          return (
+                            <div className="whitespace-pre-wrap text-[14px] leading-[1.68] break-words">
+                              {renderUserContentWithChips(msg.content, mediaAtts, (att) => setPreviewImg(att))}
+                            </div>
+                          );
+                        }
+                        const SlashIcon = parsedSlash.command.Icon;
+                        return (
+                          <div className="whitespace-pre-wrap text-[14px] leading-[1.68] break-words">
+                            <span
+                              className="inline-flex items-center gap-1 px-2 py-[1px] mr-1.5 rounded-md text-[12px] font-mono font-semibold align-baseline"
+                              style={{
+                                background: 'var(--accent-soft)',
+                                boxShadow: 'inset 0 0 0 1px var(--accent-border)',
+                                color: 'var(--accent)',
+                              }}
+                              title={parsedSlash.command.activeLabel}
+                            >
+                              <SlashIcon size={11.5} strokeWidth={2.2} />
+                              <span>/{parsedSlash.command.name}</span>
+                            </span>
+                            {parsedSlash.body
+                              ? renderUserContentWithChips(parsedSlash.body, mediaAtts, (att) => setPreviewImg(att))
+                              : null}
+                          </div>
+                        );
+                      })()}
+                    </div>
+
+                    {/* Whisper-quiet hover action strip for user turns (Copy & Recall) */}
+                    <div
+                      className={`mt-1 flex items-center gap-1 transition-opacity ${
+                        isRecallingThis ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
+                      }`}
+                    >
                       {msg.content && (
-                        <div className="whitespace-pre-wrap text-[14px] leading-[1.68] break-words">
-                          {renderUserContentWithChips(msg.content, mediaAtts, (att) => setPreviewImg(att))}
-                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyMessage(msg)}
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[11px] hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                          style={{ color: copiedMsgId === msg.id ? 'var(--status-ok)' : 'var(--text-muted)' }}
+                          title="复制提问内容"
+                        >
+                          {copiedMsgId === msg.id ? <Check size={11.5} /> : <Copy size={11.5} />}
+                          <span>{copiedMsgId === msg.id ? '已复制' : '复制'}</span>
+                        </button>
+                      )}
+                      {onRecallMessage && (
+                        <button
+                          type="button"
+                          disabled={!!recallingMessageId}
+                          onClick={() => onRecallMessage(session, msg, laterTurnsCount)}
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[11px] hover:bg-[var(--bg-hover)] cursor-pointer transition-colors disabled:opacity-50"
+                          style={{ color: 'var(--text-muted)' }}
+                          title={
+                            laterTurnsCount > 0
+                              ? `撤回本轮及后续 ${laterTurnsCount} 轮对话，内容放回输入框`
+                              : isRunning
+                                ? '停止当前生成并撤回本轮对话，内容放回输入框'
+                                : '撤回本轮对话并放回输入框重新编辑'
+                          }
+                        >
+                          {isRecallingThis ? (
+                            <Loader2 size={11.5} className="animate-spin" />
+                          ) : (
+                            <Undo2 size={11.5} />
+                          )}
+                          <span>{isRecallingThis ? '撤回中...' : '撤回'}</span>
+                        </button>
                       )}
                     </div>
                   </div>
@@ -1818,74 +2055,105 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                     </div>
                   )}
 
-                  {/* Clickable Option Cards, Worker Report Actions & Permission Approval Actions */}
-                  {actions.length > 0 && !isLastStreaming && (
-                    <div className="pt-0.5 flex flex-wrap gap-2">
-                      {actions.map((act) => {
-                        const isOpenWorker = act.kind === 'open_worker';
-                        const isSelected = !isOpenWorker && chosenActionId === act.id;
-                        const isDisabled = isOpenWorker
-                          ? false
-                          : isWorkerReport
-                            ? !!chosenActionId || isRunning
-                            : !!chosenActionId || isRunning || hasLaterUserReply;
-                        const isPrimary = act.style === 'primary';
-                        const isGhost = act.style === 'ghost';
+                  {/* Clickable Option Cards, Non-blocking Next Steps, Worker Report Actions & Permission Approval Actions */}
+                  {actions.length > 0 && !isLastStreaming && (() => {
+                    const allNonBlocking = actions.every((a) => !!a.nonBlocking);
+                    return (
+                      <div className="pt-1 space-y-1.5">
+                        {allNonBlocking && (
+                          <div className="text-[11.5px] flex items-center gap-1.5 select-none" style={{ color: 'var(--text-muted)' }}>
+                            <span>快捷下一步</span>
+                            <span style={{ color: 'var(--text-faint)' }}>·</span>
+                            <span>可直接点选，也可在下方自由输入</span>
+                          </div>
+                        )}
+                        <div className="flex flex-wrap gap-2">
+                          {actions.map((act) => {
+                            const isOpenWorker = act.kind === 'open_worker';
+                            const isNonBlocking = !!act.nonBlocking;
+                            const isSelected = !isOpenWorker && chosenActionIds.includes(act.id);
+                            const isDisabled = isOpenWorker
+                              ? false
+                              : isNonBlocking
+                                ? isRunning
+                                : isWorkerReport
+                                  ? chosenActionIds.length > 0 || isRunning
+                                  : chosenActionIds.length > 0 || isRunning || hasLaterUserReply;
+                            const isPrimary = act.style === 'primary';
+                            const isGhost = act.style === 'ghost';
 
-                        return (
-                          <button
-                            key={act.id}
-                            type="button"
-                            disabled={isDisabled}
-                            onClick={() => handleActionTrigger(msg, act)}
-                            className={`h-8 inline-flex items-center gap-1.5 px-3.5 rounded-[8px] text-[12.5px] font-medium transition-all text-left ${
-                              isDisabled ? 'cursor-default' : 'cursor-pointer hover:opacity-90'
-                            }`}
-                            style={
-                              isSelected
-                                ? {
-                                    background: 'var(--accent-soft)',
-                                    boxShadow: 'inset 0 0 0 1px var(--accent-border)',
-                                    color: 'var(--accent)',
-                                  }
-                                : isPrimary
-                                  ? {
-                                      background: 'var(--ink-bg)',
-                                      color: 'var(--ink-fg)',
-                                      opacity: isDisabled ? 0.5 : 1,
-                                    }
-                                  : isGhost
+                            return (
+                              <button
+                                key={act.id}
+                                type="button"
+                                disabled={isDisabled}
+                                onClick={() => handleActionTrigger(msg, act)}
+                                className={`min-h-8 h-auto py-1.5 inline-flex items-center gap-1.5 px-3 rounded-[9px] text-[12.5px] font-medium transition-all text-left leading-snug ${
+                                  isDisabled
+                                    ? 'cursor-default'
+                                    : isNonBlocking
+                                      ? 'cursor-pointer hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]'
+                                      : 'cursor-pointer hover:opacity-90'
+                                }`}
+                                style={
+                                  isSelected
                                     ? {
-                                        background: 'transparent',
-                                        color: 'var(--text-secondary)',
-                                        opacity: isDisabled ? 0.5 : 1,
+                                        background: 'var(--accent-soft)',
+                                        boxShadow: 'inset 0 0 0 1px var(--accent-border)',
+                                        color: 'var(--accent)',
+                                        opacity: isDisabled ? 0.65 : 1,
                                       }
-                                    : {
-                                        background: 'var(--bg-elevated)',
-                                        boxShadow: 'var(--shadow-card)',
-                                        color: 'var(--text-primary)',
-                                        opacity: isDisabled ? 0.55 : 1,
-                                      }
-                            }
-                            title={act.description || act.replyText || act.label}
-                          >
-                            {isSelected ? (
-                              <Check size={13.5} className="shrink-0" />
-                            ) : isOpenWorker ? (
-                              <ArrowUpRight size={13.5} className="shrink-0" />
-                            ) : act.kind === 'set_permission_and_reply' ? (
-                              <ShieldCheck size={13.5} className="shrink-0" />
-                            ) : act.kind === 'switch_terminal' ? (
-                              <TermIcon size={13.5} className="shrink-0" />
-                            ) : (
-                              <CornerDownRight size={12.5} className="shrink-0 opacity-70" />
-                            )}
-                            <span>{act.label}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
+                                    : isNonBlocking
+                                      ? {
+                                          background: 'var(--bg-surface)',
+                                          boxShadow: 'inset 0 0 0 1px var(--border-strong)',
+                                          color: 'var(--text-primary)',
+                                          opacity: isDisabled ? 0.5 : 1,
+                                        }
+                                      : isPrimary
+                                        ? {
+                                            background: 'var(--ink-bg)',
+                                            color: 'var(--ink-fg)',
+                                            opacity: isDisabled ? 0.5 : 1,
+                                          }
+                                        : isGhost
+                                          ? {
+                                              background: 'transparent',
+                                              color: 'var(--text-secondary)',
+                                              opacity: isDisabled ? 0.5 : 1,
+                                            }
+                                          : {
+                                              background: 'var(--bg-elevated)',
+                                              boxShadow: 'var(--shadow-card)',
+                                              color: 'var(--text-primary)',
+                                              opacity: isDisabled ? 0.55 : 1,
+                                            }
+                                }
+                                title={
+                                  isNonBlocking
+                                    ? `点击发送：「${act.replyText || act.label}」（非阻塞，随时可直接在输入框发言）`
+                                    : act.description || act.replyText || act.label
+                                }
+                              >
+                                {isSelected ? (
+                                  <Check size={13} className="shrink-0" />
+                                ) : isOpenWorker ? (
+                                  <ArrowUpRight size={13.5} className="shrink-0" />
+                                ) : act.kind === 'set_permission_and_reply' ? (
+                                  <ShieldCheck size={13.5} className="shrink-0" />
+                                ) : act.kind === 'switch_terminal' ? (
+                                  <TermIcon size={13.5} className="shrink-0" />
+                                ) : (
+                                  <CornerDownRight size={12.5} className="shrink-0 opacity-65" />
+                                )}
+                                <span>{act.label}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })()}
 
                   {/* Whisper-quiet Metadata Footer */}
                   {!isLastStreaming && (() => {

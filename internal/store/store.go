@@ -25,12 +25,13 @@ var RepoColorPalette = []string{
 	"#ea580c", // orange
 }
 
-// Repo represents a registered local Git repository.
+// Repo represents a registered local project directory (Git repository or plain folder).
 type Repo struct {
 	ID            string `json:"id"`
 	Name          string `json:"name"`
 	RootPath      string `json:"rootPath"`
 	DefaultBranch string `json:"defaultBranch"`
+	IsGit         bool   `json:"isGit"`
 	Color         string `json:"color"`
 	LeadAdapterID string `json:"leadAdapterId"`
 	LeadModel     string `json:"leadModel"`
@@ -901,4 +902,85 @@ func (s *Store) ListMessages(ctx context.Context, sessionID string) ([]Message, 
 		out = append(out, m)
 	}
 	return out, rows.Err()
+}
+
+// RecallFromMessage deletes the specified user message (or the latest user message if messageID is empty)
+// along with all subsequent messages in the same session, returning the recalled message and the remaining list.
+func (s *Store) RecallFromMessage(ctx context.Context, sessionID, messageID string) (recalled Message, remaining []Message, deletedCount int, err error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Message{}, nil, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	type rowMeta struct {
+		msg   Message
+		rowID int64
+	}
+	rows, err := tx.QueryContext(ctx,
+		`SELECT rowid, id, session_id, role, content, COALESCE(steps_json, '[]'), COALESCE(actions_json, '[]'), COALESCE(attachments_json, '[]'), COALESCE(usage_json, '{}'), COALESCE(model, ''), duration_ms, created_at
+		 FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC`, sessionID)
+	if err != nil {
+		return Message{}, nil, 0, err
+	}
+	var all []rowMeta
+	for rows.Next() {
+		var rm rowMeta
+		var dur sql.NullInt64
+		if scanErr := rows.Scan(
+			&rm.rowID, &rm.msg.ID, &rm.msg.SessionID, &rm.msg.Role, &rm.msg.Content,
+			&rm.msg.StepsJSON, &rm.msg.ActionsJSON, &rm.msg.AttachmentsJSON, &rm.msg.UsageJSON,
+			&rm.msg.Model, &dur, &rm.msg.CreatedAt,
+		); scanErr != nil {
+			rows.Close()
+			return Message{}, nil, 0, scanErr
+		}
+		if dur.Valid {
+			v := dur.Int64
+			rm.msg.DurationMs = &v
+		}
+		all = append(all, rm)
+	}
+	if err := rows.Close(); err != nil {
+		return Message{}, nil, 0, err
+	}
+
+	targetIdx := -1
+	cleanMsgID := strings.TrimSpace(messageID)
+	if cleanMsgID == "" {
+		for i := len(all) - 1; i >= 0; i-- {
+			if all[i].msg.Role == "user" {
+				targetIdx = i
+				break
+			}
+		}
+	} else {
+		for i := range all {
+			if all[i].msg.ID == cleanMsgID {
+				targetIdx = i
+				break
+			}
+		}
+	}
+	if targetIdx < 0 {
+		return Message{}, nil, 0, sql.ErrNoRows
+	}
+
+	recalled = all[targetIdx].msg
+	toDelete := all[targetIdx:]
+	for _, rm := range toDelete {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE session_id = ? AND id = ?`, sessionID, rm.msg.ID); err != nil {
+			return Message{}, nil, 0, err
+		}
+	}
+
+	remaining = make([]Message, 0, targetIdx)
+	for i := 0; i < targetIdx; i++ {
+		remaining = append(remaining, all[i].msg)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return Message{}, nil, 0, err
+	}
+	return recalled, remaining, len(toDelete), nil
 }

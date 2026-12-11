@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -119,57 +118,26 @@ func (s *Server) handlePickFolder(w http.ResponseWriter, r *http.Request) {
 
 	var body struct {
 		InitialPath string `json:"initialPath"`
+		Title       string `json:"title"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
 		_ = decodeJSON(w, r, &body)
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
+	title := strings.TrimSpace(body.Title)
+	if title == "" {
+		title = "选择本地项目目录"
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
 	defer cancel()
 
-	// Use Windows Shell Application BrowseForFolder or WinForms FolderBrowserDialog in STA mode
-	// with a TopMost owner form so the dialog always appears in front of the browser window.
-	psScript := `
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-Add-Type -AssemblyName System.Windows.Forms
-[System.Windows.Forms.Application]::EnableVisualStyles()
-$owner = New-Object System.Windows.Forms.Form
-$owner.TopMost = $true
-$owner.StartPosition = 'CenterScreen'
-$owner.Width = 1
-$owner.Height = 1
-$owner.ShowInTaskbar = $false
-$owner.Opacity = 0
-$owner.Show()
-$owner.Activate()
-$dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-$dlg.Description = '选择本地 Git 项目根目录'
-$dlg.UseDescriptionForTitle = $true
-$dlg.ShowNewFolderButton = $false
-if ($env:COVE_PICK_INIT -and (Test-Path -LiteralPath $env:COVE_PICK_INIT)) {
-  $dlg.SelectedPath = $env:COVE_PICK_INIT
-}
-$res = $dlg.ShowDialog($owner)
-$owner.Close()
-$owner.Dispose()
-if ($res -eq [System.Windows.Forms.DialogResult]::OK -and $dlg.SelectedPath) {
-  [Console]::Write($dlg.SelectedPath)
-}
-`
-	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-Command", psScript)
-	cmd.Env = append(os.Environ(), "COVE_PICK_INIT="+strings.TrimSpace(body.InitialPath))
-	hideCmdWindow(cmd)
-	out, err := cmd.Output()
+	picked, cancelled, err := pickFolderNative(ctx, title, body.InitialPath)
 	if err != nil {
-		if ctx.Err() != nil {
-			writeJSON(w, http.StatusOK, map[string]any{"path": "", "cancelled": true})
-			return
-		}
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("无法打开系统文件夹选择窗口: %v", err))
 		return
 	}
-	picked := strings.TrimSpace(string(out))
-	if picked == "" {
+	if cancelled || picked == "" {
 		writeJSON(w, http.StatusOK, map[string]any{"path": "", "cancelled": true})
 		return
 	}

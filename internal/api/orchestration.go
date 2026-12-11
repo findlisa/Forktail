@@ -96,6 +96,7 @@ func (s *Server) handlePatchRepo(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	updated.IsGit = git.HasGitDir(updated.RootPath)
 
 	// Keep existing lead session synchronized if already created.
 	if leadWt, err := s.store.FindLeadWorktree(r.Context(), id); err == nil {
@@ -107,6 +108,9 @@ func (s *Server) handlePatchRepo(w http.ResponseWriter, r *http.Request) {
 			if adapterChanged {
 				emptyCLI := ""
 				patch.CLISession = &emptyCLI
+				if s.chatRun != nil {
+					s.chatRun.ResetSession(leadSess.ID)
+				}
 			}
 			if updatedSess, err := s.store.UpdateSession(r.Context(), leadSess.ID, patch); err == nil {
 				s.events.Publish("session.updated", updatedSess)
@@ -146,6 +150,7 @@ func (s *Server) handleEnsureRepoLead(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	repo.IsGit = git.HasGitDir(repo.RootPath)
 
 	// Ensure internal lead worktree anchored to repo.RootPath exists.
 	leadName := s.cfgMgr.Get().LeadDisplayName
@@ -209,6 +214,9 @@ func (s *Server) handleEnsureRepoLead(w http.ResponseWriter, r *http.Request) {
 			emptyCLI := ""
 			patch.AdapterID = &aID
 			patch.CLISession = &emptyCLI
+			if s.chatRun != nil {
+				s.chatRun.ResetSession(existingSess.ID)
+			}
 			m := model
 			patch.Model = &m
 			needPatch = true
@@ -336,6 +344,11 @@ func (s *Server) handleCreateWorker(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	if !git.HasGitDir(repo.RootPath) {
+		writeError(w, http.StatusBadRequest, "当前目录不是 Git 仓库，不支持派发隔离 Git Worktree 子 Worker；请直接在该目录对话或先执行 git init")
 		return
 	}
 
@@ -783,9 +796,9 @@ func (s *Server) handleCompactSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Stop any active run before compacting.
+	// Stop any active run & evict resident ACP worker before compacting.
 	if s.chatRun != nil {
-		s.chatRun.Stop(sess.ID)
+		s.chatRun.ResetSession(sess.ID)
 	}
 
 	msgs, _ := s.store.ListMessages(r.Context(), sess.ID)

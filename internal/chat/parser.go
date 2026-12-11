@@ -32,6 +32,7 @@ type Action struct {
 	ReplyText       string `json:"replyText,omitempty"`
 	WorkerSessionID string `json:"workerSessionId,omitempty"`
 	WorktreeID      string `json:"worktreeId,omitempty"`
+	NonBlocking     bool   `json:"nonBlocking,omitempty"`
 }
 
 // TodoItem represents one item in the session's collapsible task checklist panel.
@@ -170,6 +171,9 @@ type StreamParser struct {
 	needsParagraphBreak   bool
 	activeThinkingStepID  string
 	thinkingBuf           strings.Builder
+	codexItemText         map[string]string
+	codexReasoningText    map[string]string
+	codexMessageStarted   bool
 	todos                 []TodoItem
 }
 
@@ -661,8 +665,52 @@ func (p *StreamParser) parseJSONEvent(obj map[string]any) (ParseResult, bool) {
 		}
 		return res, true
 
+	case "item.agent_message.delta", "agent_message_delta", "response.output_text.delta":
+		// Codex / TRAE streaming text delta events (preserve whitespace/newlines verbatim!)
+		delta := firstRawStr(obj, "delta", "text")
+		if delta == "" {
+			if item, ok := obj["item"].(map[string]any); ok {
+				delta = firstRawStr(item, "delta", "text")
+			}
+		}
+		if delta != "" {
+			itemID := firstNonEmptyStr(obj, "item_id", "itemId", "id")
+			if itemID != "" {
+				if p.codexItemText == nil {
+					p.codexItemText = make(map[string]string)
+				}
+				p.codexItemText[itemID] += delta
+			}
+			p.seenTextStream = true
+			p.codexMessageStarted = true
+			res.TextDelta = delta
+		}
+		return res, true
+
+	case "item.reasoning.delta", "reasoning_delta", "item.reasoning_summary_text.delta":
+		delta := firstRawStr(obj, "delta", "text")
+		if delta != "" {
+			itemID := firstNonEmptyStr(obj, "item_id", "itemId", "id")
+			if itemID == "" {
+				itemID = "codex-reasoning-stream"
+			}
+			if p.codexReasoningText == nil {
+				p.codexReasoningText = make(map[string]string)
+			}
+			p.codexReasoningText[itemID] += delta
+			p.seenThinkingStream = true
+			p.addStep(&res, Step{
+				ID:     itemID,
+				Kind:   "thought",
+				Name:   "Reasoning",
+				Output: truncateStr(p.codexReasoningText[itemID], 2000),
+				Status: "running",
+			})
+		}
+		return res, true
+
 	case "item.started", "item.completed", "item.updated":
-		// Codex exec --json events
+		// Codex / TRAE exec --json events (supports incremental updates without waiting for item.completed)
 		item, _ := obj["item"].(map[string]any)
 		if item == nil {
 			return res, true
@@ -675,8 +723,38 @@ func (p *StreamParser) parseJSONEvent(obj map[string]any) (ParseResult, bool) {
 		}
 		switch itemType {
 		case "agent_message", "message":
-			if txt, _ := item["text"].(string); txt != "" && evType == "item.completed" {
-				res.TextDelta = txt + "\n"
+			txt := extractCodexItemText(item)
+			if txt != "" {
+				if p.codexItemText == nil {
+					p.codexItemText = make(map[string]string)
+				}
+				prev := p.codexItemText[itemID]
+				var delta string
+				switch {
+				case prev == "":
+					if p.codexMessageStarted && len(p.codexItemText) > 0 {
+						delta = "\n" + txt
+					} else {
+						delta = txt
+					}
+					p.codexItemText[itemID] = txt
+					p.codexMessageStarted = true
+				case strings.HasPrefix(txt, prev):
+					delta = txt[len(prev):]
+					p.codexItemText[itemID] = txt
+				case evType == "item.completed" && len(txt) > len(prev):
+					delta = txt[len(prev):]
+					p.codexItemText[itemID] = txt
+				}
+				if delta != "" {
+					p.seenTextStream = true
+					res.TextDelta = delta
+				}
+			}
+			if evType == "item.completed" && p.codexItemText[itemID] != "" && !strings.HasSuffix(p.codexItemText[itemID], "\n") {
+				// Keep multi-message paragraphs separated cleanly without re-emitting content.
+				res.TextDelta += "\n"
+				p.codexItemText[itemID] += "\n"
 			}
 		case "command_execution":
 			cmdStr, _ := item["command"].(string)
@@ -697,22 +775,55 @@ func (p *StreamParser) parseJSONEvent(obj map[string]any) (ParseResult, bool) {
 				Status: st,
 			})
 		case "reasoning":
-			if txt, _ := item["text"].(string); txt != "" {
+			txt := extractCodexItemText(item)
+			if txt != "" {
+				if p.codexReasoningText == nil {
+					p.codexReasoningText = make(map[string]string)
+				}
+				p.codexReasoningText[itemID] = txt
+				st := "running"
+				if evType == "item.completed" {
+					st = "done"
+				}
 				p.addStep(&res, Step{
 					ID:     itemID,
 					Kind:   "thought",
 					Name:   "Reasoning",
-					Output: truncateStr(txt, 1500),
-					Status: "done",
+					Output: truncateStr(txt, 2000),
+					Status: st,
 				})
 			}
 		case "file_change":
+			st := "running"
+			if evType == "item.completed" {
+				st = "done"
+			}
 			p.addStep(&res, Step{
 				ID:     itemID,
 				Kind:   "tool",
 				Name:   "FileChange",
 				Output: summarizeAny(item["changes"], 1500),
-				Status: "done",
+				Status: st,
+			})
+		case "mcp_tool_call", "tool_call", "web_search":
+			st := "running"
+			if evType == "item.completed" {
+				st = "done"
+				if errVal := item["error"]; errVal != nil && summarizeAny(errVal, 200) != "" {
+					st = "error"
+				}
+			}
+			name := firstNonEmptyStr(item, "tool", "name")
+			if name == "" {
+				name = itemType
+			}
+			p.addStep(&res, Step{
+				ID:     itemID,
+				Kind:   "tool",
+				Name:   name,
+				Input:  summarizeAny(item["arguments"], 800),
+				Output: summarizeAny(item["result"], 1500),
+				Status: st,
 			})
 		case "todo_list":
 			if items, ok := item["items"].([]any); ok {
@@ -1035,28 +1146,163 @@ func DetectPermissionDeniedText(content, stderr, currentPermissionMode string) b
 }
 
 var (
-	choiceCueRe  = regexp.MustCompile(`(?i)(需要你操作|任选其一|请选择|你可以选择|请确认|选择以下|以下方案|以下选项|供你选择|你希望|你想让我|choose one|select one|pick one|please choose|please select|which option|how would you like to proceed|next step.*choose|options\s*[:：])`)
-	numberedRe   = regexp.MustCompile(`^(\d+)[.)、]\s+(.+)$`)
-	markdownBold = regexp.MustCompile(`\*\*([^*]+)\*\*`)
+	choiceCueRe       = regexp.MustCompile(`(?i)(需要你操作|任选其一|请选择|你可以选择|请确认|选择以下|以下方案|以下选项|供你选择|你希望|你想让我|choose one|select one|pick one|please choose|please select|which option|how would you like to proceed|next step.*choose|options\s*[:：])`)
+	nextStepCueRe     = regexp.MustCompile(`(?i)(下一步可选|下一步建议|下一步可以|下一步方向|下一步\s*[:：]|接下来可以|接下来可选|接下来建议|可选方向|可选下一步|建议下一步|后续可选|可继续推进|next steps?\s*[:：]|suggested next|you can also)`)
+	numberedRe        = regexp.MustCompile(`^(?:(\d+)[.)、]|([①②③④⑤⑥])|[（(](\d+)[）)]|([A-Fa-f])[.)、])\s*(.+)$`)
+	inlineCircledRe   = regexp.MustCompile(`[①②③④⑤⑥]`)
+	inlineParenNumRe  = regexp.MustCompile(`[（(]([1-6])[）)]`)
+	inlineDigitParenRe = regexp.MustCompile(`(?:^|[\s；;，,])([1-6])[.)]\s+`)
+	inlineLetterRe    = regexp.MustCompile(`(?:^|[\s；;，,])([A-Fa-f])[.)、]\s+`)
+	markdownBold      = regexp.MustCompile(`\*\*([^*]+)\*\*`)
 )
 
-// ExtractChoiceActions scans an assistant response for a structured prompt asking the user
-// to choose among numbered options (e.g., "需要你操作（任选其一）：\n1. ...\n2. ...") and returns
-// clickable Action buttons.
+func circledDigitValue(s string) int {
+	switch s {
+	case "①":
+		return 1
+	case "②":
+		return 2
+	case "③":
+		return 3
+	case "④":
+		return 4
+	case "⑤":
+		return 5
+	case "⑥":
+		return 6
+	default:
+		return 0
+	}
+}
+
+type parsedChoiceItem struct {
+	num   int
+	raw   string
+	label string
+}
+
+func trimChoiceSegment(s string) string {
+	s = strings.TrimSpace(s)
+	s = strings.TrimRight(s, "；;。.,，、 \t")
+	return strings.TrimSpace(s)
+}
+
+// parseInlineChoiceItems parses single-line inline option lists such as:
+// "① 筛查/复核记录导出 CSV；② 黑名单批量导入 CSV；③ 进入质量阶段做独立评审与端到端冒烟。"
+func parseInlineChoiceItems(tail string) []parsedChoiceItem {
+	tail = strings.TrimSpace(tail)
+	if tail == "" {
+		return nil
+	}
+
+	type marker struct {
+		num      int
+		start    int
+		contentS int
+	}
+
+	collect := func(markers []marker) []parsedChoiceItem {
+		if len(markers) < 2 || len(markers) > 6 {
+			return nil
+		}
+		if markers[0].num != 1 {
+			return nil
+		}
+		for i := 1; i < len(markers); i++ {
+			if markers[i].num != markers[i-1].num+1 {
+				return nil
+			}
+		}
+		items := make([]parsedChoiceItem, 0, len(markers))
+		for i, mk := range markers {
+			end := len(tail)
+			if i+1 < len(markers) {
+				end = markers[i+1].start
+			}
+			seg := trimChoiceSegment(tail[mk.contentS:end])
+			lbl := cleanChoiceLabel(seg)
+			if lbl == "" {
+				return nil
+			}
+			items = append(items, parsedChoiceItem{num: mk.num, raw: seg, label: lbl})
+		}
+		return items
+	}
+
+	// 1. Circled digits ① ② ③ ...
+	if locs := inlineCircledRe.FindAllStringIndex(tail, -1); len(locs) >= 2 {
+		markers := make([]marker, 0, len(locs))
+		for _, loc := range locs {
+			n := circledDigitValue(tail[loc[0]:loc[1]])
+			if n > 0 {
+				markers = append(markers, marker{num: n, start: loc[0], contentS: loc[1]})
+			}
+		}
+		if items := collect(markers); len(items) >= 2 {
+			return items
+		}
+	}
+
+	// 2. Parenthesized digits (1) (2) / （1）（2）
+	if locs := inlineParenNumRe.FindAllStringSubmatchIndex(tail, -1); len(locs) >= 2 {
+		markers := make([]marker, 0, len(locs))
+		for _, loc := range locs {
+			n, _ := strconv.Atoi(tail[loc[2]:loc[3]])
+			if n > 0 {
+				markers = append(markers, marker{num: n, start: loc[0], contentS: loc[1]})
+			}
+		}
+		if items := collect(markers); len(items) >= 2 {
+			return items
+		}
+	}
+
+	// 3. Inline numbered 1) ...; 2) ... or 1. ...；2. ...
+	if locs := inlineDigitParenRe.FindAllStringSubmatchIndex(tail, -1); len(locs) >= 2 {
+		markers := make([]marker, 0, len(locs))
+		for _, loc := range locs {
+			n, _ := strconv.Atoi(tail[loc[2]:loc[3]])
+			if n > 0 {
+				markers = append(markers, marker{num: n, start: loc[0], contentS: loc[1]})
+			}
+		}
+		if items := collect(markers); len(items) >= 2 {
+			return items
+		}
+	}
+
+	// 4. Inline letters A. ...；B. ...
+	if locs := inlineLetterRe.FindAllStringSubmatchIndex(tail, -1); len(locs) >= 2 {
+		markers := make([]marker, 0, len(locs))
+		for _, loc := range locs {
+			ch := strings.ToUpper(tail[loc[2]:loc[3]])
+			if len(ch) == 1 && ch[0] >= 'A' && ch[0] <= 'F' {
+				markers = append(markers, marker{num: int(ch[0]-'A') + 1, start: loc[0], contentS: loc[1]})
+			}
+		}
+		if items := collect(markers); len(items) >= 2 {
+			return items
+		}
+	}
+
+	return nil
+}
+
+// ExtractChoiceActions scans an assistant response for either:
+// 1. A blocking decision prompt (e.g., "需要你操作（任选其一）：\n1. ...\n2. ...")
+// 2. A non-blocking next-step suggestion list (inline "下一步可选：① ...；② ...；③ ..." or multi-line)
+// and returns clickable Action buttons.
 func ExtractChoiceActions(content string) []Action {
 	if strings.TrimSpace(content) == "" {
 		return nil
 	}
 
-	type parsedItem struct {
-		num   int
-		raw   string
-		label string
-	}
-
 	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
 	inFence := false
 	lastCueLine := -1
+	lastCueEnd := 0
+	isNonBlocking := false
+
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "```") {
@@ -1066,55 +1312,90 @@ func ExtractChoiceActions(content string) []Action {
 		if inFence {
 			continue
 		}
-		if choiceCueRe.MatchString(trimmed) {
+		if loc := choiceCueRe.FindStringIndex(trimmed); loc != nil {
 			lastCueLine = i
+			lastCueEnd = loc[1]
+			isNonBlocking = false
+		} else if loc := nextStepCueRe.FindStringIndex(trimmed); loc != nil {
+			lastCueLine = i
+			lastCueEnd = loc[1]
+			isNonBlocking = true
 		}
 	}
 	if lastCueLine < 0 {
 		return nil
 	}
 
-	var items []parsedItem
-	inFence = false
-	for i := lastCueLine + 1; i < len(lines); i++ {
-		rawLine := lines[i]
-		trimmed := strings.TrimSpace(rawLine)
-		if strings.HasPrefix(trimmed, "```") {
-			inFence = !inFence
-			continue
+	var items []parsedChoiceItem
+
+	// 1. Try inline options on the cue line itself (e.g. "下一步可选：① ...；② ...；③ ...").
+	cueLineTrimmed := strings.TrimSpace(lines[lastCueLine])
+	if lastCueEnd >= 0 && lastCueEnd < len(cueLineTrimmed) {
+		tail := strings.TrimLeft(cueLineTrimmed[lastCueEnd:], "：:* \t")
+		// Also include immediately following wrapped continuation line if inline options wrap across 1 line.
+		if lastCueLine+1 < len(lines) {
+			nextTrim := strings.TrimSpace(lines[lastCueLine+1])
+			if nextTrim != "" && !strings.HasPrefix(nextTrim, "```") && !strings.HasPrefix(nextTrim, "#") && numberedRe.FindStringSubmatch(nextTrim) == nil {
+				if inlineCircledRe.MatchString(nextTrim) || inlineParenNumRe.MatchString(nextTrim) {
+					tail += " " + nextTrim
+				}
+			}
 		}
-		if inFence {
-			continue
-		}
-		// Only consider top-level numbered lines (no deep indentation).
-		indent := len(rawLine) - len(strings.TrimLeft(rawLine, " \t"))
-		if indent >= 2 {
-			continue
-		}
-		m := numberedRe.FindStringSubmatch(trimmed)
-		if m == nil {
-			// Stop if we already collected items and hit a new section heading.
-			if len(items) >= 2 && (strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "---")) {
+		items = parseInlineChoiceItems(tail)
+	}
+
+	// 2. Fall back to multi-line numbered / circled / lettered options below the cue line.
+	if len(items) < 2 {
+		items = nil
+		inFence = false
+		for i := lastCueLine + 1; i < len(lines); i++ {
+			rawLine := lines[i]
+			trimmed := strings.TrimSpace(rawLine)
+			if strings.HasPrefix(trimmed, "```") {
+				inFence = !inFence
+				continue
+			}
+			if inFence {
+				continue
+			}
+			indent := len(rawLine) - len(strings.TrimLeft(rawLine, " \t"))
+			if indent >= 2 {
+				continue
+			}
+			m := numberedRe.FindStringSubmatch(trimmed)
+			if m == nil {
+				if len(items) >= 2 && (strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "---")) {
+					break
+				}
+				continue
+			}
+			var num int
+			if m[1] != "" {
+				num, _ = strconv.Atoi(m[1])
+			} else if m[2] != "" {
+				num = circledDigitValue(m[2])
+			} else if m[3] != "" {
+				num, _ = strconv.Atoi(m[3])
+			} else if m[4] != "" {
+				ch := strings.ToUpper(m[4])
+				num = int(ch[0]-'A') + 1
+			}
+			if num <= 0 {
+				continue
+			}
+			if len(items) == 0 && num != 1 {
+				continue
+			}
+			if len(items) > 0 && num != items[len(items)-1].num+1 {
 				break
 			}
-			continue
+			text := trimChoiceSegment(m[5])
+			label := cleanChoiceLabel(text)
+			if label == "" {
+				continue
+			}
+			items = append(items, parsedChoiceItem{num: num, raw: text, label: label})
 		}
-		num, err := strconv.Atoi(m[1])
-		if err != nil {
-			continue
-		}
-		if len(items) == 0 && num != 1 {
-			continue
-		}
-		if len(items) > 0 && num != items[len(items)-1].num+1 {
-			break
-		}
-		text := strings.TrimSpace(m[2])
-		label := cleanChoiceLabel(text)
-		if label == "" {
-			continue
-		}
-		items = append(items, parsedItem{num: num, raw: text, label: label})
 	}
 
 	if len(items) < 2 || len(items) > 6 {
@@ -1124,23 +1405,30 @@ func ExtractChoiceActions(content string) []Action {
 	actions := make([]Action, 0, len(items))
 	for idx, it := range items {
 		lower := strings.ToLower(it.raw)
+		replyText := fmt.Sprintf("我选择第 %d 项：%s", it.num, it.label)
+		if isNonBlocking {
+			replyText = fmt.Sprintf("继续执行：%s", it.label)
+		}
 		act := Action{
-			ID:        fmt.Sprintf("choice-%d", it.num),
-			Label:     fmt.Sprintf("%d. %s", it.num, it.label),
-			Style:     "secondary",
-			Kind:      "reply",
-			ReplyText: fmt.Sprintf("我选择第 %d 项：%s", it.num, it.label),
+			ID:          fmt.Sprintf("choice-%d", it.num),
+			Label:       fmt.Sprintf("%d. %s", it.num, it.label),
+			Style:       "secondary",
+			Kind:        "reply",
+			ReplyText:   replyText,
+			NonBlocking: isNonBlocking,
 		}
 		if strings.Contains(lower, "原始终端") || (strings.Contains(lower, "终端") && strings.Contains(lower, "手动")) || strings.Contains(lower, "run manually") {
 			act.Kind = "switch_terminal"
 			act.Style = "ghost"
 			act.ReplyText = ""
+			act.NonBlocking = false
 		} else if (strings.Contains(lower, "允许") || strings.Contains(lower, "授予") || strings.Contains(lower, "放行") || strings.Contains(lower, "allow")) &&
 			(strings.Contains(lower, "bash") || strings.Contains(lower, "命令") || strings.Contains(lower, "权限") || strings.Contains(lower, "bypass")) {
 			act.Kind = "set_permission_and_reply"
 			act.PermissionMode = "bypassPermissions"
 			act.Style = "primary"
 			act.ReplyText = "已将权限模式切换为允许执行命令（含 Bash），请立即继续执行刚才被拦截的操作。"
+			act.NonBlocking = false
 		} else if idx == 0 {
 			act.Style = "secondary"
 		}
@@ -1439,6 +1727,16 @@ func firstNonEmptyStr(m map[string]any, keys ...string) string {
 	return ""
 }
 
+// firstRawStr returns the first non-empty string value without trimming whitespace (for streaming deltas).
+func firstRawStr(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if s, ok := m[k].(string); ok && s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
 func normalizeTodoStatus(s string) string {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "completed", "done", "finished":
@@ -1548,4 +1846,40 @@ func truncateStr(s string, maxLen int) string {
 		return s
 	}
 	return s[:maxLen] + "..."
+}
+
+// extractCodexItemText extracts text from Codex/TRAE item objects (direct "text" field or content array).
+func extractCodexItemText(item map[string]any) string {
+	if txt, ok := item["text"].(string); ok && txt != "" {
+		return txt
+	}
+	if content, ok := item["content"].([]any); ok {
+		var parts []string
+		for _, c := range content {
+			if m, ok := c.(map[string]any); ok {
+				if t, ok := m["text"].(string); ok && t != "" {
+					parts = append(parts, t)
+				}
+			}
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, "")
+		}
+	}
+	if summary, ok := item["summary"].([]any); ok {
+		var parts []string
+		for _, s := range summary {
+			if m, ok := s.(map[string]any); ok {
+				if t, ok := m["text"].(string); ok && t != "" {
+					parts = append(parts, t)
+				}
+			} else if t, ok := s.(string); ok && t != "" {
+				parts = append(parts, t)
+			}
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, "\n")
+		}
+	}
+	return ""
 }

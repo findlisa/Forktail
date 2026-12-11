@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -171,6 +172,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PATCH /api/sessions/{id}", s.requireAuth(s.handlePatchSession))
 	s.mux.HandleFunc("DELETE /api/sessions/{id}", s.requireAuth(s.handleDeleteSession))
 	s.mux.HandleFunc("POST /api/sessions/{id}/stop", s.requireAuth(s.handleStopSession))
+	s.mux.HandleFunc("POST /api/sessions/{id}/recall", s.requireAuth(s.handleRecallMessage))
 	s.mux.HandleFunc("POST /api/sessions/{id}/compact", s.requireAuth(s.handleCompactSession))
 	s.mux.HandleFunc("POST /api/sessions/{id}/summarize-title", s.requireAuth(s.handleSummarizeSessionTitle))
 	s.mux.HandleFunc("GET /api/sessions/{id}/messages", s.requireAuth(s.handleListMessages))
@@ -246,6 +248,9 @@ func (s *Server) handleListRepos(w http.ResponseWriter, r *http.Request) {
 	if repos == nil {
 		repos = []store.Repo{}
 	}
+	for i := range repos {
+		repos[i].IsGit = git.HasGitDir(repos[i].RootPath)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"repos": repos})
 }
 
@@ -259,7 +264,7 @@ func (s *Server) handleCreateRepo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	info, err := s.gitMgr.ValidateRepo(r.Context(), body.RootPath)
+	info, err := s.gitMgr.InspectProjectDir(r.Context(), body.RootPath)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -275,12 +280,13 @@ func (s *Server) handleCreateRepo(w http.ResponseWriter, r *http.Request) {
 		Name:          name,
 		RootPath:      info.RootPath,
 		DefaultBranch: info.DefaultBranch,
+		IsGit:         info.IsGit,
 		Color:         color,
 		CreatedAt:     time.Now().UnixMilli(),
 	}
 	if err := s.store.CreateRepo(r.Context(), repo); err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
-			writeError(w, http.StatusConflict, "repository already exists")
+			writeError(w, http.StatusConflict, "该项目目录已存在")
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -320,6 +326,10 @@ func (s *Server) handleListBranches(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if !git.HasGitDir(repo.RootPath) {
+		writeJSON(w, http.StatusOK, map[string]any{"branches": []string{}, "defaultBranch": "", "isGit": false})
+		return
+	}
 	branches, err := s.gitMgr.ListBranches(r.Context(), repo.RootPath)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -328,7 +338,7 @@ func (s *Server) handleListBranches(w http.ResponseWriter, r *http.Request) {
 	if branches == nil {
 		branches = []string{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"branches": branches, "defaultBranch": repo.DefaultBranch})
+	writeJSON(w, http.StatusOK, map[string]any{"branches": branches, "defaultBranch": repo.DefaultBranch, "isGit": true})
 }
 
 func (s *Server) handleListWorktrees(w http.ResponseWriter, r *http.Request) {
@@ -363,6 +373,11 @@ func (s *Server) handleCreateWorktree(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	if !git.HasGitDir(repo.RootPath) {
+		writeError(w, http.StatusBadRequest, "当前目录不是 Git 仓库，不支持创建隔离 Worktree；请使用「当前目录」模式，或在项目目录中运行 git init")
 		return
 	}
 
@@ -493,6 +508,16 @@ func (s *Server) handleWorktreeDiff(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, diffRes)
+		return
+	}
+
+	if !git.HasGitDir(wt.Path) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"worktreeId": wt.ID,
+			"scope":      scope,
+			"baseBranch": "",
+			"files":      []git.FileChange{},
+		})
 		return
 	}
 
@@ -868,6 +893,9 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 		// Reset CLI session resume ID when switching adapters so we never pass one CLI's session ID to another.
 		emptyCLI := ""
 		patch.CLISession = &emptyCLI
+		if s.chatRun != nil {
+			s.chatRun.ResetSession(id)
+		}
 		if patch.Model == nil {
 			dm := newAd.DefaultModel
 			patch.Model = &dm
@@ -916,6 +944,89 @@ func (s *Server) handleStopSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"stopped": true, "session": updated})
 }
 
+func (s *Server) handleRecallMessage(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, err := s.store.GetSession(r.Context(), id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "session not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	var body struct {
+		MessageID string `json:"messageId"`
+	}
+	if r.Body != nil {
+		if err := decodeJSON(w, r, &body); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
+	// Stop any active run & evict warm ACP process first so no deleted turn lingers in memory.
+	s.chatRun.ResetSession(id)
+	_ = s.ptyMgr.Stop(id)
+
+	recalled, remaining, deletedCount, err := s.store.RecallFromMessage(r.Context(), id, body.MessageID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "message not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if remaining == nil {
+		remaining = []store.Message{}
+	}
+
+	// Reset CLI session so the next turn cannot recall deleted messages from external CLI transcript;
+	// prior retained messages will be carried forward via Runner's compact prior conversation digest.
+	emptyCLISess := ""
+	totalChars := 0
+	for _, m := range remaining {
+		totalChars += len([]rune(m.Content))
+	}
+	ctxTokens := chat.EstimateTokensFromChars(totalChars)
+	patch := store.SessionPatch{
+		CLISession:    &emptyCLISess,
+		ContextTokens: &ctxTokens,
+	}
+	if len(remaining) == 0 {
+		emptyTodos := "[]"
+		patch.TodosJSON = &emptyTodos
+	}
+	if _, err := s.store.UpdateSession(r.Context(), id, patch); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	_ = s.store.UpdateSessionStatus(r.Context(), id, "idle", nil, nil)
+
+	updatedSess, _ := s.store.GetSession(r.Context(), id)
+	s.events.Publish("session.updated", updatedSess)
+	s.events.Publish("session.status", map[string]any{
+		"sessionId": id,
+		"status":    "idle",
+		"pid":       nil,
+	})
+	s.events.Publish("chat.recalled", map[string]any{
+		"sessionId":    id,
+		"messageId":    recalled.ID,
+		"recalled":     recalled,
+		"messages":     remaining,
+		"deletedCount": deletedCount,
+	})
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"recalled":     recalled,
+		"messages":     remaining,
+		"session":      updatedSess,
+		"deletedCount": deletedCount,
+	})
+}
+
 func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	sess, err := s.store.GetSession(r.Context(), id)
@@ -928,7 +1039,7 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.chatRun.Stop(id)
+	s.chatRun.ResetSession(id)
 	_ = s.ptyMgr.Stop(id)
 
 	if err := s.store.DeleteSession(r.Context(), id); err != nil {

@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -1189,5 +1190,406 @@ func TestClaudeStreamEventPartialStreaming(t *testing.T) {
 	}
 	if len(rFull.StepsUpsert) != 0 || rFull.StepUpsert != nil {
 		t.Fatalf("expected no duplicate thinking step after stream_event, got step=%+v steps=%+v", rFull.StepUpsert, rFull.StepsUpsert)
+	}
+}
+
+func TestExtractChoiceActionsNonBlockingInlineAndMultiline(t *testing.T) {
+	// 1. Exact inline circled-digit next-step prompt from user screenshot.
+	screenshotReply := "合并完成：master 已快进至 d8dbddd，主仓库工作区干净；ScreeningController 详情路由与 App.vue 详情弹窗均已在主工作区。下一步可选：① 筛查/复核记录导出 CSV；② 黑名单批量导入 CSV；③ 进入质量阶段做独立评审与端到端冒烟。"
+	acts := ExtractChoiceActions(screenshotReply)
+	if len(acts) != 3 {
+		t.Fatalf("expected 3 non-blocking inline choice actions, got %d: %+v", len(acts), acts)
+	}
+	wantLabels := []string{
+		"1. 筛查/复核记录导出 CSV",
+		"2. 黑名单批量导入 CSV",
+		"3. 进入质量阶段做独立评审与端到端冒烟",
+	}
+	for i, want := range wantLabels {
+		if acts[i].Label != want {
+			t.Errorf("action[%d].Label = %q, want %q", i, acts[i].Label, want)
+		}
+		if !acts[i].NonBlocking {
+			t.Errorf("action[%d] expected NonBlocking=true, got false", i)
+		}
+		if acts[i].Kind != "reply" || !strings.HasPrefix(acts[i].ReplyText, "继续执行：") {
+			t.Errorf("action[%d] unexpected reply metadata: %+v", i, acts[i])
+		}
+	}
+
+	// 2. Bolded cue + multi-line numbered next steps should also be NonBlocking=true.
+	boldMulti := "修复已完成，测试全绿。\n\n**下一步建议：**\n1. 补齐边界单测\n2. 打包 Windows 便携版"
+	acts2 := ExtractChoiceActions(boldMulti)
+	if len(acts2) != 2 || !acts2[0].NonBlocking || !acts2[1].NonBlocking {
+		t.Fatalf("expected 2 non-blocking multi-line actions, got %+v", acts2)
+	}
+
+	// 3. Inline parenthesized digits (1) (2).
+	parenInline := "接下来可以：(1) 优化首页加载速度；(2) 增加导出 Excel 功能。"
+	acts3 := ExtractChoiceActions(parenInline)
+	if len(acts3) != 2 || !acts3[0].NonBlocking || !acts3[1].NonBlocking {
+		t.Fatalf("expected 2 inline parenthesized non-blocking actions, got %+v", acts3)
+	}
+
+	// 4. Blocking decision cue must remain NonBlocking=false.
+	blocking := "需要你操作（任选其一）：\n1. 保留现有数据库结构\n2. 重建迁移脚本"
+	acts4 := ExtractChoiceActions(blocking)
+	if len(acts4) != 2 || acts4[0].NonBlocking || acts4[1].NonBlocking {
+		t.Fatalf("expected 2 blocking actions (NonBlocking=false), got %+v", acts4)
+	}
+}
+
+func TestBuildPriorConversationDigest(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "digest.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	_ = st.CreateRepo(ctx, store.Repo{ID: "r1", Name: "demo", RootPath: t.TempDir(), DefaultBranch: "main"})
+	_ = st.CreateWorktree(ctx, store.Worktree{ID: "w1", RepoID: "r1", Name: "main", Branch: "main", Path: t.TempDir()})
+	_ = st.CreateSession(ctx, store.Session{ID: "s1", WorktreeID: "w1", AdapterID: "claude", Title: "chat", Status: "idle", Mode: "chat"})
+
+	if got := buildPriorConversationDigest(st, "s1", "zh-CN"); got != "" {
+		t.Fatalf("expected empty digest for empty session, got %q", got)
+	}
+
+	_ = st.CreateMessage(ctx, store.Message{ID: "m1", SessionID: "s1", Role: "user", Content: "先帮我检查登录接口"})
+	_ = st.CreateMessage(ctx, store.Message{ID: "m2", SessionID: "s1", Role: "assistant", Content: "已检查完登录接口，发现 token 过期时间偏短。"})
+	_ = st.CreateMessage(ctx, store.Message{ID: "m3", SessionID: "s1", Role: "system", Content: "worker done"})
+
+	got := buildPriorConversationDigest(st, "s1", "zh-CN")
+	if !strings.Contains(got, "[此前保留的对话上下文摘要]") ||
+		!strings.Contains(got, "用户: 先帮我检查登录接口") ||
+		!strings.Contains(got, "助手: 已检查完登录接口") {
+		t.Fatalf("unexpected prior conversation digest: %q", got)
+	}
+	if strings.Contains(got, "worker done") {
+		t.Fatalf("system messages should not appear in prior conversation digest: %q", got)
+	}
+}
+
+func TestCodexIncrementalItemUpdatesAndDeltas(t *testing.T) {
+	p := NewStreamParser("trae")
+
+	// 1. Progressive item.started -> item.updated -> item.completed emits only incremental diffs without duplication.
+	r1 := p.ParseLine(`{"type":"item.started","item":{"id":"msg_1","type":"agent_message","text":"你好"}}`)
+	r2 := p.ParseLine(`{"type":"item.updated","item":{"id":"msg_1","type":"agent_message","text":"你好，正在"}}`)
+	r3 := p.ParseLine(`{"type":"item.completed","item":{"id":"msg_1","type":"agent_message","text":"你好，正在处理。"}}`)
+
+	if r1.TextDelta != "你好" || r2.TextDelta != "，正在" || r3.TextDelta != "处理。\n" {
+		t.Fatalf("unexpected incremental deltas: r1=%q r2=%q r3=%q", r1.TextDelta, r2.TextDelta, r3.TextDelta)
+	}
+
+	// 2. Delta event style + completed snapshot must not duplicate text.
+	p2 := NewStreamParser("codex")
+	d1 := p2.ParseLine(`{"type":"item.agent_message.delta","item_id":"m2","delta":"Hello "}`)
+	d2 := p2.ParseLine(`{"type":"item.agent_message.delta","item_id":"m2","delta":"world"}`)
+	d3 := p2.ParseLine(`{"type":"item.completed","item":{"id":"m2","type":"agent_message","text":"Hello world"}}`)
+	if d1.TextDelta != "Hello " || d2.TextDelta != "world" || d3.TextDelta != "\n" {
+		t.Fatalf("unexpected delta-mode parse: d1=%q d2=%q d3=%q", d1.TextDelta, d2.TextDelta, d3.TextDelta)
+	}
+
+	// 3. Reasoning updates stream running -> done.
+	rt1 := p2.ParseLine(`{"type":"item.updated","item":{"id":"r1","type":"reasoning","text":"checking files"}}`)
+	rt2 := p2.ParseLine(`{"type":"item.completed","item":{"id":"r1","type":"reasoning","text":"checking files done"}}`)
+	if rt1.StepUpsert == nil || rt1.StepUpsert.Status != "running" || rt2.StepUpsert == nil || rt2.StepUpsert.Status != "done" {
+		t.Fatalf("unexpected reasoning progression: rt1=%+v rt2=%+v", rt1.StepUpsert, rt2.StepUpsert)
+	}
+}
+
+func TestBuildRepoMapAndPromptCodeHints(t *testing.T) {
+	root := t.TempDir()
+	_ = os.WriteFile(filepath.Join(root, "go.mod"), []byte("module demo\n"), 0o644)
+	_ = os.MkdirAll(filepath.Join(root, "src", "controller"), 0o755)
+	_ = os.MkdirAll(filepath.Join(root, "web", "src", "views"), 0o755)
+	_ = os.MkdirAll(filepath.Join(root, "node_modules", "foo"), 0o755)
+
+	_ = os.WriteFile(filepath.Join(root, "web", "package.json"), []byte(`{"name":"demo-web"}`), 0o644)
+	_ = os.WriteFile(filepath.Join(root, "node_modules", "foo", "index.js"), []byte("黑名单批量导入 CSV"), 0o644)
+	_ = os.WriteFile(
+		filepath.Join(root, "src", "controller", "ScreeningController.java"),
+		[]byte("package demo;\npublic class ScreeningController {\n  @GetMapping(\"/api/screening/export\")\n  public void exportCsv() { // 筛查复核记录导出 CSV\n  }\n}\n"),
+		0o644,
+	)
+	_ = os.WriteFile(
+		filepath.Join(root, "web", "src", "views", "BlacklistModal.vue"),
+		[]byte("<template>\n  <div>黑名单批量导入 CSV 弹窗</div>\n</template>\n<script setup>\nexport function importBlacklistCsv() {}\n</script>\n"),
+		0o644,
+	)
+
+	// 1. Repo Map includes tech stack & directories, excludes node_modules from directory entries.
+	repoMap := BuildRepoMap(root, "zh-CN")
+	if !strings.Contains(repoMap, "Go (go.mod)") ||
+		!strings.Contains(repoMap, "src/controller/") ||
+		!strings.Contains(repoMap, "web/src/") ||
+		strings.Contains(repoMap, "- node_modules") {
+		t.Fatalf("unexpected Repo Map:\n%s", repoMap)
+	}
+
+	// 2. Chinese UI prompt finds BlacklistModal.vue immediately without touching node_modules.
+	hintsZH := FindPromptCodeHints(root, "帮我优化黑名单批量导入 CSV 弹窗", "zh-CN", nil)
+	if !strings.Contains(hintsZH, "web/src/views/BlacklistModal.vue") || strings.Contains(hintsZH, "node_modules") {
+		t.Fatalf("expected BlacklistModal.vue in Chinese hints, got:\n%s", hintsZH)
+	}
+
+	// 3. Symbol/class prompt finds ScreeningController.java with line info.
+	hintsSym := FindPromptCodeHints(root, "检查 ScreeningController 的 exportCsv 逻辑", "zh-CN", nil)
+	if !strings.Contains(hintsSym, "src/controller/ScreeningController.java") {
+		t.Fatalf("expected ScreeningController.java in symbol hints, got:\n%s", hintsSym)
+	}
+
+	// 4. Explicitly attached files are skipped, and trivial chitchat returns empty hints.
+	hintsSkipped := FindPromptCodeHints(root, "检查 ScreeningController", "zh-CN", []string{"src/controller/ScreeningController.java"})
+	if strings.Contains(hintsSkipped, "ScreeningController.java") {
+		t.Fatalf("expected skipped path to be omitted, got:\n%s", hintsSkipped)
+	}
+	if empty := FindPromptCodeHints(root, "继续", "zh-CN", nil); empty != "" {
+		t.Fatalf("expected empty hints for chitchat, got %q", empty)
+	}
+}
+
+func TestMockACPServerHelper(t *testing.T) {
+	if os.Getenv("COVE_MOCK_ACP_HELPER") != "1" {
+		return
+	}
+	if os.Getenv("COVE_MOCK_ACP_FAIL") == "1" {
+		fmt.Fprintln(os.Stderr, "unrecognized subcommand 'acp'")
+		os.Exit(2)
+	}
+	pid := os.Getpid()
+	sc := bufio.NewScanner(os.Stdin)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	writeOut := func(v any) {
+		b, _ := json.Marshal(v)
+		fmt.Println(string(b))
+	}
+	turnNum := 0
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var env jsonRPCEnvelope
+		if err := json.Unmarshal([]byte(line), &env); err != nil {
+			continue
+		}
+		switch env.Method {
+		case "initialize":
+			writeOut(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      env.ID,
+				"result": map[string]any{
+					"protocolVersion": 1,
+					"agentCapabilities": map[string]any{
+						"loadSession":         true,
+						"sessionCapabilities": map[string]any{"resume": map[string]any{}},
+					},
+				},
+			})
+		case "session/new":
+			writeOut(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      env.ID,
+				"result":  map[string]any{"sessionId": "acp_sess_warm_1"},
+			})
+		case "session/prompt":
+			turnNum++
+			var params struct {
+				SessionID string `json:"sessionId"`
+				Prompt    []struct {
+					Text string `json:"text"`
+				} `json:"prompt"`
+			}
+			_ = json.Unmarshal(env.Params, &params)
+			promptText := ""
+			if len(params.Prompt) > 0 {
+				promptText = params.Prompt[0].Text
+			}
+			hasSys := strings.Contains(promptText, "[System Instructions]")
+
+			// Stream thought, tool call, plan, and token-by-token text chunks.
+			writeOut(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "session/update",
+				"params": map[string]any{
+					"sessionId": params.SessionID,
+					"update": map[string]any{
+						"sessionUpdate": "agent_thought_chunk",
+						"content":       map[string]any{"type": "text", "text": "thinking..."},
+					},
+				},
+			})
+			writeOut(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "session/update",
+				"params": map[string]any{
+					"sessionId": params.SessionID,
+					"update": map[string]any{
+						"sessionUpdate": "tool_call",
+						"toolCallId":    fmt.Sprintf("tc_%d", turnNum),
+						"title":         "Read main.go",
+						"kind":          "read",
+						"status":        "completed",
+					},
+				},
+			})
+			writeOut(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "session/update",
+				"params": map[string]any{
+					"sessionId": params.SessionID,
+					"update": map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": fmt.Sprintf("PID=%d TURN=%d SYS=%v ", pid, turnNum, hasSys)},
+					},
+				},
+			})
+			writeOut(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "session/update",
+				"params": map[string]any{
+					"sessionId": params.SessionID,
+					"update": map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": "STREAM_OK"},
+					},
+				},
+			})
+			writeOut(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      env.ID,
+				"result":  map[string]any{"stopReason": "end_turn"},
+			})
+		}
+	}
+	os.Exit(0)
+}
+
+func TestACPClientResidentPoolMultiTurnAndFallback(t *testing.T) {
+	testBin, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	pool := newACPPool()
+	defer pool.CloseAll()
+
+	spec := adapter.CommandSpec{
+		Executable: testBin,
+		Args:       []string{"-test.run=^TestMockACPServerHelper$"},
+		Env:        append(os.Environ(), "COVE_MOCK_ACP_HELPER=1"),
+		Cwd:        t.TempDir(),
+		Kind:       "trae",
+	}
+
+	// Turn 1: starts resident ACP server, streams chunks & steps, attaches system prompt.
+	var turn1Text strings.Builder
+	var turn1Steps []Step
+	out1 := pool.RunTurn(context.Background(), "sess_acp_1", spec, "", "bypassPermissions", "SYS_GUIDE", "first turn", acpTurnCallbacks{
+		OnTextDelta:  func(d string) { turn1Text.WriteString(d) },
+		OnStepUpsert: func(st Step) { turn1Steps = append(turn1Steps, st) },
+	})
+	if !out1.UsedACP || out1.Fallback || out1.Err != nil || out1.CLISession != "acp_sess_warm_1" {
+		t.Fatalf("unexpected Turn 1 ACP outcome: %+v", out1)
+	}
+	if !strings.Contains(turn1Text.String(), "TURN=1 SYS=true STREAM_OK") {
+		t.Fatalf("unexpected Turn 1 streamed text: %q", turn1Text.String())
+	}
+	if len(turn1Steps) < 2 {
+		t.Fatalf("expected thought + tool steps on Turn 1, got %+v", turn1Steps)
+	}
+
+	// Turn 2 on same session: MUST reuse the exact same resident PID & ACP session, and NOT re-send system prompt!
+	var turn2Text strings.Builder
+	out2 := pool.RunTurn(context.Background(), "sess_acp_1", spec, out1.CLISession, "bypassPermissions", "SYS_GUIDE", "second turn", acpTurnCallbacks{
+		OnTextDelta: func(d string) { turn2Text.WriteString(d) },
+	})
+	if !out2.UsedACP || out2.Fallback || out2.Err != nil {
+		t.Fatalf("unexpected Turn 2 ACP outcome: %+v", out2)
+	}
+	if !strings.Contains(turn2Text.String(), "TURN=2 SYS=false STREAM_OK") {
+		t.Fatalf("expected warm resident reuse (TURN=2 SYS=false), got %q", turn2Text.String())
+	}
+	// Verify identical PID between Turn 1 and Turn 2!
+	pid1 := strings.Fields(turn1Text.String())[0]
+	pid2 := strings.Fields(turn2Text.String())[0]
+	if pid1 != pid2 {
+		t.Fatalf("expected warm resident ACP process to keep same PID across turns, got %s vs %s", pid1, pid2)
+	}
+
+	// Incompatible CLI fallback: returns Fallback=true cleanly without erroring out the user.
+	badSpec := adapter.CommandSpec{
+		Executable: testBin,
+		Args:       []string{"-test.run=^TestMockACPServerHelper$"},
+		Env:        append(os.Environ(), "COVE_MOCK_ACP_HELPER=1", "COVE_MOCK_ACP_FAIL=1"),
+		Cwd:        t.TempDir(),
+		Kind:       "trae",
+	}
+	pool2 := newACPPool()
+	defer pool2.CloseAll()
+	outBad := pool2.RunTurn(context.Background(), "sess_acp_bad", badSpec, "", "bypassPermissions", "", "hi", acpTurnCallbacks{})
+	if !outBad.Fallback || outBad.UsedACP {
+		t.Fatalf("expected clean fallback on incompatible binary, got %+v", outBad)
+	}
+}
+
+func TestSlashCommandsParsingAndReadOnlyGuard(t *testing.T) {
+	// 1. Parse /goal, /plan, /grill-me cleanly in ZH & EN.
+	scGoal, ok := ParseSlashCommand("/goal 完成黑名单导入并跑通单测", "zh-CN")
+	if !ok || scGoal.Name != "goal" || scGoal.ReadOnly || scGoal.Body != "完成黑名单导入并跑通单测" || !strings.Contains(scGoal.Directive, "/goal") {
+		t.Fatalf("unexpected /goal parse: ok=%v %+v", ok, scGoal)
+	}
+
+	scPlan, ok := ParseSlashCommand("  /PLAN  refactor auth middleware", "en")
+	if !ok || scPlan.Name != "plan" || !scPlan.ReadOnly || scPlan.Body != "refactor auth middleware" || !strings.Contains(scPlan.Directive, "STRICT READ-ONLY") {
+		t.Fatalf("unexpected /plan parse: ok=%v %+v", ok, scPlan)
+	}
+
+	scGrill, ok := ParseSlashCommand("/grill-me 我想新增多租户审批流", "zh-CN")
+	if !ok || scGrill.Name != "grill-me" || !scGrill.ReadOnly || scGrill.Body != "我想新增多租户审批流" || !strings.Contains(scGrill.Directive, "反向追问") {
+		t.Fatalf("unexpected /grill-me parse: ok=%v %+v", ok, scGrill)
+	}
+
+	if _, ok := ParseSlashCommand("/unknown test", "zh-CN"); ok {
+		t.Fatalf("expected unknown slash command to return false")
+	}
+
+	// 2. BuildTurnSpec preserves displayPrompt verbatim, applies single-turn read-only TurnPermission="plan"
+	//    on /plan & /grill-me WITHOUT mutating PreparedTurn.Permission (the saved session permission).
+	runner := NewRunner(nil, nil)
+	shellExe, ok := adapter.ResolveCommand(config.DefaultAdapters()["shell"])
+	if !ok {
+		t.Skip("powershell not found")
+	}
+	ad := config.DefaultAdapters()["claude"]
+	ad.Command = shellExe
+
+	wt := store.Worktree{ID: "wt_1", RepoID: "r_1", Name: "main", Branch: "main", Path: t.TempDir()}
+	sess := store.Session{ID: "s_1", WorktreeID: "wt_1", AdapterID: "claude", Role: "worker", PermissionMode: "bypassPermissions"}
+
+	prepPlan, err := runner.BuildTurnSpec(sess, wt, ad, SendOptions{Prompt: "/plan 优化登录接口"})
+	if err != nil {
+		t.Fatalf("BuildTurnSpec(/plan): %v", err)
+	}
+	if prepPlan.DisplayPrompt != "/plan 优化登录接口" {
+		t.Fatalf("expected verbatim DisplayPrompt, got %q", prepPlan.DisplayPrompt)
+	}
+	if prepPlan.Permission != "bypassPermissions" || prepPlan.TurnPermission != "plan" {
+		t.Fatalf("expected session Permission=bypassPermissions and single-turn TurnPermission=plan, got perm=%q turnPerm=%q", prepPlan.Permission, prepPlan.TurnPermission)
+	}
+	if !strings.Contains(prepPlan.CLIPrompt, "/plan") || !strings.Contains(prepPlan.CLIPrompt, "优化登录接口") {
+		t.Fatalf("expected expanded /plan directive in CLIPrompt, got %q", prepPlan.CLIPrompt)
+	}
+	if slices.Contains(prepPlan.Spec.Args, "--dangerously-skip-permissions") {
+		t.Fatalf("expected /plan turn NOT to pass --dangerously-skip-permissions, got %v", prepPlan.Spec.Args)
+	}
+
+	prepGoal, err := runner.BuildTurnSpec(sess, wt, ad, SendOptions{Prompt: "/goal 修复测试"})
+	if err != nil {
+		t.Fatalf("BuildTurnSpec(/goal): %v", err)
+	}
+	if prepGoal.TurnPermission != "bypassPermissions" || !strings.Contains(prepGoal.CLIPrompt, "/goal") {
+		t.Fatalf("unexpected /goal prepared turn: turnPerm=%q cliprompt=%q", prepGoal.TurnPermission, prepGoal.CLIPrompt)
 	}
 }

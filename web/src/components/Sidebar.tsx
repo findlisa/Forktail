@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
+  Folder,
   FolderGit2,
   FolderPlus,
   GitBranch,
@@ -15,7 +16,6 @@ import {
 } from 'lucide-react';
 import { getAdapterDisplayDefault } from '../api';
 import type { AdapterStatus, NotificationItem, Repo, Session, Worktree } from '../types';
-import { CoveLogo } from './CoveLogo';
 import { ModelIcon } from './ModelIcon';
 
 interface SidebarProps {
@@ -174,15 +174,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
       }}
       className="shrink-0 h-full flex flex-col select-none"
     >
-      {/* Full-Height Brand Header (h-12 aligned with workspace header) */}
-      <div className="h-12 px-3 flex items-center justify-between gap-2 shrink-0">
+      {/* Full-Height Workspace Header (Clean typographic header — avoids duplicating native titlebar app icon) */}
+      <div className="h-12 px-3.5 flex items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2 min-w-0">
-          <CoveLogo size={24} variant="app" />
           <span
-            className="font-semibold text-[14px] tracking-[-0.02em] truncate"
+            className="font-semibold text-[13.5px] tracking-[-0.015em] truncate"
             style={{ color: 'var(--text-primary)' }}
           >
-            Cove
+            工作台
           </span>
           <span
             className="text-[10.5px] font-medium px-1.5 py-[1px] rounded-md font-mono shrink-0"
@@ -234,13 +233,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
               className="w-10 h-10 rounded-xl mx-auto mb-2.5 flex items-center justify-center"
               style={{ background: 'var(--bg-hover)', color: 'var(--text-muted)' }}
             >
-              <FolderGit2 size={19} strokeWidth={1.7} />
+              <Folder size={19} strokeWidth={1.7} />
             </div>
             <div className="text-[12.5px] font-semibold mb-1" style={{ color: 'var(--text-primary)' }}>
-              尚未添加 Git 项目
+              尚未添加本地项目
             </div>
             <div className="text-[11.5px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-              点击底部「添加项目」选择本地 Git 仓库目录
+              点击底部「添加项目」选择 Git 仓库或任意工程目录
             </div>
           </div>
         ) : (
@@ -283,7 +282,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
             const menuOpen = menuRepoId === repo.id;
             const totalChildren = regularWts.length + directRootSessions.length;
-            const repoInitial = (repo.name.trim()[0] || 'P').toUpperCase();
+            const repoIsGit = repo.isGit ?? !!repo.defaultBranch;
 
             return (
               <div key={repo.id} className="space-y-0.5">
@@ -295,10 +294,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     className="flex items-center gap-2 flex-1 min-w-0 text-left cursor-pointer"
                   >
                     <span
-                      className="w-[18px] h-[18px] rounded-[5px] flex items-center justify-center text-[10.5px] font-bold text-white shrink-0 select-none"
-                      style={{ background: repo.color || 'var(--accent)' }}
+                      className="w-4 h-4 inline-flex items-center justify-center shrink-0"
+                      style={{ color: 'var(--text-muted)' }}
                     >
-                      {repoInitial}
+                      {repoIsGit ? (
+                        <FolderGit2 size={14.5} strokeWidth={1.85} />
+                      ) : (
+                        <Folder size={14.5} strokeWidth={1.85} />
+                      )}
                     </span>
                     <span
                       className="text-[12.5px] font-semibold tracking-[-0.01em] truncate"
@@ -354,19 +357,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         boxShadow: 'var(--shadow-popover)',
                       }}
                     >
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMenuRepoId(null);
-                          onOpenCleanupRepo(repo);
-                        }}
-                        className="w-full px-2.5 py-1.5 rounded-lg text-left text-[12px] flex items-center gap-2 hover:bg-[var(--bg-hover)] cursor-pointer"
-                        style={{ color: 'var(--text-primary)' }}
-                      >
-                        <Sparkles size={12.5} style={{ color: 'var(--accent)' }} />
-                        <span>清理工作区</span>
-                      </button>
-                      <div className="my-1 border-t" style={{ borderColor: 'var(--border)' }} />
+                      {repoIsGit && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMenuRepoId(null);
+                              onOpenCleanupRepo(repo);
+                            }}
+                            className="w-full px-2.5 py-1.5 rounded-lg text-left text-[12px] flex items-center gap-2 hover:bg-[var(--bg-hover)] cursor-pointer"
+                            style={{ color: 'var(--text-primary)' }}
+                          >
+                            <Sparkles size={12.5} style={{ color: 'var(--accent)' }} />
+                            <span>清理工作区</span>
+                          </button>
+                          <div className="my-1 border-t" style={{ borderColor: 'var(--border)' }} />
+                        </>
+                      )}
                       <button
                         type="button"
                         onClick={() => {

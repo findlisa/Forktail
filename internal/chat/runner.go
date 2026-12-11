@@ -134,6 +134,7 @@ type Runner struct {
 
 	mu          sync.Mutex
 	active      map[string]*activeRun
+	acpPool     *acpPool
 	wakeupQueue map[string][]wakeupItem
 	wakeupBusy  map[string]bool
 	closed      bool
@@ -153,6 +154,7 @@ func NewRunner(st *store.Store, publish EventPublisher) *Runner {
 		store:       st,
 		publish:     publish,
 		active:      make(map[string]*activeRun),
+		acpPool:     newACPPool(),
 		wakeupQueue: make(map[string][]wakeupItem),
 		wakeupBusy:  make(map[string]bool),
 		closeCh:     make(chan struct{}),
@@ -309,6 +311,7 @@ COORDINATOR ISOLATION & ORCHESTRATION RULES (NON-NEGOTIABLE):
 4. On [worker_done], summarize outcome, full relative paths of changed/created files (never omit directory prefixes), key findings, and clear next options concisely.
 5. Language: Reply to the user and write all --prompt instructions for sub-workers in clear English.
 6. Pure conceptual Q&A can be answered directly.
+7. AVOID DOUBLE SEARCH & PASS EXACT ANCHORS: For focused changes, do NOT spend multiple turns reading files in Lead—dispatch promptly using Cove's pre-search hints & project memory. Whenever you already know target file paths, line ranges, or symbols, always embed them in --prompt as "Target anchors: path:line (symbol)" so the sub-worker edits directly without re-scanning.
 `)
 		sb.WriteString(fmt.Sprintf("\nEnvironment variables COVE_EXE, COVE_URL, COVE_TOKEN, COVE_REPO_ID, COVE_REPO_NAME, COVE_REPO_PATH, and COVE_PARENT_SESSION_ID are pre-configured (CLI: %s).\n", binHint))
 	} else {
@@ -339,9 +342,10 @@ COORDINATOR ISOLATION & ORCHESTRATION RULES (NON-NEGOTIABLE):
       （可选参数：--agent <adapterId> --model <model> --base <branch>）
    重要：Cove 会自动为每个子 Worker 创建独立隔离 Worktree 与分支；给子 Worker 写 --prompt 时不要要求它自己新建 worktree，应告知其直接在当前目录工作。
 3. 非阻塞规则：派发或更新 Worker 后，用 1–2 句简洁中文说明已启动的 Worker 名称、分支与目标，然后立即结束本轮。严禁轮询、sleep 或等待——子 Worker 完成后 Cove 会自动发送 [worker_done] 唤醒你。
-4. 收到 [worker_done] 自动唤醒时，简洁总结结果、变更/新建文件（务必写**完整相对路径**如 `+"`docs/xxx/方案.md`"+`，不要只写文件名）、关键发现与下一步选项（仅需更多细节时再调 `+"`cove worker read <session-id> --tail 6`"+`）。
+4. 收到 [worker_done] 自动唤醒时，简洁总结结果、变更/新建文件（务必写**完整相对路径**如 `+"`docs/xxx/方案.md`"+`，不要只写文件名）、关键发现与下一步选项（仅需更多细节时再调 `+"`cove worker read <session-id> --tail 6`"+`）。给出多个下一步可选建议时，优先用简洁编号项（如 1. ... / ① ...）列出，方便用户一键点选。
 %s
 6. 纯概念问答可直接回答；进度查询运行 `+"`cove worker list`"+` 后简洁汇报。
+7. 避免「找两遍代码」与精准锚点传递：日常明确的小改动不要在总控侧来回翻找源码，直接结合 Cove 给出的 [本地代码快搜线索] 与项目记忆快速派发；只要你已知目标文件路径、行号或关键符号，下发 `+"`--prompt`"+` 时务必显式附上「目标文件与定位锚点：`+"`path:line (symbol)`"+`」，让子 Worker 一步直达 `+"`Read/Edit`"+`，免去重复全仓搜索。
 
 环境变量 COVE_EXE、COVE_URL、COVE_TOKEN、COVE_REPO_ID、COVE_REPO_NAME、COVE_REPO_PATH、COVE_PARENT_SESSION_ID 均已自动配置（CLI：%s；可执行目录已加入 PATH）。
 `, langLine, binHint))
@@ -402,6 +406,7 @@ func BuildWorkerSystemPrompt(lang, skillsIndex string) string {
 		sb.WriteString("1. You are ALREADY running inside an isolated Git Worktree dedicated to this task. Work directly in the current working directory and NEVER run `git worktree add` to create another nested worktree.\n")
 		sb.WriteString("2. Respond and report progress/results in clear English.\n")
 		sb.WriteString("3. When citing created or edited files in your final report, always use their full repository-relative path (e.g., `docs/xxx/plan.md`).\n")
+		sb.WriteString("4. When offering multiple optional next steps, list them concisely as numbered items (1. ... 2. ...) so the user can click to proceed.\n")
 	} else {
 		sb.WriteString("[Cove 隔离子 Worker 规范]\n")
 		sb.WriteString("1. 你当前已处于 Cove 为本任务创建好的独立隔离 Git Worktree 目录中，请直接在当前目录修改与验证，**严禁再次执行 `git worktree add` 新建嵌套 worktree**。\n")
@@ -411,6 +416,7 @@ func BuildWorkerSystemPrompt(lang, skillsIndex string) string {
 			sb.WriteString("2. 你的全部过程说明、分析与最终结果汇报均必须使用**简体中文**（代码符号、路径与命令除外）。\n")
 		}
 		sb.WriteString("3. 汇报产出或修改的文件时，请始终写出完整的仓库相对路径（例如 `docs/xxx/方案.md`），不要省略父目录。\n")
+		sb.WriteString("4. 若结尾提供多个下一步可选建议，请用简洁编号项（如 1. ... 2. ...）列出，方便用户一键点选。\n")
 	}
 	if strings.TrimSpace(skillsIndex) != "" {
 		sb.WriteString(skillsIndex)
@@ -518,12 +524,15 @@ func (r *Runner) SendMessage(
 
 // PreparedTurn holds the resolved invocation spec and normalized turn parameters.
 type PreparedTurn struct {
-	Spec          adapter.CommandSpec
-	DisplayPrompt string
-	CLIPrompt     string
-	Model         string
-	Permission    string
-	Effort        string
+	Spec               adapter.CommandSpec
+	ACPSpec            *adapter.CommandSpec
+	AppendSystemPrompt string
+	DisplayPrompt      string
+	CLIPrompt          string
+	Model              string
+	Permission         string
+	TurnPermission     string // Optional per-turn override (e.g. "plan" for /plan & /grill-me) without mutating session permission
+	Effort             string
 }
 
 // BuildTurnSpec resolves model/permission/effort, injects Lead orchestration prompts,
@@ -571,9 +580,26 @@ func (r *Runner) BuildTurnSpec(
 	}
 	effort = adapter.NormalizeEffort(effort)
 
-	// Build prompt passed to CLI (appending referenced workspace files & local attachment paths cleanly).
+	// Resolve response language early so built-in slash commands (/goal, /plan, /grill-me)
+	// expand in the user's preferred language while displayPrompt stays verbatim.
+	respLang := cfg.ResponseLanguage
+	if respLang == "" {
+		respLang = "zh-CN"
+	}
+
+	var slashCmd SlashCommand
+	hasSlashCmd := false
+	hintQueryText := displayPrompt
 	cliPrompt := displayPrompt
-	if cliPrompt == "" && len(opts.Attachments) > 0 {
+	if adapter.EffectiveKind(ad) != "shell" {
+		if sc, ok := ParseSlashCommand(displayPrompt, respLang); ok {
+			slashCmd = sc
+			hasSlashCmd = true
+			hintQueryText = sc.Body
+			cliPrompt = sc.Body
+		}
+	}
+	if cliPrompt == "" && !hasSlashCmd && len(opts.Attachments) > 0 {
 		cliPrompt = "请查看以下附件并协助处理。"
 	}
 	if len(opts.Attachments) > 0 && adapter.EffectiveKind(ad) != "shell" {
@@ -633,14 +659,18 @@ func (r *Runner) BuildTurnSpec(
 	// Enforce Orca-style Lead isolation: dedicated coordinator home directory (<dataDir>/leads/<repoId>),
 	// physical tool guardrails (--tools allowlist + --disallowedTools denylist), coordinator prompt,
 	// Lead handoff memory, worker model routing hints, and progressive skill index.
-	respLang := cfg.ResponseLanguage
-	if respLang == "" {
-		respLang = "zh-CN"
-	}
 	skillsDir := r.SkillsDir()
 
-	if sess.Role == "lead" {
-		if cfg.LeadStrictOrchestration {
+	isGitProject := strings.TrimSpace(wt.Branch) != ""
+	if !isGitProject && strings.TrimSpace(repoPath) != "" {
+		if _, err := os.Stat(filepath.Join(repoPath, ".git")); err == nil {
+			isGitProject = true
+		}
+	}
+	strictLead := cfg.LeadStrictOrchestration && isGitProject
+
+	if sess.Role == "lead" && isGitProject {
+		if strictLead {
 			if leadHome := r.LeadHomeDir(wt.RepoID); leadHome != "" {
 				_ = os.MkdirAll(leadHome, 0o755)
 				effectiveCwd = leadHome
@@ -658,7 +688,7 @@ func (r *Runner) BuildTurnSpec(
 				skillsIdx = skills.BuildIndexPrompt(skillsDir, cfg.DisabledSkills, "lead", respLang)
 			}
 			appendSysPrompt = BuildLeadSystemPromptFull(exePath, repoName, repoPath, leadHomeHint, respLang, routingHint, leadMemory, skillsIdx)
-			if cfg.LeadStrictOrchestration {
+			if strictLead {
 				// Restrict built-in tools to shell + read-only helpers on BOTH Claude Code and CodeBuddy
 				// (CodeBuddy's -y bypasses --disallowedTools alone, while --tools physically removes Write/Edit/Agent/Skill).
 				allowedTools = []string{"Bash", "PowerShell", "Read", "Glob", "Grep"}
@@ -679,7 +709,7 @@ func (r *Runner) BuildTurnSpec(
 			}
 		}
 	} else if adapter.EffectiveKind(ad) != "shell" {
-		// Inject lightweight worker isolation + language + progressive skill index on non-lead sessions.
+		// Inject lightweight worker/direct prompt + language + progressive skill index on non-lead or non-Git sessions.
 		skillsIdx := ""
 		if skillsDir != "" {
 			skillsIdx = skills.BuildIndexPrompt(skillsDir, cfg.DisabledSkills, "worker", respLang)
@@ -687,11 +717,67 @@ func (r *Runner) BuildTurnSpec(
 		appendSysPrompt = BuildWorkerSystemPrompt(respLang, skillsIdx)
 	}
 
+	// [P0-1] Inject compact ~300-token Project Repo Map on fresh CLI turns AND sub-20ms local
+	// pre-search code hints on user turns so CLIs (especially traecli/codex) jump straight to
+	// target files instead of spending 4-8 roundtrips blind-searching the repository.
+	if adapter.EffectiveKind(ad) != "shell" && !strings.HasPrefix(strings.TrimSpace(cliPrompt), "[worker_done]") {
+		searchRoot := wt.Path
+		if sess.Role == "lead" && strings.TrimSpace(repoPath) != "" {
+			searchRoot = repoPath
+		}
+		if strings.TrimSpace(sess.CLISession) == "" && strings.TrimSpace(searchRoot) != "" {
+			if repoMap := BuildRepoMap(searchRoot, respLang); repoMap != "" {
+				if strings.TrimSpace(appendSysPrompt) != "" {
+					appendSysPrompt = strings.TrimSpace(appendSysPrompt) + "\n\n" + repoMap
+				} else {
+					appendSysPrompt = repoMap
+				}
+			}
+		}
+		if strings.TrimSpace(searchRoot) != "" && strings.TrimSpace(hintQueryText) != "" {
+			var skipPaths []string
+			for _, att := range opts.Attachments {
+				if att.Type == "file_ref" && strings.TrimSpace(att.Path) != "" {
+					skipPaths = append(skipPaths, att.Path)
+				}
+			}
+			if hints := FindPromptCodeHints(searchRoot, hintQueryText, respLang, skipPaths); hints != "" {
+				cliPrompt = strings.TrimSpace(cliPrompt) + "\n\n" + hints
+			}
+		}
+	}
+
+	if hasSlashCmd {
+		cliPrompt = applySlashCommandToPrompt(slashCmd, cliPrompt, respLang)
+	}
+
+	// Single-turn read-only enforcement for /plan and /grill-me without mutating the session's saved permissionMode.
+	turnPerm := effectivePerm
+	if hasSlashCmd && slashCmd.ReadOnly && !(sess.Role == "lead" && strictLead) {
+		turnPerm = "plan"
+	}
+
+	// When starting a fresh CLI session on a conversation that already has kept history
+	// (e.g. immediately after recalling a later turn or switching CLI adapters), inject a
+	// compact digest of the retained turns so the model seamlessly preserves earlier context.
+	if strings.TrimSpace(sess.CLISession) == "" &&
+		adapter.EffectiveKind(ad) != "shell" &&
+		!strings.HasPrefix(strings.TrimSpace(cliPrompt), "[worker_done]") &&
+		r.store != nil {
+		if priorDigest := buildPriorConversationDigest(r.store, sess.ID, respLang); priorDigest != "" {
+			if strings.TrimSpace(appendSysPrompt) != "" {
+				appendSysPrompt = strings.TrimSpace(appendSysPrompt) + "\n\n" + priorDigest
+			} else {
+				appendSysPrompt = priorDigest
+			}
+		}
+	}
+
 	spec, err := adapter.BuildChatSpecWithOptions(ad, effectiveCwd, adapter.ChatOptions{
 		Prompt:             cliPrompt,
 		Model:              model,
 		CLISession:         sess.CLISession,
-		PermissionMode:     effectivePerm,
+		PermissionMode:     turnPerm,
 		Effort:             effort,
 		AutoCompactTokens:  sess.ContextWindow,
 		AppendSystemPrompt: appendSysPrompt,
@@ -700,6 +786,13 @@ func (r *Runner) BuildTurnSpec(
 	})
 	if err != nil {
 		return PreparedTurn{}, err
+	}
+
+	var acpSpecPtr *adapter.CommandSpec
+	if adapter.EffectiveKind(ad) == "trae" {
+		if acpSp, acpErr := adapter.BuildTraeACPSpec(ad, effectiveCwd, model, turnPerm, disallowedTools); acpErr == nil {
+			acpSpecPtr = &acpSp
+		}
 	}
 
 	// Inject Cove runtime env vars & prepend exe directory to PATH for Project Lead Agent sessions
@@ -726,15 +819,21 @@ func (r *Runner) BuildTurnSpec(
 			}
 		}
 		spec.Env = adapter.BuildEnv(spec.Env, nil, leadEnv)
+		if acpSpecPtr != nil {
+			acpSpecPtr.Env = adapter.BuildEnv(acpSpecPtr.Env, nil, leadEnv)
+		}
 	}
 
 	return PreparedTurn{
-		Spec:          spec,
-		DisplayPrompt: displayPrompt,
-		CLIPrompt:     cliPrompt,
-		Model:         model,
-		Permission:    effectivePerm,
-		Effort:        effort,
+		Spec:               spec,
+		ACPSpec:            acpSpecPtr,
+		AppendSystemPrompt: appendSysPrompt,
+		DisplayPrompt:      displayPrompt,
+		CLIPrompt:          cliPrompt,
+		Model:              model,
+		Permission:         effectivePerm,
+		TurnPermission:     turnPerm,
+		Effort:             effort,
 	}, nil
 }
 
@@ -747,6 +846,78 @@ func findEnvValueCaseInsensitive(env []string, key string) string {
 		}
 	}
 	return ""
+}
+
+// buildPriorConversationDigest constructs a compact digest of recent retained user/assistant
+// turns when starting a fresh CLI session on an existing conversation (for example after
+// recalling a later turn or switching adapters), so the model preserves earlier context
+// without remembering any recalled messages.
+func buildPriorConversationDigest(st *store.Store, sessionID, lang string) string {
+	if st == nil || strings.TrimSpace(sessionID) == "" {
+		return ""
+	}
+	msgs, err := st.ListMessages(context.Background(), sessionID)
+	if err != nil || len(msgs) == 0 {
+		return ""
+	}
+	var kept []store.Message
+	for _, m := range msgs {
+		if m.Role != "user" && m.Role != "assistant" {
+			continue
+		}
+		if strings.TrimSpace(m.Content) == "" {
+			continue
+		}
+		kept = append(kept, m)
+	}
+	if len(kept) == 0 {
+		return ""
+	}
+	const (
+		maxMessages   = 8
+		maxPerMsgRune = 320
+		maxTotalRune  = 2800
+	)
+	if len(kept) > maxMessages {
+		kept = kept[len(kept)-maxMessages:]
+	}
+
+	var sb strings.Builder
+	if lang == "en" {
+		sb.WriteString("[Retained Prior Conversation Context]\n")
+		sb.WriteString("The CLI session was restarted (e.g. after a turn recall or adapter switch). Continue naturally from the retained earlier turns below:\n")
+	} else {
+		sb.WriteString("[此前保留的对话上下文摘要]\n")
+		sb.WriteString("当前 CLI 会话已重新建立（例如撤回了后续某轮对话或切换了引擎），请基于以下保留的历史轮次自然衔接回答：\n")
+	}
+
+	totalRunes := 0
+	for _, m := range kept {
+		roleLabel := "User"
+		if m.Role == "assistant" {
+			roleLabel = "Assistant"
+		}
+		if lang != "en" {
+			if m.Role == "user" {
+				roleLabel = "用户"
+			} else {
+				roleLabel = "助手"
+			}
+		}
+		text := strings.TrimSpace(m.Content)
+		runes := []rune(text)
+		if len(runes) > maxPerMsgRune {
+			text = string(runes[:maxPerMsgRune]) + "…"
+		}
+		line := fmt.Sprintf("- %s: %s\n", roleLabel, text)
+		lineRunes := len([]rune(line))
+		if totalRunes+lineRunes > maxTotalRune && totalRunes > 0 {
+			break
+		}
+		sb.WriteString(line)
+		totalRunes += lineRunes
+	}
+	return strings.TrimSpace(sb.String())
 }
 
 func prependPathEntry(curPath, dir string) string {
@@ -778,7 +949,6 @@ func (r *Runner) SendTurn(
 	if err != nil {
 		return TurnResult{}, err
 	}
-	spec := prepared.Spec
 	displayPrompt := prepared.DisplayPrompt
 	cliPrompt := prepared.CLIPrompt
 	model := prepared.Model
@@ -870,7 +1040,7 @@ func (r *Runner) SendTurn(
 	r.active[sess.ID] = ar
 	r.mu.Unlock()
 
-	go r.executeTurn(runCtx, ar, sess, spec, assistantMsg, model, permMode, len(cliPrompt))
+	go r.executeTurn(runCtx, ar, sess, prepared, assistantMsg, model, permMode, len(cliPrompt))
 
 	return TurnResult{
 		UserMessage:      userMsg,
@@ -882,12 +1052,13 @@ func (r *Runner) executeTurn(
 	ctx context.Context,
 	ar *activeRun,
 	sess store.Session,
-	spec adapter.CommandSpec,
+	prepared PreparedTurn,
 	assistantMsg store.Message,
 	model string,
 	permMode string,
 	promptChars int,
 ) {
+	spec := prepared.Spec
 	defer close(ar.done)
 	defer func() {
 		r.mu.Lock()
@@ -899,39 +1070,6 @@ func (r *Runner) executeTurn(
 
 	startedAt := time.Now()
 	r.setSessionStatus(sess.ID, "running", nil)
-
-	cmd := exec.CommandContext(ctx, spec.Executable, spec.Args...)
-	cmd.Dir = spec.Cwd
-	cmd.Env = spec.Env
-	configureCmdSysProcAttr(cmd)
-
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		r.finishWithError(sess, assistantMsg, model, startedAt, fmt.Sprintf("stdout pipe error: %v", err), nil)
-		return
-	}
-	stderrPipe, err := cmd.StderrPipe()
-	if err != nil {
-		r.finishWithError(sess, assistantMsg, model, startedAt, fmt.Sprintf("stderr pipe error: %v", err), nil)
-		return
-	}
-
-	job, jobErr := pty.NewJobObject()
-	if jobErr == nil {
-		ar.job = job
-		defer job.Close()
-	}
-
-	if err := cmd.Start(); err != nil {
-		r.finishWithError(sess, assistantMsg, model, startedAt, fmt.Sprintf("Failed to launch %s: %v", spec.Executable, err), nil)
-		return
-	}
-
-	pid := cmd.Process.Pid
-	if job != nil {
-		_ = job.AssignPID(pid)
-	}
-	r.setSessionStatus(sess.ID, "running", &pid)
 
 	var logFile *os.File
 	if sess.LogPath != "" {
@@ -1031,200 +1169,304 @@ func (r *Runner) executeTurn(
 		})
 	}
 
-	var wg sync.WaitGroup
-	wg.Add(2)
+	recordUsage := func(u Usage, isCumulative bool) {
+		mu.Lock()
+		if !isCumulative {
+			if lastCallUsage == nil {
+				uCopy := u
+				lastCallUsage = &uCopy
+			} else {
+				if u.ContextWindow > lastCallUsage.ContextWindow {
+					lastCallUsage.ContextWindow = u.ContextWindow
+				}
+				if u.InputTokens > 0 || u.CacheReadTokens > 0 || u.CacheCreationTokens > 0 {
+					lastCallUsage.InputTokens = u.InputTokens
+					lastCallUsage.CacheReadTokens = u.CacheReadTokens
+					lastCallUsage.CacheCreationTokens = u.CacheCreationTokens
+				}
+				if u.OutputTokens > 0 {
+					lastCallUsage.OutputTokens = u.OutputTokens
+				}
+			}
+			uCopy := *lastCallUsage
+			lastUsage = &uCopy
+		} else {
+			if lastCallUsage != nil {
+				if u.ContextWindow > lastCallUsage.ContextWindow {
+					lastCallUsage.ContextWindow = u.ContextWindow
+				}
+				uCopy := *lastCallUsage
+				lastUsage = &uCopy
+			} else {
+				uCopy := u
+				lastUsage = &uCopy
+			}
+		}
+		snapshot := *lastUsage
+		mu.Unlock()
 
-	// Read stdout line by line
-	go func() {
-		defer wg.Done()
-		parser := NewStreamParserWithTodos(spec.Kind, initialTodos)
-		reader := bufio.NewReaderSize(stdoutPipe, 64*1024)
-		for {
-			line, readErr := reader.ReadString('\n')
-			if len(line) > 0 {
-				if logFile != nil {
-					_, _ = logFile.WriteString(line)
-				}
-				cleanLine := strings.TrimRight(line, "\r\n")
-				parsed := parser.ParseLine(cleanLine)
+		if fp := snapshot.ContextFootprint(); fp > 0 {
+			_ = r.store.UpdateSessionContextTokens(context.Background(), sess.ID, fp)
+			r.emit("session.usage", map[string]any{
+				"sessionId":     sess.ID,
+				"contextTokens": fp,
+				"contextWindow": snapshot.ContextWindow,
+				"usage":         snapshot,
+			})
+		}
+	}
 
-				if parsed.CLISessionID != "" {
-					mu.Lock()
-					cliSessID = parsed.CLISessionID
-					mu.Unlock()
-				}
-				if parsed.UsageNote != "" {
-					mu.Lock()
-					usageNote = parsed.UsageNote
-					mu.Unlock()
-				}
-				if parsed.Usage != nil {
-					mu.Lock()
-					if !parsed.UsageIsCumulative {
-						// Per-call assistant message.usage reflects the real active context window footprint.
-						if lastCallUsage == nil {
-							uCopy := *parsed.Usage
-							lastCallUsage = &uCopy
-						} else {
-							if parsed.Usage.ContextWindow > lastCallUsage.ContextWindow {
-								lastCallUsage.ContextWindow = parsed.Usage.ContextWindow
-							}
-							if parsed.Usage.InputTokens > 0 || parsed.Usage.CacheReadTokens > 0 || parsed.Usage.CacheCreationTokens > 0 {
-								lastCallUsage.InputTokens = parsed.Usage.InputTokens
-								lastCallUsage.CacheReadTokens = parsed.Usage.CacheReadTokens
-								lastCallUsage.CacheCreationTokens = parsed.Usage.CacheCreationTokens
-							}
-							if parsed.Usage.OutputTokens > 0 {
-								lastCallUsage.OutputTokens = parsed.Usage.OutputTokens
-							}
-						}
-						uCopy := *lastCallUsage
-						lastUsage = &uCopy
-					} else {
-						// Turn-level result/modelUsage is cumulative across multi-step tool loops.
-						// Preserve contextWindow, and only adopt its token counts if no per-call usage was seen.
-						if lastCallUsage != nil {
-							if parsed.Usage.ContextWindow > lastCallUsage.ContextWindow {
-								lastCallUsage.ContextWindow = parsed.Usage.ContextWindow
-							}
-							uCopy := *lastCallUsage
-							lastUsage = &uCopy
-						} else {
-							uCopy := *parsed.Usage
-							lastUsage = &uCopy
-						}
-					}
-					snapshot := *lastUsage
-					mu.Unlock()
+	updateTodos := func(todos []TodoItem) {
+		todosBytes, _ := json.Marshal(todos)
+		todosJSON := string(todosBytes)
+		if todosJSON == "" || todosJSON == "null" {
+			todosJSON = "[]"
+		}
+		todosPayload := todos
+		if todosPayload == nil {
+			todosPayload = []TodoItem{}
+		}
+		_ = r.store.UpdateSessionTodos(context.Background(), sess.ID, todosJSON)
+		r.emit("session.todos", map[string]any{
+			"sessionId": sess.ID,
+			"todos":     todosPayload,
+			"todosJson": todosJSON,
+		})
+	}
 
-					if fp := snapshot.ContextFootprint(); fp > 0 {
-						_ = r.store.UpdateSessionContextTokens(context.Background(), sess.ID, fp)
-						r.emit("session.usage", map[string]any{
-							"sessionId":     sess.ID,
-							"contextTokens": fp,
-							"contextWindow": snapshot.ContextWindow,
-							"usage":         snapshot,
-						})
+	var (
+		waitErr    error
+		handledACP bool
+	)
+
+	// Fast path: resident `traecli acp serve` eliminates cold-start latency (~2.5s/turn) and streams token-by-token.
+	if prepared.ACPSpec != nil && r.acpPool != nil {
+		acpPerm := prepared.TurnPermission
+		if acpPerm == "" {
+			acpPerm = permMode
+		}
+		acpOut := r.acpPool.RunTurn(
+			ctx,
+			sess.ID,
+			*prepared.ACPSpec,
+			sess.CLISession,
+			acpPerm,
+			prepared.AppendSystemPrompt,
+			prepared.CLIPrompt,
+			acpTurnCallbacks{
+				OnLogLine: func(line string) {
+					if logFile != nil {
+						_, _ = logFile.WriteString("[acp] " + line)
 					}
-				}
-				if parsed.PermissionDenied {
+				},
+				OnTextDelta: func(delta string) {
 					mu.Lock()
-					permissionDenied = true
-					mu.Unlock()
-				}
-				if len(parsed.Actions) > 0 {
-					mu.Lock()
-					streamActions = append(streamActions, parsed.Actions...)
-					mu.Unlock()
-				}
-				if parsed.TodosUpdated {
-					todosBytes, _ := json.Marshal(parsed.Todos)
-					todosJSON := string(todosBytes)
-					if todosJSON == "" || todosJSON == "null" {
-						todosJSON = "[]"
-					}
-					todosPayload := parsed.Todos
-					if todosPayload == nil {
-						todosPayload = []TodoItem{}
-					}
-					_ = r.store.UpdateSessionTodos(context.Background(), sess.ID, todosJSON)
-					r.emit("session.todos", map[string]any{
-						"sessionId": sess.ID,
-						"todos":     todosPayload,
-						"todosJson": todosJSON,
-					})
-				}
-				if len(parsed.StepsUpsert) > 0 {
-					for _, st := range parsed.StepsUpsert {
-						upsertStep(st)
-					}
-				} else if parsed.StepUpsert != nil {
-					upsertStep(*parsed.StepUpsert)
-				}
-				if parsed.Progress != nil {
-					mu.Lock()
-					stepUpdated := ApplyToolProgress(steps, *parsed.Progress)
-					var snapshot []Step
-					if stepUpdated {
-						snapshot = append([]Step(nil), steps...)
-					}
-					mu.Unlock()
-					if stepUpdated {
-						r.emit("chat.step", map[string]any{
-							"sessionId": sess.ID,
-							"messageId": assistantMsg.ID,
-							"steps":     snapshot,
-						})
-					}
-					syncLiveState(parsed.Progress, false)
-					r.emit("chat.progress", map[string]any{
-						"sessionId":       sess.ID,
-						"messageId":       assistantMsg.ID,
-						"toolUseId":       parsed.Progress.ToolUseID,
-						"parentToolUseId": parsed.Progress.ParentToolUseID,
-						"toolName":        parsed.Progress.ToolName,
-						"elapsedSeconds":  parsed.Progress.ElapsedSeconds,
-						"heartbeat":       parsed.Progress.Heartbeat,
-					})
-				}
-				if parsed.TextDelta != "" {
-					mu.Lock()
-					contentBuf.WriteString(parsed.TextDelta)
+					contentBuf.WriteString(delta)
 					mu.Unlock()
 					syncLiveState(nil, false)
 					r.emit("chat.delta", map[string]any{
 						"sessionId": sess.ID,
 						"messageId": assistantMsg.ID,
-						"delta":     parsed.TextDelta,
+						"delta":     delta,
 					})
-				}
-				if parsed.ReplaceText != "" {
+				},
+				OnStepUpsert: upsertStep,
+				OnTodosUpdate: updateTodos,
+				OnUsage: recordUsage,
+				OnPermissionDenied: func() {
 					mu.Lock()
-					if strings.TrimSpace(contentBuf.String()) == "" {
-						contentBuf.WriteString(parsed.ReplaceText)
+					permissionDenied = true
+					mu.Unlock()
+				},
+				OnCLISessionID: func(sid string) {
+					mu.Lock()
+					cliSessID = sid
+					mu.Unlock()
+				},
+			},
+		)
+		if acpOut.UsedACP {
+			handledACP = true
+			if acpOut.CLISession != "" {
+				mu.Lock()
+				cliSessID = acpOut.CLISession
+				mu.Unlock()
+			}
+			waitErr = acpOut.Err
+		} else if acpOut.Err != nil && logFile != nil {
+			_, _ = logFile.WriteString(fmt.Sprintf("[acp-fallback] %v\n", acpOut.Err))
+		}
+	}
+
+	if !handledACP {
+		cmd := exec.CommandContext(ctx, spec.Executable, spec.Args...)
+		cmd.Dir = spec.Cwd
+		cmd.Env = spec.Env
+		configureCmdSysProcAttr(cmd)
+
+		stdoutPipe, err := cmd.StdoutPipe()
+		if err != nil {
+			r.finishWithError(sess, assistantMsg, model, startedAt, fmt.Sprintf("stdout pipe error: %v", err), nil)
+			return
+		}
+		stderrPipe, err := cmd.StderrPipe()
+		if err != nil {
+			r.finishWithError(sess, assistantMsg, model, startedAt, fmt.Sprintf("stderr pipe error: %v", err), nil)
+			return
+		}
+
+		job, jobErr := pty.NewJobObject()
+		if jobErr == nil {
+			ar.job = job
+			defer job.Close()
+		}
+
+		if err := cmd.Start(); err != nil {
+			r.finishWithError(sess, assistantMsg, model, startedAt, fmt.Sprintf("Failed to launch %s: %v", spec.Executable, err), nil)
+			return
+		}
+
+		pid := cmd.Process.Pid
+		if job != nil {
+			_ = job.AssignPID(pid)
+		}
+		r.setSessionStatus(sess.ID, "running", &pid)
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+
+		// Read stdout line by line
+		go func() {
+			defer wg.Done()
+			parser := NewStreamParserWithTodos(spec.Kind, initialTodos)
+			reader := bufio.NewReaderSize(stdoutPipe, 64*1024)
+			for {
+				line, readErr := reader.ReadString('\n')
+				if len(line) > 0 {
+					if logFile != nil {
+						_, _ = logFile.WriteString(line)
+					}
+					cleanLine := strings.TrimRight(line, "\r\n")
+					parsed := parser.ParseLine(cleanLine)
+
+					if parsed.CLISessionID != "" {
+						mu.Lock()
+						cliSessID = parsed.CLISessionID
+						mu.Unlock()
+					}
+					if parsed.UsageNote != "" {
+						mu.Lock()
+						usageNote = parsed.UsageNote
+						mu.Unlock()
+					}
+					if parsed.Usage != nil {
+						recordUsage(*parsed.Usage, parsed.UsageIsCumulative)
+					}
+					if parsed.PermissionDenied {
+						mu.Lock()
+						permissionDenied = true
+						mu.Unlock()
+					}
+					if len(parsed.Actions) > 0 {
+						mu.Lock()
+						streamActions = append(streamActions, parsed.Actions...)
+						mu.Unlock()
+					}
+					if parsed.TodosUpdated {
+						updateTodos(parsed.Todos)
+					}
+					if len(parsed.StepsUpsert) > 0 {
+						for _, st := range parsed.StepsUpsert {
+							upsertStep(st)
+						}
+					} else if parsed.StepUpsert != nil {
+						upsertStep(*parsed.StepUpsert)
+					}
+					if parsed.Progress != nil {
+						mu.Lock()
+						stepUpdated := ApplyToolProgress(steps, *parsed.Progress)
+						var snapshot []Step
+						if stepUpdated {
+							snapshot = append([]Step(nil), steps...)
+						}
+						mu.Unlock()
+						if stepUpdated {
+							r.emit("chat.step", map[string]any{
+								"sessionId": sess.ID,
+								"messageId": assistantMsg.ID,
+								"steps":     snapshot,
+							})
+						}
+						syncLiveState(parsed.Progress, false)
+						r.emit("chat.progress", map[string]any{
+							"sessionId":       sess.ID,
+							"messageId":       assistantMsg.ID,
+							"toolUseId":       parsed.Progress.ToolUseID,
+							"parentToolUseId": parsed.Progress.ParentToolUseID,
+							"toolName":        parsed.Progress.ToolName,
+							"elapsedSeconds":  parsed.Progress.ElapsedSeconds,
+							"heartbeat":       parsed.Progress.Heartbeat,
+						})
+					}
+					if parsed.TextDelta != "" {
+						mu.Lock()
+						contentBuf.WriteString(parsed.TextDelta)
 						mu.Unlock()
 						syncLiveState(nil, false)
 						r.emit("chat.delta", map[string]any{
 							"sessionId": sess.ID,
 							"messageId": assistantMsg.ID,
-							"delta":     parsed.ReplaceText,
+							"delta":     parsed.TextDelta,
 						})
-					} else {
-						mu.Unlock()
+					}
+					if parsed.ReplaceText != "" {
+						mu.Lock()
+						if strings.TrimSpace(contentBuf.String()) == "" {
+							contentBuf.WriteString(parsed.ReplaceText)
+							mu.Unlock()
+							syncLiveState(nil, false)
+							r.emit("chat.delta", map[string]any{
+								"sessionId": sess.ID,
+								"messageId": assistantMsg.ID,
+								"delta":     parsed.ReplaceText,
+							})
+						} else {
+							mu.Unlock()
+						}
 					}
 				}
-			}
-			if readErr != nil {
-				if !errors.Is(readErr, io.EOF) {
-					mu.Lock()
-					stderrBuf.WriteString(readErr.Error() + "\n")
-					mu.Unlock()
+				if readErr != nil {
+					if !errors.Is(readErr, io.EOF) {
+						mu.Lock()
+						stderrBuf.WriteString(readErr.Error() + "\n")
+						mu.Unlock()
+					}
+					return
 				}
-				return
 			}
-		}
-	}()
+		}()
 
-	// Read stderr
-	go func() {
-		defer wg.Done()
-		scanner := bufio.NewScanner(stderrPipe)
-		scanner.Buffer(make([]byte, 0, 16*1024), 512*1024)
-		for scanner.Scan() {
-			line := scanner.Text()
-			if logFile != nil {
-				_, _ = logFile.WriteString("[stderr] " + line + "\n")
+		// Read stderr
+		go func() {
+			defer wg.Done()
+			scanner := bufio.NewScanner(stderrPipe)
+			scanner.Buffer(make([]byte, 0, 16*1024), 512*1024)
+			for scanner.Scan() {
+				line := scanner.Text()
+				if logFile != nil {
+					_, _ = logFile.WriteString("[stderr] " + line + "\n")
+				}
+				mu.Lock()
+				if stderrBuf.Len() < 32*1024 {
+					stderrBuf.WriteString(line + "\n")
+				}
+				mu.Unlock()
 			}
-			mu.Lock()
-			if stderrBuf.Len() < 32*1024 {
-				stderrBuf.WriteString(line + "\n")
-			}
-			mu.Unlock()
-		}
-	}()
+		}()
 
-	wg.Wait()
-	waitErr := cmd.Wait()
+		wg.Wait()
+		waitErr = cmd.Wait()
+	}
 	durationMs := time.Since(startedAt).Milliseconds()
 
 	mu.Lock()
@@ -1383,7 +1625,15 @@ func (r *Runner) executeTurn(
 		})
 	}
 
-	// Determine whether this turn needs user attention (permission approval, structured choice, question, or error).
+	// Determine whether this turn needs blocking user attention (permission approval, blocking choice, question, or error).
+	// Non-blocking next-step suggestions keep the session idle and never spam unread badges.
+	hasBlockingAction := false
+	for _, a := range finalActions {
+		if !a.NonBlocking {
+			hasBlockingAction = true
+			break
+		}
+	}
 	notifKind := ""
 	nextStatus := "idle"
 	if spec.Kind != "shell" && ctx.Err() == nil {
@@ -1392,10 +1642,10 @@ func (r *Runner) executeTurn(
 			nextStatus = "waiting"
 		} else if waitErr != nil {
 			notifKind = "error"
-		} else if len(finalActions) > 0 {
+		} else if hasBlockingAction {
 			notifKind = "question"
 			nextStatus = "waiting"
-		} else if DetectQuestionPrompt(finalContent) {
+		} else if len(finalActions) == 0 && DetectQuestionPrompt(finalContent) {
 			notifKind = "question"
 			nextStatus = "waiting"
 		}
@@ -1883,7 +2133,7 @@ func (r *Runner) startLeadWakeupTurn(item wakeupItem) (*activeRun, error) {
 	r.emit("chat.message", sysMsg)
 	r.emit("chat.message", assistantMsg)
 
-	go r.executeTurn(runCtx, ar, parentSess, prepared.Spec, assistantMsg, prepared.Model, prepared.Permission, len(prepared.CLIPrompt))
+	go r.executeTurn(runCtx, ar, parentSess, prepared, assistantMsg, prepared.Model, prepared.Permission, len(prepared.CLIPrompt))
 	return ar, nil
 }
 
@@ -1945,6 +2195,15 @@ func (r *Runner) Stop(sessionID string) {
 	}
 }
 
+// ResetSession stops any active turn AND evicts any resident ACP worker for sessionID
+// (used on message recall, context compact, adapter switch, and session deletion).
+func (r *Runner) ResetSession(sessionID string) {
+	r.Stop(sessionID)
+	if r.acpPool != nil {
+		r.acpPool.Evict(sessionID)
+	}
+}
+
 // StopAll stops every active Chat turn and clears pending wakeups without permanently
 // closing the runner (safe for in-process dataDir relocation).
 func (r *Runner) StopAll() {
@@ -1972,6 +2231,9 @@ func (r *Runner) StopAll() {
 		}(ar)
 	}
 	wg.Wait()
+	if r.acpPool != nil {
+		r.acpPool.EvictAll()
+	}
 }
 
 // CloseAll stops every active Chat turn and terminates all child Job Objects.
@@ -1983,4 +2245,7 @@ func (r *Runner) CloseAll() {
 	}
 	r.mu.Unlock()
 	r.StopAll()
+	if r.acpPool != nil {
+		r.acpPool.CloseAll()
+	}
 }

@@ -22,11 +22,21 @@ type Info struct {
 	Version   string `json:"version,omitempty"`
 }
 
-// RepoInfo holds validated metadata about a local Git repository.
+// RepoInfo holds validated metadata about a local project directory (Git repo or plain folder).
 type RepoInfo struct {
 	Name          string
 	RootPath      string
 	DefaultBranch string
+	IsGit         bool
+}
+
+// HasGitDir reports whether dir directly contains a .git directory or file (worktree/submodule).
+func HasGitDir(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(dir, ".git"))
+	return err == nil
 }
 
 // FileChange represents one changed or untracked file in a worktree.
@@ -204,6 +214,47 @@ func (m *Manager) Check(ctx context.Context) Info {
 	}
 }
 
+// InspectProjectDir validates any existing local directory. If it belongs to a Git repository,
+// its Git root and default branch are detected; otherwise it is returned cleanly as a non-Git project.
+func (m *Manager) InspectProjectDir(ctx context.Context, rootPath string) (RepoInfo, error) {
+	clean := strings.TrimSpace(rootPath)
+	if clean == "" {
+		return RepoInfo{}, errors.New("project path is required")
+	}
+	abs, err := filepath.Abs(clean)
+	if err != nil {
+		return RepoInfo{}, fmt.Errorf("invalid path: %w", err)
+	}
+	st, err := os.Stat(abs)
+	if err != nil || !st.IsDir() {
+		return RepoInfo{}, fmt.Errorf("directory does not exist: %s", abs)
+	}
+
+	topOut, _, err := m.run(ctx, abs, "rev-parse", "--show-toplevel")
+	if err == nil && strings.TrimSpace(topOut) != "" {
+		repoRoot := filepath.Clean(strings.TrimSpace(topOut))
+		defaultBranch := m.detectDefaultBranch(ctx, repoRoot)
+		return RepoInfo{
+			Name:          filepath.Base(repoRoot),
+			RootPath:      repoRoot,
+			DefaultBranch: defaultBranch,
+			IsGit:         true,
+		}, nil
+	}
+
+	absClean := filepath.Clean(abs)
+	name := filepath.Base(absClean)
+	if name == "" || name == "." || name == string(filepath.Separator) {
+		name = absClean
+	}
+	return RepoInfo{
+		Name:          name,
+		RootPath:      absClean,
+		DefaultBranch: "",
+		IsGit:         false,
+	}, nil
+}
+
 // ValidateRepo verifies that rootPath is inside a Git repository and detects its root & default branch.
 func (m *Manager) ValidateRepo(ctx context.Context, rootPath string) (RepoInfo, error) {
 	clean := strings.TrimSpace(rootPath)
@@ -230,6 +281,7 @@ func (m *Manager) ValidateRepo(ctx context.Context, rootPath string) (RepoInfo, 
 		Name:          filepath.Base(repoRoot),
 		RootPath:      repoRoot,
 		DefaultBranch: defaultBranch,
+		IsGit:         true,
 	}, nil
 }
 

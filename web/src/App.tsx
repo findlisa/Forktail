@@ -5,6 +5,8 @@ import {
   ArrowUpRight,
   Bot,
   FileDiff,
+  Folder,
+  FolderGit2,
   GitBranch,
   ListChecks,
   Moon,
@@ -94,6 +96,7 @@ export const App: React.FC = () => {
   const [previewFileRepoId, setPreviewFileRepoId] = useState<string | null>(null);
   const [previewFileWorktreeId, setPreviewFileWorktreeId] = useState<string | null>(null);
   const [compactingSessionId, setCompactingSessionId] = useState<string | null>(null);
+  const [recallingMsgId, setRecallingMsgId] = useState<string | null>(null);
   const [leadMemoryRepoId, setLeadMemoryRepoId] = useState<string | null>(null);
   const [activeWorktreeId, setActiveWorktreeId] = useState<string | null>(null);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
@@ -563,6 +566,28 @@ export const App: React.FC = () => {
                   : [...list, finalMsg],
               };
             });
+          }
+          break;
+        case 'chat.recalled':
+          if (p?.sessionId) {
+            setStreamingMsgBySession((prev) => {
+              if (!prev[p.sessionId]) return prev;
+              const next = { ...prev };
+              delete next[p.sessionId];
+              return next;
+            });
+            setLiveProgressBySession((prev) => {
+              if (!prev[p.sessionId]) return prev;
+              const next = { ...prev };
+              delete next[p.sessionId];
+              return next;
+            });
+            if (Array.isArray(p.messages)) {
+              setMessagesBySession((prev) => ({ ...prev, [p.sessionId]: p.messages }));
+            }
+            setNotifications((prev) =>
+              prev.map((n) => (n.sessionId === p.sessionId && !n.read ? { ...n, read: true } : n)),
+            );
           }
           break;
         case 'worker.completed': {
@@ -1404,6 +1429,91 @@ export const App: React.FC = () => {
     }
   };
 
+  const executeRecallMessage = async (sess: Session, msg: ChatMessage) => {
+    if (recallingMsgId) return;
+    setRecallingMsgId(msg.id);
+    try {
+      const res = await api.recallMessage(sess.id, msg.id);
+      setStreamingMsgBySession((prev) => {
+        if (!prev[sess.id]) return prev;
+        const next = { ...prev };
+        delete next[sess.id];
+        return next;
+      });
+      setLiveProgressBySession((prev) => {
+        if (!prev[sess.id]) return prev;
+        const next = { ...prev };
+        delete next[sess.id];
+        return next;
+      });
+      setMessagesBySession((prev) => ({ ...prev, [sess.id]: res.messages || [] }));
+      if (res.session) {
+        setSessions((prev) => prev.map((s) => (s.id === sess.id ? res.session : s)));
+      }
+      setNotifications((prev) =>
+        prev.map((n) => (n.sessionId === sess.id && !n.read ? { ...n, read: true } : n)),
+      );
+
+      // Restore recalled content & attachments into composer if still viewing this session
+      if (activeSessionIdRef.current === sess.id && res.recalled) {
+        if (res.recalled.content) {
+          setPrompt(res.recalled.content);
+        }
+        if (res.recalled.attachmentsJson && res.recalled.attachmentsJson !== '[]') {
+          try {
+            const parsedAtts = JSON.parse(res.recalled.attachmentsJson);
+            if (Array.isArray(parsedAtts) && parsedAtts.length > 0) {
+              setAttachmentsBySession((prev) => ({ ...prev, [sess.id]: parsedAtts }));
+            }
+          } catch {
+            // ignore malformed attachment JSON
+          }
+        }
+        window.setTimeout(() => {
+          const el = textareaRef.current;
+          if (!el) return;
+          el.focus();
+          const sel = window.getSelection();
+          if (sel) {
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            range.collapse(false);
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+        }, 25);
+      }
+
+      showToast(
+        res.deletedCount > 2
+          ? `已撤回本轮及后续对话（共 ${res.deletedCount} 条），内容已放回输入框`
+          : '已撤回本轮对话，内容已放回输入框',
+      );
+    } catch (err: any) {
+      showToast(`撤回失败: ${err.message}`);
+    } finally {
+      setRecallingMsgId(null);
+    }
+  };
+
+  const handleRecallMessage = (sess: Session, msg: ChatMessage, laterTurnsCount: number) => {
+    if (recallingMsgId) return;
+    if (laterTurnsCount === 0) {
+      void executeRecallMessage(sess, msg);
+      return;
+    }
+    setConfirmDialog({
+      title: `撤回本轮及后续 ${laterTurnsCount} 轮对话？`,
+      description: '将删除这条提问及其后的全部对话记录，并把原内容放回输入框以便修改重发。已写入本地磁盘的代码文件不会被自动回滚。',
+      confirmLabel: '确认撤回',
+      tone: 'warning',
+      onConfirm: async () => {
+        setConfirmDialog(null);
+        await executeRecallMessage(sess, msg);
+      },
+    });
+  };
+
   const handleSendPrompt = async () => {
     const text = prompt.trim();
     const pendingAttachments = activeSession ? attachmentsBySession[activeSession.id] || [] : [];
@@ -1633,7 +1743,6 @@ export const App: React.FC = () => {
                 >
                   <PanelLeftOpen size={15} strokeWidth={1.8} />
                 </button>
-                <CoveLogo size={22} variant="app" />
                 <span className="h-3.5 w-px mx-0.5 shrink-0" style={{ background: 'var(--border)' }} />
               </>
             )}
@@ -1645,10 +1754,14 @@ export const App: React.FC = () => {
             ) : activeRepo && activeWorktree ? (
               <div className="flex items-center gap-2 min-w-0 text-[13px]">
                 <span
-                  className="w-4 h-4 rounded-[4px] flex items-center justify-center text-[9.5px] font-bold text-white shrink-0"
-                  style={{ background: activeRepo.color || 'var(--accent)' }}
+                  className="w-4 h-4 inline-flex items-center justify-center shrink-0"
+                  style={{ color: 'var(--text-muted)' }}
                 >
-                  {(activeRepo.name.trim()[0] || 'P').toUpperCase()}
+                  {(activeRepo.isGit ?? !!activeRepo.defaultBranch) ? (
+                    <FolderGit2 size={14} strokeWidth={1.85} />
+                  ) : (
+                    <Folder size={14} strokeWidth={1.85} />
+                  )}
                 </span>
                 <span className="font-medium truncate max-w-[140px]" style={{ color: 'var(--text-secondary)' }}>
                   {activeRepo.name}
@@ -1715,7 +1828,7 @@ export const App: React.FC = () => {
 
           {/* Right Controls: Contextual Diff | Search ⌘K | Notifications | Theme (+ Settings only when sidebar collapsed) */}
           <div className="flex items-center gap-1.5 shrink-0">
-            {!newTaskOpen && activeWorktree && (
+            {!newTaskOpen && activeWorktree && (activeRepo?.isGit ?? !!activeRepo?.defaultBranch) && (
               <button
                 type="button"
                 onClick={() => openDiffModal()}
@@ -1919,6 +2032,8 @@ export const App: React.FC = () => {
                       userAvatar={userAvatar}
                       workerAvatar={workerAvatar}
                       onActionClick={handleActionClick}
+                      onRecallMessage={handleRecallMessage}
+                      recallingMessageId={recallingMsgId}
                       onOpenFile={(relPath, sourceWtId) => {
                         setPreviewFileRepoId(null);
                         setPreviewFileWorktreeId(sourceWtId || null);
@@ -1985,7 +2100,7 @@ export const App: React.FC = () => {
                             </button>
                           )}
 
-                          {diffFiles.length > 0 && (
+                          {diffFiles.length > 0 && (activeRepo?.isGit ?? !!activeRepo?.defaultBranch) && (
                             <button
                               type="button"
                               onClick={() => openDiffModal()}
@@ -2081,6 +2196,58 @@ export const App: React.FC = () => {
             </>
           )}
         </main>
+
+        {/* Non-blocking Top-Center Frosted Toast Pill (Never overlaps Composer or Sidebar) */}
+        {toast && (() => {
+          const isErr = /失败|错误|无法|异常|不存在/.test(toast.message);
+          const isWarn = !isErr && /取消|提醒|注意|非 Git|未配置/.test(toast.message);
+          const dotColor = isErr
+            ? 'var(--status-err)'
+            : isWarn
+              ? 'var(--status-warn-dot)'
+              : 'var(--status-ok-dot)';
+          return (
+            <div
+              role="status"
+              aria-live="polite"
+              className="cove-pop absolute top-[56px] left-1/2 -translate-x-1/2 z-40 pl-3 pr-2 py-1.5 rounded-full text-[12px] font-medium flex items-center gap-2.5 max-w-[min(460px,calc(100%-32px))] backdrop-blur-md"
+              style={{
+                background: 'var(--bg-elevated)',
+                boxShadow: 'var(--shadow-popover)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              <span
+                className="w-[7px] h-[7px] rounded-full shrink-0"
+                style={{ background: dotColor }}
+              />
+              <span className="truncate">{toast.message}</span>
+              {toast.actionLabel && toast.onAction && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const fn = toast.onAction;
+                    setToast(null);
+                    fn?.();
+                  }}
+                  className="px-2 py-0.5 rounded-full text-[11.5px] font-medium cursor-pointer shrink-0 transition-opacity hover:opacity-85"
+                  style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                >
+                  {toast.actionLabel}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setToast(null)}
+                className="w-5 h-5 rounded-full inline-flex items-center justify-center cursor-pointer shrink-0 hover:bg-[var(--bg-hover)]"
+                style={{ color: 'var(--text-muted)' }}
+                title="关闭提示"
+              >
+                <X size={11.5} />
+              </button>
+            </div>
+          );
+        })()}
       </div>
 
       {/* Spacious IDE-Style Git Diff Review Modal */}
@@ -2219,34 +2386,6 @@ export const App: React.FC = () => {
       )}
 
       <ConfirmModal dialog={confirmDialog} onClose={() => setConfirmDialog(null)} />
-
-      {/* Crisp Ink Toast */}
-      {toast && (
-        <div
-          className="cove-pop fixed bottom-5 right-5 z-50 px-3.5 py-2 rounded-xl text-[12.5px] font-medium flex items-center gap-3 max-w-[380px]"
-          style={{
-            background: 'var(--ink-bg)',
-            boxShadow: 'var(--shadow-popover)',
-            color: 'var(--ink-fg)',
-          }}
-        >
-          <span className="truncate">{toast.message}</span>
-          {toast.actionLabel && toast.onAction && (
-            <button
-              type="button"
-              onClick={() => {
-                const fn = toast.onAction;
-                setToast(null);
-                fn?.();
-              }}
-              className="px-2.5 py-1 rounded-md text-[11.5px] font-semibold cursor-pointer shrink-0 hover:opacity-90"
-              style={{ background: 'var(--accent)', color: '#ffffff' }}
-            >
-              {toast.actionLabel}
-            </button>
-          )}
-        </div>
-      )}
     </div>
   );
 };

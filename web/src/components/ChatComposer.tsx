@@ -14,6 +14,7 @@ import {
   Shield,
   ShieldAlert,
   ShieldCheck,
+  Slash,
   Square,
   X,
 } from 'lucide-react';
@@ -40,6 +41,14 @@ import {
   DEFAULT_CONTEXT_WINDOW,
   ModelPickerPopover,
 } from './ModelPickerPopover';
+import {
+  detectSlashAtCursor,
+  filterSlashCommands,
+  parseLeadingSlashCommand,
+  type SlashCommandDef,
+  type SlashToken,
+} from './slashCommands';
+import { ActiveSlashPill, SlashCommandPopover } from './SlashCommandPopover';
 
 interface ChatComposerProps {
   session: Session;
@@ -320,17 +329,28 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   const [dragOver, setDragOver] = useState(false);
   const [capturing, setCapturing] = useState(false);
 
-  // @ File mention autocomplete state
+  // @ File mention & / Slash command autocomplete state
   const [mention, setMention] = useState<MentionToken | null>(null);
   const [mentionFiles, setMentionFiles] = useState<WorkspaceFileEntry[]>([]);
   const [mentionLoading, setMentionLoading] = useState(false);
   const [mentionCategory, setMentionCategory] = useState<MentionCategory>('all');
   const [mentionIdx, setMentionIdx] = useState(0);
+  const [slashToken, setSlashToken] = useState<SlashToken | null>(null);
+  const [slashIdx, setSlashIdx] = useState(0);
 
   const filteredMentionFiles = useMemo(
     () => filterMentionFiles(mentionFiles, mentionCategory),
     [mentionFiles, mentionCategory],
   );
+  const filteredSlashCommands = useMemo(
+    () => (slashToken ? filterSlashCommands(slashToken.query) : []),
+    [slashToken],
+  );
+  const activeSlashCmd = useMemo(() => {
+    if (slashToken) return null;
+    const parsed = parseLeadingSlashCommand(prompt);
+    return parsed ? parsed : null;
+  }, [prompt, slashToken]);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const plusRef = useRef<HTMLDivElement>(null);
@@ -524,6 +544,49 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
     },
     [mention, onAddFileRef, prompt, applyPromptWithCaret],
   );
+
+  const selectSlashCommand = useCallback(
+    (cmd: SlashCommandDef) => {
+      const el = textareaRef.current;
+      const curText = el ? serializeEditor(el) : prompt;
+      const start = slashToken ? slashToken.start : 0;
+      const end = slashToken ? slashToken.end : 0;
+      const before = curText.slice(0, start);
+      const after = curText.slice(end).replace(/^[ \t]+/, '');
+      const inserted = `/${cmd.id} `;
+      const nextText = before + inserted + after;
+      applyPromptWithCaret(nextText, before.length + inserted.length);
+      setSlashToken(null);
+      setSlashIdx(0);
+    },
+    [slashToken, prompt, textareaRef, applyPromptWithCaret],
+  );
+
+  const handleClearActiveSlash = useCallback(() => {
+    if (!activeSlashCmd) return;
+    const nextText = activeSlashCmd.body;
+    applyPromptWithCaret(nextText, 0);
+  }, [activeSlashCmd, applyPromptWithCaret]);
+
+  const handleTriggerSlashMenu = () => {
+    setPlusOpen(false);
+    const el = textareaRef.current;
+    const curText = el ? serializeEditor(el) : prompt;
+    const trimmed = curText.trimStart();
+    if (trimmed.startsWith('/')) {
+      const end = trimmed.search(/\s/);
+      const tokenEnd = end < 0 ? curText.length : curText.length - trimmed.length + end;
+      el?.focus();
+      setSlashToken(detectSlashAtCursor(curText, tokenEnd) || { start: 0, end: 1, query: '' });
+      setSlashIdx(0);
+      return;
+    }
+    const nextText = trimmed ? `/ ${trimmed}` : '/';
+    applyPromptWithCaret(nextText, 1);
+    setSlashToken({ start: 0, end: 1, query: '' });
+    setSlashIdx(0);
+    setMention(null);
+  };
 
   // Compute live context footprint, breakdown, and effective context window
   const usageStats = useMemo(() => {
@@ -759,6 +822,16 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
           }
         }}
       />
+
+      {/* Floating / Slash Command Popover (/goal, /plan, /grill-me) */}
+      {slashToken && filteredSlashCommands.length > 0 && !mention && (
+        <SlashCommandPopover
+          commands={filteredSlashCommands}
+          activeIdx={Math.min(slashIdx, filteredSlashCommands.length - 1)}
+          onHover={setSlashIdx}
+          onSelect={selectSlashCommand}
+        />
+      )}
 
       {/* Floating @ Workspace File Autocomplete Popover */}
       {mention && (
@@ -1014,7 +1087,12 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
         </div>
       )}
 
-      {/* Middle: Rich contentEditable input supporting inline [图片 #N] chips + @file mentions */}
+      {/* Active Slash Command Mode Indicator */}
+      {activeSlashCmd && (
+        <ActiveSlashPill command={activeSlashCmd.command} onClear={handleClearActiveSlash} />
+      )}
+
+      {/* Middle: Rich contentEditable input supporting inline [图片 #N] chips + @file mentions + /slash commands */}
       <div
         ref={textareaRef}
         contentEditable
@@ -1023,8 +1101,8 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
         aria-multiline="true"
         data-placeholder={
           isLead
-            ? `向 ${leadDisplayName} 下达任务，输入 @ 引用项目文件，或 Ctrl+V 粘贴截图...`
-            : `输入指令、输入 @ 引用工作区文件，或 Ctrl+V 粘贴截图给 ${session.title}...`
+            ? `向 ${leadDisplayName} 下达任务，输入 / 选模式、@ 引用项目文件，或 Ctrl+V 粘贴截图...`
+            : `输入指令、/ 选模式（/goal /plan /grill-me）、@ 引用文件，或 Ctrl+V 粘贴截图...`
         }
         onCompositionStart={() => {
           isComposingRef.current = true;
@@ -1035,7 +1113,11 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
           const val = serializeEditor(el);
           lastDomPromptRef.current = val;
           onPromptChange(val);
-          setMention(detectMentionAtCursor(val, getEditorCaretOffset(el)));
+          const pos = getEditorCaretOffset(el);
+          setMention(detectMentionAtCursor(val, pos));
+          const st = detectSlashAtCursor(val, pos);
+          setSlashToken(st);
+          if (st) setSlashIdx(0);
         }}
         onInput={(e) => {
           if (isComposingRef.current) return;
@@ -1043,22 +1125,57 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
           const val = serializeEditor(el);
           lastDomPromptRef.current = val;
           onPromptChange(val);
-          setMention(detectMentionAtCursor(val, getEditorCaretOffset(el)));
+          const pos = getEditorCaretOffset(el);
+          setMention(detectMentionAtCursor(val, pos));
+          const st = detectSlashAtCursor(val, pos);
+          setSlashToken(st);
+          if (st) setSlashIdx(0);
         }}
         onClick={(e) => {
           const el = e.currentTarget;
           const val = serializeEditor(el);
-          setMention(detectMentionAtCursor(val, getEditorCaretOffset(el)));
+          const pos = getEditorCaretOffset(el);
+          setMention(detectMentionAtCursor(val, pos));
+          setSlashToken(detectSlashAtCursor(val, pos));
         }}
         onKeyUp={(e) => {
           if (isComposingRef.current) return;
           if (['ArrowUp', 'ArrowDown', 'Enter', 'Escape', 'Tab'].includes(e.key)) return;
           const el = e.currentTarget;
           const val = serializeEditor(el);
-          setMention(detectMentionAtCursor(val, getEditorCaretOffset(el)));
+          const pos = getEditorCaretOffset(el);
+          setMention(detectMentionAtCursor(val, pos));
+          setSlashToken(detectSlashAtCursor(val, pos));
         }}
         onPaste={handlePaste}
         onKeyDown={(e) => {
+          if (slashToken && filteredSlashCommands.length > 0 && !mention) {
+            if (e.key === 'ArrowDown') {
+              e.preventDefault();
+              setSlashIdx((i) => (i + 1) % filteredSlashCommands.length);
+              return;
+            }
+            if (e.key === 'ArrowUp') {
+              e.preventDefault();
+              setSlashIdx((i) => (i - 1 + filteredSlashCommands.length) % filteredSlashCommands.length);
+              return;
+            }
+            if ((e.key === 'Enter' || e.key === 'Tab') && !e.nativeEvent.isComposing && !isComposingRef.current) {
+              e.preventDefault();
+              selectSlashCommand(filteredSlashCommands[Math.min(slashIdx, filteredSlashCommands.length - 1)] || filteredSlashCommands[0]);
+              return;
+            }
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              setSlashToken(null);
+              return;
+            }
+          } else if (slashToken && e.key === 'Escape') {
+            e.preventDefault();
+            setSlashToken(null);
+            return;
+          }
+
           if (mention && filteredMentionFiles.length > 0) {
             if (e.key === 'ArrowDown') {
               e.preventDefault();
@@ -1180,6 +1297,21 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                     <div className="font-medium">引用工作区文件</div>
                     <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
                       输入 @ 快速搜索并引用
+                    </div>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleTriggerSlashMenu}
+                  className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 text-left text-[12.5px] hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                  style={{ color: 'var(--text-primary)' }}
+                >
+                  <Slash size={14.5} style={{ color: 'var(--accent)' }} />
+                  <div className="min-w-0">
+                    <div className="font-medium">斜杠执行模式</div>
+                    <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      /goal · /plan · /grill-me
                     </div>
                   </div>
                 </button>

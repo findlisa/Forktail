@@ -7,6 +7,7 @@ import {
   ChevronDown,
   FileCode2,
   FileText,
+  Folder,
   FolderGit2,
   GitBranch,
   Layers,
@@ -17,6 +18,7 @@ import {
   Shield,
   ShieldAlert,
   ShieldCheck,
+  Slash,
   Sparkles,
   X,
 } from 'lucide-react';
@@ -37,6 +39,14 @@ import {
 } from './mentionUtils';
 import { CoveLogo } from './CoveLogo';
 import { DEFAULT_CONTEXT_WINDOW, ModelPickerPopover } from './ModelPickerPopover';
+import {
+  detectSlashAtCursor,
+  filterSlashCommands,
+  parseLeadingSlashCommand,
+  type SlashCommandDef,
+  type SlashToken,
+} from './slashCommands';
+import { ActiveSlashPill, SlashCommandPopover } from './SlashCommandPopover';
 
 export type NewTaskMode = 'worktree' | 'managed' | 'direct';
 
@@ -192,12 +202,14 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
-  // @ Real-time file search state
+  // @ Real-time file search & / Slash command state
   const [mention, setMention] = useState<MentionToken | null>(null);
   const [mentionFiles, setMentionFiles] = useState<WorkspaceFileEntry[]>([]);
   const [mentionLoading, setMentionLoading] = useState(false);
   const [mentionCategory, setMentionCategory] = useState<MentionCategory>('all');
   const [mentionIdx, setMentionIdx] = useState(0);
+  const [slashToken, setSlashToken] = useState<SlashToken | null>(null);
+  const [slashIdx, setSlashIdx] = useState(0);
 
   // Sync repo selection if initialRepoId changes (e.g. clicking `+` on a specific repo)
   useEffect(() => {
@@ -216,6 +228,7 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
     () => repos.find((r) => r.id === selectedRepoId) || null,
     [repos, selectedRepoId],
   );
+  const isSelectedGit = selectedRepo ? (selectedRepo.isGit ?? !!selectedRepo.defaultBranch) : true;
   const activeAdapter = useMemo(
     () => adapters.find((a) => a.id === adapterId) || adapters[0],
     [adapters, adapterId],
@@ -228,6 +241,14 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
       setBaseBranch('');
       return;
     }
+    const repoIsGit = selectedRepo.isGit ?? !!selectedRepo.defaultBranch;
+    if (!repoIsGit) {
+      setBranches([]);
+      setBaseBranch('');
+      setFileRefs([]);
+      if (mode === 'worktree') setMode('direct');
+      return;
+    }
     let cancelled = false;
     setBaseBranch(selectedRepo.defaultBranch || 'main');
     setFileRefs([]);
@@ -235,12 +256,12 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
       .listBranches(selectedRepo.id)
       .then((res) => {
         if (cancelled) return;
-        const list = res.branches.length > 0 ? res.branches : [selectedRepo.defaultBranch || 'main'];
+        const list = res.branches.length > 0 ? res.branches : selectedRepo.defaultBranch ? [selectedRepo.defaultBranch] : [];
         setBranches(list);
-        setBaseBranch(res.defaultBranch || list[0] || 'main');
+        setBaseBranch(res.defaultBranch || list[0] || '');
       })
       .catch(() => {
-        if (!cancelled) setBranches([selectedRepo.defaultBranch || 'main']);
+        if (!cancelled) setBranches(selectedRepo.defaultBranch ? [selectedRepo.defaultBranch] : []);
       });
     return () => {
       cancelled = true;
@@ -317,6 +338,62 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
     () => filterMentionFiles(mentionFiles, mentionCategory),
     [mentionFiles, mentionCategory],
   );
+  const filteredSlashCommands = useMemo(
+    () => (slashToken ? filterSlashCommands(slashToken.query) : []),
+    [slashToken],
+  );
+  const activeSlashCmd = useMemo(() => {
+    if (slashToken) return null;
+    return parseLeadingSlashCommand(prompt);
+  }, [prompt, slashToken]);
+
+  const selectSlashCommand = useCallback(
+    (cmd: SlashCommandDef) => {
+      const start = slashToken ? slashToken.start : 0;
+      const end = slashToken ? slashToken.end : 0;
+      const before = prompt.slice(0, start);
+      const after = prompt.slice(end).replace(/^[ \t]+/, '');
+      const inserted = `/${cmd.id} `;
+      const next = before + inserted + after;
+      setPrompt(next);
+      setSlashToken(null);
+      setSlashIdx(0);
+      window.setTimeout(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          const pos = before.length + inserted.length;
+          el.setSelectionRange(pos, pos);
+        }
+      }, 0);
+    },
+    [slashToken, prompt],
+  );
+
+  const triggerSlashInsert = () => {
+    const el = textareaRef.current;
+    const trimmed = prompt.trimStart();
+    if (trimmed.startsWith('/')) {
+      const end = trimmed.search(/\s/);
+      const tokenEnd = end < 0 ? prompt.length : prompt.length - trimmed.length + end;
+      setSlashToken(detectSlashAtCursor(prompt, tokenEnd) || { start: 0, end: 1, query: '' });
+      setSlashIdx(0);
+      setMention(null);
+      el?.focus();
+      return;
+    }
+    const next = trimmed ? `/ ${trimmed}` : '/';
+    setPrompt(next);
+    setSlashToken({ start: 0, end: 1, query: '' });
+    setSlashIdx(0);
+    setMention(null);
+    window.setTimeout(() => {
+      if (el) {
+        el.focus();
+        el.setSelectionRange(1, 1);
+      }
+    }, 0);
+  };
 
   const selectMentionFile = useCallback(
     (entry: WorkspaceFileEntry) => {
@@ -413,7 +490,13 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
   const currentPerm = PERMISSION_OPTIONS.find((p) => p.value === permissionMode) || PERMISSION_OPTIONS[0];
 
   const modeHint = useMemo(() => {
-    if (!selectedRepo) return '先添加一个本地 Git 仓库，即可在此直接下达任务或搜索项目文件';
+    if (!selectedRepo) return '先添加一个本地项目目录（支持 Git 仓库或普通工程文件夹），即可开始任务';
+    if (!isSelectedGit) {
+      if (mode === 'managed') {
+        return `托管模式：在普通工程目录 ${selectedRepo.name} 中由「${leadDisplayName}」持续推进任务`;
+      }
+      return `当前目录模式：直接在 ${selectedRepo.name} 目录中启动独立对话`;
+    }
     if (mode === 'managed') {
       return `托管模式：任务将发给 ${selectedRepo.name} 的「${leadDisplayName}」，自动拆解并派发隔离子 Worker`;
     }
@@ -421,14 +504,13 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
       return `Worktree 模式：发送后将基于 ${selectedRepo.name} (${baseBranch || selectedRepo.defaultBranch}) 自动新建独立隔离工作区并执行`;
     }
     return `当前分支模式：直接在 ${selectedRepo.name} 当前分支目录中启动独立对话（不新建 Worktree）`;
-  }, [selectedRepo, mode, baseBranch, leadDisplayName]);
+  }, [selectedRepo, isSelectedGit, mode, baseBranch, leadDisplayName]);
 
   const branchOptions = useMemo(() => {
-    const all = branches.length > 0 ? branches : [selectedRepo?.defaultBranch || 'main'];
+    const all = branches.length > 0 ? branches : selectedRepo?.defaultBranch ? [selectedRepo.defaultBranch] : [];
     const q = branchFilter.trim().toLowerCase();
     return q ? all.filter((b) => b.toLowerCase().includes(q)) : all;
   }, [branches, selectedRepo?.defaultBranch, branchFilter]);
-  const repoInitial = (selectedRepo?.name?.trim()?.[0] || 'P').toUpperCase();
 
   return (
     <div
@@ -442,7 +524,8 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
             <CoveLogo size={28} variant="app" />
             {selectedRepo && (
               <span className="text-[12.5px] font-medium" style={{ color: 'var(--text-muted)' }}>
-                {selectedRepo.name} · <span className="font-mono">{baseBranch || selectedRepo.defaultBranch || 'main'}</span>
+                {selectedRepo.name} ·{' '}
+                <span className="font-mono">{isSelectedGit ? baseBranch || selectedRepo.defaultBranch || 'main' : '本地目录'}</span>
               </span>
             )}
           </div>
@@ -467,11 +550,11 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
               className="w-12 h-12 rounded-2xl mx-auto flex items-center justify-center"
               style={{ background: 'var(--bg-elevated)', boxShadow: 'var(--shadow-card)', color: 'var(--text-primary)' }}
             >
-              <FolderGit2 size={22} strokeWidth={1.7} />
+              <Folder size={22} strokeWidth={1.7} />
             </div>
-            <div className="text-[15px] font-semibold">尚未添加本地 Git 项目</div>
+            <div className="text-[15px] font-semibold">尚未添加本地项目</div>
             <div className="text-[12.5px]" style={{ color: 'var(--text-muted)' }}>
-              点击下方按钮选择本机 Git 仓库目录，马上开启多 Agent 并行工作台
+              点击下方按钮选择 Git 仓库或任意本地工程目录，立即开始协作
             </div>
             <button
               type="button"
@@ -480,7 +563,7 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
               style={{ background: 'var(--ink-bg)', color: 'var(--ink-fg)' }}
             >
               <Plus size={15} />
-              <span>添加本地 Git 项目</span>
+              <span>添加本地项目</span>
             </button>
           </div>
         ) : (
@@ -497,6 +580,16 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
                 if (list.length > 0) addLocalFiles(list);
               }}
             />
+
+            {/* Floating / Slash Command Popover (/goal, /plan, /grill-me) */}
+            {slashToken && filteredSlashCommands.length > 0 && !mention && (
+              <SlashCommandPopover
+                commands={filteredSlashCommands}
+                activeIdx={Math.min(slashIdx, filteredSlashCommands.length - 1)}
+                onHover={setSlashIdx}
+                onSelect={selectSlashCommand}
+              />
+            )}
 
             {/* Floating @ Real-Time File Search Popover */}
             {mention && (
@@ -672,12 +765,11 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
                         boxShadow: 'inset 0 0 0 1px var(--border)',
                       }}
                     >
-                      <span
-                        className="w-4 h-4 rounded-[4px] flex items-center justify-center text-[9.5px] font-bold text-white shrink-0"
-                        style={{ background: selectedRepo?.color || 'var(--accent)' }}
-                      >
-                        {repoInitial}
-                      </span>
+                      {isSelectedGit ? (
+                        <FolderGit2 size={13.5} className="shrink-0" style={{ color: 'var(--text-secondary)' }} />
+                      ) : (
+                        <Folder size={13.5} className="shrink-0" style={{ color: 'var(--text-secondary)' }} />
+                      )}
                       <span className="truncate max-w-[150px]">{selectedRepo?.name || '选择项目'}</span>
                       <ChevronDown size={11.5} style={{ color: 'var(--text-muted)' }} />
                     </button>
@@ -690,6 +782,7 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
                         <div className="max-h-[220px] overflow-y-auto space-y-0.5">
                           {repos.map((r) => {
                             const active = r.id === selectedRepoId;
+                            const rIsGit = r.isGit ?? !!r.defaultBranch;
                             return (
                               <button
                                 key={r.id}
@@ -704,15 +797,22 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
                                   color: active ? 'var(--accent)' : 'var(--text-primary)',
                                 }}
                               >
-                                <span
-                                  className="w-4 h-4 rounded-[4px] flex items-center justify-center text-[9.5px] font-bold text-white shrink-0"
-                                  style={{ background: r.color || 'var(--accent)' }}
-                                >
-                                  {(r.name.trim()[0] || 'P').toUpperCase()}
-                                </span>
+                                {rIsGit ? (
+                                  <FolderGit2
+                                    size={13.5}
+                                    className="shrink-0"
+                                    style={{ color: active ? 'var(--accent)' : 'var(--text-muted)' }}
+                                  />
+                                ) : (
+                                  <Folder
+                                    size={13.5}
+                                    className="shrink-0"
+                                    style={{ color: active ? 'var(--accent)' : 'var(--text-muted)' }}
+                                  />
+                                )}
                                 <span className="flex-1 text-left truncate">{r.name}</span>
                                 <span className="text-[10.5px] font-mono shrink-0" style={{ color: 'var(--text-muted)' }}>
-                                  {r.defaultBranch || 'main'}
+                                  {rIsGit ? r.defaultBranch || 'main' : '目录'}
                                 </span>
                               </button>
                             );
@@ -729,14 +829,15 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
                           style={{ color: 'var(--text-secondary)' }}
                         >
                           <Plus size={12.5} />
-                          <span>添加本地 Git 项目...</span>
+                          <span>添加本地项目...</span>
                         </button>
                       </div>
                     )}
                   </div>
 
-                  {/* Custom Branch Dropdown Popover */}
-                  <div ref={branchRef} className="relative">
+                  {/* Custom Branch Dropdown Popover (Git repos) or Plain Folder Chip */}
+                  {isSelectedGit ? (
+                    <div ref={branchRef} className="relative">
                     <button
                       type="button"
                       onClick={() => {
@@ -806,9 +907,22 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
                       </div>
                     )}
                   </div>
+                  ) : (
+                    <span
+                      className="h-7 px-2.5 rounded-[7px] inline-flex items-center gap-1.5 text-[11.5px]"
+                      style={{
+                        background: 'var(--bg-surface)',
+                        color: 'var(--text-muted)',
+                        boxShadow: 'inset 0 0 0 1px var(--border)',
+                      }}
+                      title="普通工程目录（非 Git 仓库）"
+                    >
+                      <span>普通目录</span>
+                    </span>
+                  )}
 
                   {/* Optional Custom Branch/Worktree Name */}
-                  {mode === 'worktree' &&
+                  {isSelectedGit && mode === 'worktree' &&
                     (showCustomName ? (
                       <div className="inline-flex items-center gap-1">
                         <input
@@ -850,16 +964,33 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
                     ))}
                 </div>
 
-                {/* Tactile 3-Way Segmented Execution Mode Switcher */}
+                {/* Tactile Segmented Execution Mode Switcher */}
                 <div
                   className="inline-flex p-[2px] rounded-[8px] shrink-0"
                   style={{ background: 'var(--bg-surface)', boxShadow: 'inset 0 0 0 1px var(--border)' }}
                 >
                   {(
                     [
-                      { id: 'direct' as NewTaskMode, label: '当前分支' },
-                      { id: 'worktree' as NewTaskMode, label: 'Worktree' },
-                      { id: 'managed' as NewTaskMode, label: `${leadDisplayName} 托管` },
+                      {
+                        id: 'direct' as NewTaskMode,
+                        label: isSelectedGit ? '当前分支' : '当前目录',
+                        disabled: false,
+                        tip: '直连当前工作区，响应最快，推荐日常小改动与快速排查',
+                      },
+                      {
+                        id: 'worktree' as NewTaskMode,
+                        label: 'Worktree',
+                        disabled: !isSelectedGit,
+                        tip: !isSelectedGit
+                          ? '非 Git 目录不支持隔离 Worktree'
+                          : '创建独立隔离分支，互不干扰，适合并行开发与重构',
+                      },
+                      {
+                        id: 'managed' as NewTaskMode,
+                        label: `${leadDisplayName} 托管`,
+                        disabled: false,
+                        tip: `交由 ${leadDisplayName} 拆分子任务并异步派发多 Worker，适合中大型复杂需求`,
+                      },
                     ] as const
                   ).map((opt) => {
                     const active = mode === opt.id;
@@ -867,13 +998,15 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
                       <button
                         key={opt.id}
                         type="button"
+                        disabled={opt.disabled}
                         onClick={() => updateMode(opt.id)}
-                        className="px-2.5 py-1 rounded-[6px] text-[11.5px] font-medium cursor-pointer transition-all whitespace-nowrap"
+                        className="px-2.5 py-1 rounded-[6px] text-[11.5px] font-medium cursor-pointer transition-all whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
                         style={{
                           background: active ? 'var(--bg-elevated)' : 'transparent',
                           color: active ? 'var(--text-primary)' : 'var(--text-muted)',
                           boxShadow: active ? 'var(--shadow-row)' : 'none',
                         }}
+                        title={opt.tip}
                       >
                         {opt.label}
                       </button>
@@ -960,6 +1093,17 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
                 </div>
               )}
 
+              {/* Active Slash Command Mode Indicator */}
+              {activeSlashCmd && (
+                <ActiveSlashPill
+                  command={activeSlashCmd.command}
+                  onClear={() => {
+                    setPrompt(activeSlashCmd.body);
+                    textareaRef.current?.focus();
+                  }}
+                />
+              )}
+
               {/* Spacious Textarea Input */}
               <div className="px-4 pt-3 pb-1.5">
                 <textarea
@@ -968,15 +1112,25 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
                   value={prompt}
                   onChange={(e) => {
                     const val = e.target.value;
+                    const pos = e.target.selectionStart;
                     setPrompt(val);
-                    setMention(detectMentionAtCursor(val, e.target.selectionStart));
+                    setMention(detectMentionAtCursor(val, pos));
+                    const st = detectSlashAtCursor(val, pos);
+                    setSlashToken(st);
+                    if (st) setSlashIdx(0);
                   }}
                   onClick={(e) => {
-                    setMention(detectMentionAtCursor(e.currentTarget.value, e.currentTarget.selectionStart));
+                    const val = e.currentTarget.value;
+                    const pos = e.currentTarget.selectionStart;
+                    setMention(detectMentionAtCursor(val, pos));
+                    setSlashToken(detectSlashAtCursor(val, pos));
                   }}
                   onKeyUp={(e) => {
                     if (['ArrowUp', 'ArrowDown', 'Enter', 'Escape', 'Tab'].includes(e.key)) return;
-                    setMention(detectMentionAtCursor(e.currentTarget.value, e.currentTarget.selectionStart));
+                    const val = e.currentTarget.value;
+                    const pos = e.currentTarget.selectionStart;
+                    setMention(detectMentionAtCursor(val, pos));
+                    setSlashToken(detectSlashAtCursor(val, pos));
                   }}
                   onPaste={(e) => {
                     const items = e.clipboardData?.items;
@@ -994,6 +1148,36 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
                     }
                   }}
                   onKeyDown={(e) => {
+                    if (slashToken && filteredSlashCommands.length > 0 && !mention) {
+                      if (e.key === 'ArrowDown') {
+                        e.preventDefault();
+                        setSlashIdx((i) => (i + 1) % filteredSlashCommands.length);
+                        return;
+                      }
+                      if (e.key === 'ArrowUp') {
+                        e.preventDefault();
+                        setSlashIdx((i) => (i - 1 + filteredSlashCommands.length) % filteredSlashCommands.length);
+                        return;
+                      }
+                      if ((e.key === 'Enter' || e.key === 'Tab') && !e.nativeEvent.isComposing) {
+                        e.preventDefault();
+                        selectSlashCommand(
+                          filteredSlashCommands[Math.min(slashIdx, filteredSlashCommands.length - 1)] ||
+                            filteredSlashCommands[0],
+                        );
+                        return;
+                      }
+                      if (e.key === 'Escape') {
+                        e.preventDefault();
+                        setSlashToken(null);
+                        return;
+                      }
+                    } else if (slashToken && e.key === 'Escape') {
+                      e.preventDefault();
+                      setSlashToken(null);
+                      return;
+                    }
+
                     if (mention && filteredMentionFiles.length > 0) {
                       if (e.key === 'ArrowDown') {
                         e.preventDefault();
@@ -1026,7 +1210,13 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
                       if (canSend) handleSubmit();
                     }
                   }}
-                  placeholder="输入任务描述，键入 @ 直接搜索引用项目文件，或 Ctrl+V 粘贴截图..."
+                  placeholder={
+                    mode === 'direct'
+                      ? `${isSelectedGit ? '当前分支' : '当前目录'}直连（最快，推荐日常小改动与快速排查）· 输入需求、@ 引用文件或 Ctrl+V 粘贴截图...`
+                      : mode === 'worktree'
+                        ? '独立隔离 Worktree 分支（适合并行开发与重构）· 输入需求、@ 引用文件或 Ctrl+V 粘贴截图...'
+                        : `交由 ${leadDisplayName} 自动拆解并派发多子 Worker（适合复杂任务；单点小改动建议切「${isSelectedGit ? '当前分支' : '当前目录'}」更快）...`
+                  }
                   className="w-full bg-transparent outline-none resize-none text-[14px] leading-[1.65]"
                   style={{ color: 'var(--text-primary)', minHeight: '84px', maxHeight: '220px' }}
                 />
@@ -1052,6 +1242,15 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
                     title="输入 @ 搜索项目文件"
                   >
                     <AtSign size={15} strokeWidth={1.9} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={triggerSlashInsert}
+                    className="cove-btn-ghost w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer"
+                    style={{ color: slashToken || activeSlashCmd ? 'var(--accent)' : 'var(--text-muted)' }}
+                    title="输入 / 调用执行模式（/goal · /plan · /grill-me）"
+                  >
+                    <Slash size={14.5} strokeWidth={2} />
                   </button>
 
                   <span className="h-4 w-px mx-1" style={{ background: 'var(--border)' }} />

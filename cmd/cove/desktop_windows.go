@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -16,6 +17,20 @@ import (
 
 	"golang.org/x/sys/windows"
 )
+
+func init() {
+	// Enable Per-Monitor DPI Awareness v2 so GetSystemMetrics(SM_CXSMICON/SM_CXICON) returns
+	// exact physical pixels (e.g. 20px/40px at 125%, 24px/48px at 150%, 32px/64px at 200%)
+	// instead of virtualized 16px bitmaps that Windows DWM blurry-upscales in the tray & taskbar.
+	if procSetProcessDpiAwarenessContext.Find() == nil {
+		// DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
+		_, _, _ = procSetProcessDpiAwarenessContext.Call(^uintptr(3))
+		return
+	}
+	if procSetProcessDPIAware.Find() == nil {
+		_, _, _ = procSetProcessDPIAware.Call()
+	}
+}
 
 //go:embed cove_tray_icon.png
 var coveTrayIconPNG []byte
@@ -39,9 +54,18 @@ var (
 	procDestroyMenu              = user32DLL.NewProc("DestroyMenu")
 	procSetForegroundWindow      = user32DLL.NewProc("SetForegroundWindow")
 	procGetCursorPos             = user32DLL.NewProc("GetCursorPos")
-	procLoadIconW                = user32DLL.NewProc("LoadIconW")
-	procCreateIconFromResourceEx = user32DLL.NewProc("CreateIconFromResourceEx")
-	procDestroyIcon              = user32DLL.NewProc("DestroyIcon")
+	procLoadIconW                     = user32DLL.NewProc("LoadIconW")
+	procLoadImageW                    = user32DLL.NewProc("LoadImageW")
+	procGetSystemMetrics              = user32DLL.NewProc("GetSystemMetrics")
+	procSetProcessDpiAwarenessContext = user32DLL.NewProc("SetProcessDpiAwarenessContext")
+	procSetProcessDPIAware            = user32DLL.NewProc("SetProcessDPIAware")
+	procEnumWindows                   = user32DLL.NewProc("EnumWindows")
+	procIsWindowVisible               = user32DLL.NewProc("IsWindowVisible")
+	procGetWindowTextW                = user32DLL.NewProc("GetWindowTextW")
+	procGetClassNameW                 = user32DLL.NewProc("GetClassNameW")
+	procSendMessageTimeoutW           = user32DLL.NewProc("SendMessageTimeoutW")
+	procCreateIconFromResourceEx      = user32DLL.NewProc("CreateIconFromResourceEx")
+	procDestroyIcon                   = user32DLL.NewProc("DestroyIcon")
 	procMessageBoxW              = user32DLL.NewProc("MessageBoxW")
 	procShellNotifyIconW         = shell32DLL.NewProc("Shell_NotifyIconW")
 	procGetModuleHandleW         = kernel32DLL.NewProc("GetModuleHandleW")
@@ -49,6 +73,7 @@ var (
 
 const (
 	wmDestroy     = 0x0002
+	wmSetIcon     = 0x0080
 	wmCommand     = 0x0111
 	wmApp         = 0x8000
 	wmTrayEvent   = wmApp + 1
@@ -56,6 +81,18 @@ const (
 	wmLButtonDbl  = 0x0203
 	wmRButtonUp   = 0x0205
 	wmContextMenu = 0x007B
+
+	iconSmall = 0
+	iconBig   = 1
+
+	imageIcon       = 1
+	lrDefaultColor  = 0x00000000
+	lrShared        = 0x00008000
+	smCxIcon        = 11
+	smCyIcon        = 12
+	smCxSmIcon      = 49
+	smCySmIcon      = 50
+	smtoAbortIfHung = 0x0002
 
 	nimAdd    = 0x00000000
 	nimDelete = 0x00000002
@@ -228,6 +265,10 @@ func launchDesktopApp(launchURL, profileDir string, onClosed func()) {
 		openBrowser(launchURL)
 		return
 	}
+
+	// Reinforce crisp native HiDPI taskbar & titlebar icons on the Edge/Chrome --app window
+	// from our embedded multi-resolution Win32 icon resource (16/20/24/32/40/48/64/256px).
+	go applyCrispAppWindowIcon()
 
 	go func() {
 		_ = cmd.Wait()
@@ -427,25 +468,118 @@ func showTrayContextMenu(hwnd windows.Handle) {
 	_, _, _ = procTrackPopupMenu.Call(menuRet, tpmLeftAlign|tpmBottomAlign|tpmRightButton, uintptr(pt.X), uintptr(pt.Y), 0, uintptr(hwnd), 0)
 }
 
-// createCoveTrayIcon loads the embedded Proposal A Sculpted Harbor (Obsidian) PNG icon
-// as a crisp HiDPI HICON via CreateIconFromResourceEx.
-func createCoveTrayIcon() (windows.Handle, bool) {
+// loadCoveResourceIcon loads the exact physical-DPI icon from our embedded Win32 RT_GROUP_ICON
+// resource (16/20/24/32/40/48/64/96/128/256px) so Windows never blurry-scales the tray or taskbar icon.
+// Returns (handle, shouldDestroy).
+func loadCoveResourceIcon(small bool, shared bool) (windows.Handle, bool) {
+	cxMetric, cyMetric := uintptr(smCxIcon), uintptr(smCyIcon)
+	if small {
+		cxMetric, cyMetric = uintptr(smCxSmIcon), uintptr(smCySmIcon)
+	}
+	cx, _, _ := procGetSystemMetrics.Call(cxMetric)
+	cy, _, _ := procGetSystemMetrics.Call(cyMetric)
+	if cx == 0 || cy == 0 {
+		if small {
+			cx, cy = 24, 24
+		} else {
+			cx, cy = 48, 48
+		}
+	}
+
+	hInst, _, _ := procGetModuleHandleW.Call(0)
+	flags := uintptr(lrDefaultColor)
+	if shared {
+		flags |= lrShared
+	}
+	if hInst != 0 {
+		// Resource ID 1 matches RT_GROUP_ICON ID 1 built by scripts/gen_icon.go into rsrc_windows_amd64.syso.
+		hRet, _, _ := procLoadImageW.Call(hInst, 1, imageIcon, cx, cy, flags)
+		if hRet != 0 {
+			return windows.Handle(hRet), !shared
+		}
+	}
+
+	// Fallback (e.g. `go run` without .syso): decode the embedded 256x256 PNG directly at exact cx x cy.
 	if len(coveTrayIconPNG) > 0 {
 		hRet, _, _ := procCreateIconFromResourceEx.Call(
 			uintptr(unsafe.Pointer(&coveTrayIconPNG[0])),
 			uintptr(len(coveTrayIconPNG)),
 			1,
 			0x00030000,
-			0,
-			0,
-			0,
+			cx,
+			cy,
+			lrDefaultColor,
 		)
 		if hRet != 0 {
 			return windows.Handle(hRet), true
 		}
 	}
 
-	// Fallback to standard system application icon.
 	defRet, _, _ := procLoadIconW.Call(0, uintptr(idiApplication))
 	return windows.Handle(defRet), false
+}
+
+// createCoveTrayIcon loads a crisp exact-DPI HICON for the Windows 11 notification area.
+func createCoveTrayIcon() (windows.Handle, bool) {
+	return loadCoveResourceIcon(true, false)
+}
+
+// applyCrispAppWindowIcon finds the newly opened Cove Edge/Chrome --app top-level window
+// and assigns our native multi-resolution Win32 HICONs (ICON_BIG & ICON_SMALL) so the
+// Windows 11 taskbar and titlebar stay razor sharp regardless of browser favicon caching.
+func applyCrispAppWindowIcon() {
+	bigIcon, _ := loadCoveResourceIcon(false, true)
+	smallIcon, _ := loadCoveResourceIcon(true, true)
+	if bigIcon == 0 && smallIcon == 0 {
+		return
+	}
+
+	applyOnce := func() bool {
+		found := false
+		cb := syscall.NewCallback(func(hwnd windows.Handle, _ uintptr) uintptr {
+			vis, _, _ := procIsWindowVisible.Call(uintptr(hwnd))
+			if vis == 0 {
+				return 1
+			}
+			var clsBuf [64]uint16
+			cLen, _, _ := procGetClassNameW.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&clsBuf[0])), uintptr(len(clsBuf)))
+			if cLen == 0 {
+				return 1
+			}
+			cls := windows.UTF16ToString(clsBuf[:cLen])
+			if !strings.HasPrefix(cls, "Chrome_WidgetWin_") {
+				return 1
+			}
+			var titleBuf [256]uint16
+			tLen, _, _ := procGetWindowTextW.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&titleBuf[0])), uintptr(len(titleBuf)))
+			if tLen == 0 {
+				return 1
+			}
+			title := strings.TrimSpace(windows.UTF16ToString(titleBuf[:tLen]))
+			if title == "Cove" || strings.HasPrefix(title, "Cove ") || strings.HasPrefix(title, "● (") && strings.HasSuffix(title, ") Cove") {
+				var res uintptr
+				if bigIcon != 0 {
+					_, _, _ = procSendMessageTimeoutW.Call(uintptr(hwnd), wmSetIcon, iconBig, uintptr(bigIcon), smtoAbortIfHung, 400, uintptr(unsafe.Pointer(&res)))
+				}
+				if smallIcon != 0 {
+					_, _, _ = procSendMessageTimeoutW.Call(uintptr(hwnd), wmSetIcon, iconSmall, uintptr(smallIcon), smtoAbortIfHung, 400, uintptr(unsafe.Pointer(&res)))
+				}
+				found = true
+			}
+			return 1
+		})
+		_, _, _ = procEnumWindows.Call(cb, 0)
+		return found
+	}
+
+	// Poll briefly as Edge spawns and again right after initial page load finishes.
+	for i := 0; i < 12; i++ {
+		time.Sleep(350 * time.Millisecond)
+		if applyOnce() {
+			// Re-apply once more after favicon settling in case Edge swaps it during initial navigation.
+			time.Sleep(1200 * time.Millisecond)
+			_ = applyOnce()
+			return
+		}
+	}
 }

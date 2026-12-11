@@ -100,6 +100,7 @@ export interface Repo {
   name: string;
   rootPath: string;
   defaultBranch: string;
+  isGit?: boolean;
   color: string;
   leadAdapterId?: string;
   leadModel?: string;
@@ -167,6 +168,7 @@ export interface MessageAction {
   replyText?: string;
   workerSessionId?: string;
   worktreeId?: string;
+  nonBlocking?: boolean;
 }
 
 export interface AttachmentItem {
