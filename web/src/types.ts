@@ -1,5 +1,7 @@
 export type ViewMode = 'chat' | 'terminal';
 export type ThemeMode = 'light' | 'dark';
+export type FontPreset = 'modern' | 'clean' | 'serif' | 'system';
+export type AccentPreset = 'indigo' | 'teal' | 'clay';
 export type PermissionMode = 'plan' | 'default' | 'acceptEdits' | 'bypassPermissions';
 export type EffortLevel = 'low' | 'medium' | 'high';
 
@@ -15,9 +17,31 @@ export interface AdapterConfig {
   builtin?: boolean;
 }
 
+export interface ModelInfo {
+  id: string;
+  name?: string;
+  contextWindow?: number;
+  source?: string; // api | cli | config | cache | custom | alias
+}
+
 export interface AdapterStatus extends AdapterConfig {
   available: boolean;
   resolvedPath?: string;
+  discoveredModels?: ModelInfo[];
+  detectedDefault?: string;
+  modelSources?: string[];
+  modelErrors?: string[];
+  modelsFetchedAt?: number;
+}
+
+export interface ModelCatalog {
+  adapterId: string;
+  models: ModelInfo[];
+  defaultModel?: string;
+  sources: string[];
+  errors?: string[];
+  fetchedAt: number;
+  authoritative?: boolean;
 }
 
 export interface CoveConfig {
@@ -29,6 +53,24 @@ export interface CoveConfig {
   defaultPermissionMode: PermissionMode;
   leadStrictOrchestration: boolean;
   leadAutoReport: boolean;
+  leadDisplayName?: string;
+  leadAvatar?: string;
+  userAvatar?: string;
+  workerAvatar?: string;
+  fontPreset?: FontPreset;
+  accentPreset?: AccentPreset;
+  notifyDesktop?: boolean;
+  notifySound?: boolean;
+  notifyWorkerDone?: boolean;
+  responseLanguage?: 'zh-CN' | 'auto' | 'en';
+  workerModelStrategy?: 'inherit' | 'fixed' | 'smart';
+  workerDefaultAdapterId?: string;
+  workerDefaultModel?: string;
+  workerDefaultEffort?: '' | EffortLevel;
+  workerDefaultContextWindow?: number; // 0 = inherit Lead, -1 = CLI auto, >0 = tokens
+  workerDefaultPermissionMode?: '' | PermissionMode;
+  disabledSkills?: string[];
+  onboardingCompleted?: boolean;
   theme: ThemeMode;
   adapters: Record<string, AdapterConfig>;
 }
@@ -163,6 +205,8 @@ export interface WorkspaceFileContent {
   content: string;
   truncated: boolean;
   binary: boolean;
+  sourceWorktree?: string;
+  sourceBranch?: string;
 }
 
 export interface WorkerSummary {
@@ -195,6 +239,7 @@ export interface FileChange {
   status: string;
   additions: number;
   deletions: number;
+  hunks?: number;
   untracked: boolean;
 }
 
@@ -210,6 +255,22 @@ export interface ServerEvent {
   payload: any;
 }
 
+export interface LiveTurnSnapshot {
+  sessionId: string;
+  messageId: string;
+  content: string;
+  stepsJson: string;
+  progress?: {
+    toolUseId?: string;
+    parentToolUseId?: string;
+    toolName?: string;
+    elapsedSeconds?: number;
+    heartbeat?: boolean;
+  };
+  startedAt: number;
+  updatedAt: number;
+}
+
 export interface LiveProgress {
   messageId?: string;
   toolUseId?: string;
@@ -219,4 +280,67 @@ export interface LiveProgress {
   heartbeat?: boolean;
   startedAt: number;
   updatedAt: number;
+}
+
+export interface NotificationItem {
+  id: string;
+  kind: 'permission' | 'question' | 'error' | 'worker_done' | string;
+  sessionId: string;
+  worktreeId: string;
+  repoId?: string;
+  repoName?: string;
+  branch?: string;
+  sessionTitle?: string;
+  sessionRole?: string;
+  messageId?: string;
+  summary: string;
+  actions?: MessageAction[];
+  read: boolean;
+  createdAt: number;
+}
+
+export interface DirEntry {
+  name: string;
+  path: string;
+  isGit: boolean;
+}
+
+export interface FSListResult {
+  path: string;
+  parent: string;
+  isGit?: boolean;
+  entries: DirEntry[];
+}
+
+export interface WorkspaceCleanupItem {
+  worktree: Worktree;
+  status: 'running' | 'waiting' | 'idle' | string;
+  changedFiles: number;
+  additions: number;
+  deletions: number;
+  existsOnDisk: boolean;
+  sessionCount: number;
+}
+
+export interface SkillItem {
+  id: string;
+  name: string;
+  description: string;
+  source: string;
+  category: string;
+  roles: string[];
+  builtin: boolean;
+  customized?: boolean;
+  enabled: boolean;
+  filePath: string;
+  content: string;
+}
+
+export interface PromptTemplateItem {
+  id: string;
+  name: string;
+  source: string;
+  category?: string;
+  description: string;
+  content: string;
 }

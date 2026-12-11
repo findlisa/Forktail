@@ -15,9 +15,10 @@ type EventMessage struct {
 
 // EventHub fans out backend events to connected /ws/events WebSocket clients.
 type EventHub struct {
-	mu      sync.RWMutex
-	clients map[uint64]chan []byte
-	nextID  atomic.Uint64
+	mu       sync.RWMutex
+	clients  map[uint64]chan []byte
+	nextID   atomic.Uint64
+	observer func(eventType string, payload any)
 }
 
 // NewEventHub creates a new global event hub.
@@ -27,10 +28,17 @@ func NewEventHub() *EventHub {
 	}
 }
 
+// SetObserver registers an optional in-process listener invoked synchronously on Publish.
+func (h *EventHub) SetObserver(fn func(eventType string, payload any)) {
+	h.mu.Lock()
+	h.observer = fn
+	h.mu.Unlock()
+}
+
 // Subscribe registers a listener channel and returns an unsubscribe function.
 func (h *EventHub) Subscribe() (<-chan []byte, func()) {
 	id := h.nextID.Add(1)
-	ch := make(chan []byte, 64)
+	ch := make(chan []byte, 1024)
 	h.mu.Lock()
 	h.clients[id] = ch
 	h.mu.Unlock()
@@ -48,6 +56,13 @@ func (h *EventHub) Subscribe() (<-chan []byte, func()) {
 
 // Publish serializes and sends an event to all subscribers without blocking.
 func (h *EventHub) Publish(eventType string, payload any) {
+	h.mu.RLock()
+	obs := h.observer
+	h.mu.RUnlock()
+	if obs != nil {
+		obs(eventType, payload)
+	}
+
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)

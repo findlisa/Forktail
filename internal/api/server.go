@@ -21,49 +21,61 @@ import (
 	"cove/internal/config"
 	"cove/internal/git"
 	"cove/internal/pty"
+	"cove/internal/skills"
 	"cove/internal/store"
 )
 
 // Server wires together REST endpoints, WebSockets, and embedded UI assets.
 type Server struct {
-	version   string
-	authToken string
-	cfgMgr    *config.Manager
-	store     *store.Store
-	gitMgr    *git.Manager
-	ptyMgr    *pty.Manager
-	chatRun   *chat.Runner
-	events    *EventHub
-	uiHandler http.Handler
-	mux       *http.ServeMux
+	version      string
+	authToken    string
+	cfgMgr       *config.Manager
+	store        *store.Store
+	gitMgr       *git.Manager
+	ptyMgr       *pty.Manager
+	chatRun      *chat.Runner
+	events       *EventHub
+	notifs       *notificationStore
+	uiHandler    http.Handler
+	shutdownFunc func()
+	mux          *http.ServeMux
 }
 
 // Options configures a new API Server.
 type Options struct {
-	Version   string
-	AuthToken string
-	Config    *config.Manager
-	Store     *store.Store
-	Git       *git.Manager
-	PTY       *pty.Manager
-	Chat      *chat.Runner
-	Events    *EventHub
-	UIHandler http.Handler
+	Version      string
+	AuthToken    string
+	Config       *config.Manager
+	Store        *store.Store
+	Git          *git.Manager
+	PTY          *pty.Manager
+	Chat         *chat.Runner
+	Events       *EventHub
+	UIHandler    http.Handler
+	ShutdownFunc func()
 }
 
 // NewServer constructs an HTTP handler serving all Cove APIs, WebSockets, and UI.
 func NewServer(opts Options) *Server {
 	s := &Server{
-		version:   opts.Version,
-		authToken: opts.AuthToken,
-		cfgMgr:    opts.Config,
-		store:     opts.Store,
-		gitMgr:    opts.Git,
-		ptyMgr:    opts.PTY,
-		chatRun:   opts.Chat,
-		events:    opts.Events,
-		uiHandler: opts.UIHandler,
-		mux:       http.NewServeMux(),
+		version:      opts.Version,
+		authToken:    opts.AuthToken,
+		cfgMgr:       opts.Config,
+		store:        opts.Store,
+		gitMgr:       opts.Git,
+		ptyMgr:       opts.PTY,
+		chatRun:      opts.Chat,
+		events:       opts.Events,
+		notifs:       newNotificationStore(),
+		uiHandler:    opts.UIHandler,
+		shutdownFunc: opts.ShutdownFunc,
+		mux:          http.NewServeMux(),
+	}
+	if s.cfgMgr != nil {
+		_ = skills.EnsureMaterialized(s.cfgMgr.SkillsDir())
+	}
+	if s.events != nil {
+		s.events.SetObserver(s.recordNotificationPayload)
 	}
 	if s.chatRun != nil {
 		if s.cfgMgr != nil {
@@ -98,9 +110,19 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
 	s.mux.HandleFunc("POST /api/auth/session", s.handleAuthSession)
 
-	// Config
+	// Config, System & Avatars
 	s.mux.HandleFunc("GET /api/config", s.requireAuth(s.handleGetConfig))
 	s.mux.HandleFunc("PUT /api/config", s.requireAuth(s.handlePutConfig))
+	s.mux.HandleFunc("POST /api/system/data-dir", s.requireAuth(s.handleSetDataDir))
+	s.mux.HandleFunc("POST /api/system/shutdown", s.requireAuth(s.handleSystemShutdown))
+	s.mux.HandleFunc("POST /api/avatars/{role}", s.requireAuth(s.handleUploadAvatar))
+	s.mux.HandleFunc("GET /api/avatars/{filename}", s.requireAuth(s.handleServeAvatar))
+
+	// Skills & Prompt Templates
+	s.mux.HandleFunc("GET /api/skills", s.requireAuth(s.handleListSkills))
+	s.mux.HandleFunc("POST /api/skills", s.requireAuth(s.handleCreateSkill))
+	s.mux.HandleFunc("PUT /api/skills/{id}", s.requireAuth(s.handleUpdateSkill))
+	s.mux.HandleFunc("DELETE /api/skills/{id}", s.requireAuth(s.handleDeleteSkill))
 
 	// Repos
 	s.mux.HandleFunc("GET /api/repos", s.requireAuth(s.handleListRepos))
@@ -111,6 +133,14 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/repos/{id}/files", s.requireAuth(s.handleRepoFiles))
 	s.mux.HandleFunc("GET /api/repos/{id}/file", s.requireAuth(s.handleRepoFile))
 	s.mux.HandleFunc("POST /api/repos/{id}/lead", s.requireAuth(s.handleEnsureRepoLead))
+	s.mux.HandleFunc("GET /api/repos/{id}/lead/memory", s.requireAuth(s.handleGetLeadMemory))
+	s.mux.HandleFunc("PUT /api/repos/{id}/lead/memory", s.requireAuth(s.handlePutLeadMemory))
+	s.mux.HandleFunc("GET /api/repos/{id}/workspaces", s.requireAuth(s.handleRepoWorkspaceSummary))
+	s.mux.HandleFunc("POST /api/repos/{id}/cleanup", s.requireAuth(s.handleCleanupRepoWorkspaces))
+
+	// Local filesystem browsing & native folder picker
+	s.mux.HandleFunc("GET /api/fs/list", s.requireAuth(s.handleListFS))
+	s.mux.HandleFunc("POST /api/fs/pick-folder", s.requireAuth(s.handlePickFolder))
 
 	// Worktrees
 	s.mux.HandleFunc("GET /api/worktrees", s.requireAuth(s.handleListWorktrees))
@@ -132,6 +162,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/adapters", s.requireAuth(s.handleCreateAdapter))
 	s.mux.HandleFunc("PUT /api/adapters/{id}", s.requireAuth(s.handlePutAdapterByID))
 	s.mux.HandleFunc("DELETE /api/adapters/{id}", s.requireAuth(s.handleDeleteAdapter))
+	s.mux.HandleFunc("GET /api/adapters/{id}/models", s.requireAuth(s.handleGetAdapterModels))
+	s.mux.HandleFunc("POST /api/adapters/{id}/models/refresh", s.requireAuth(s.handleRefreshAdapterModels))
 
 	// Sessions & Chat messages & Attachments
 	s.mux.HandleFunc("GET /api/sessions", s.requireAuth(s.handleListSessions))
@@ -139,10 +171,17 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PATCH /api/sessions/{id}", s.requireAuth(s.handlePatchSession))
 	s.mux.HandleFunc("DELETE /api/sessions/{id}", s.requireAuth(s.handleDeleteSession))
 	s.mux.HandleFunc("POST /api/sessions/{id}/stop", s.requireAuth(s.handleStopSession))
+	s.mux.HandleFunc("POST /api/sessions/{id}/compact", s.requireAuth(s.handleCompactSession))
+	s.mux.HandleFunc("POST /api/sessions/{id}/summarize-title", s.requireAuth(s.handleSummarizeSessionTitle))
 	s.mux.HandleFunc("GET /api/sessions/{id}/messages", s.requireAuth(s.handleListMessages))
 	s.mux.HandleFunc("POST /api/sessions/{id}/messages", s.requireAuth(s.handlePostMessage))
 	s.mux.HandleFunc("POST /api/sessions/{id}/attachments", s.requireAuth(s.handleUploadAttachment))
 	s.mux.HandleFunc("GET /api/attachments/{sessionId}/{filename}", s.requireAuth(s.handleServeAttachment))
+
+	// Notifications (AI confirmations / approvals / worker completions)
+	s.mux.HandleFunc("GET /api/notifications", s.requireAuth(s.handleListNotifications))
+	s.mux.HandleFunc("POST /api/notifications/{id}/read", s.requireAuth(s.handleReadNotification))
+	s.mux.HandleFunc("POST /api/notifications/read-all", s.requireAuth(s.handleReadAllNotifications))
 
 	// WebSockets
 	s.mux.HandleFunc("GET /ws/sessions/{id}", s.handleSessionWS)
@@ -429,20 +468,45 @@ func (s *Server) handleWorktreeDiff(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	scope := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("scope")))
+	if scope != "branch" {
+		scope = "working"
+	}
+	baseBranch := "main"
+	if repo, rErr := s.store.GetRepo(r.Context(), wt.RepoID); rErr == nil && strings.TrimSpace(repo.DefaultBranch) != "" {
+		baseBranch = repo.DefaultBranch
+	}
+
 	file := strings.TrimSpace(r.URL.Query().Get("file"))
 	if file != "" {
-		diffRes, err := s.gitMgr.FileDiff(r.Context(), wt.Path, file)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+		var (
+			diffRes git.DiffResult
+			diffErr error
+		)
+		if scope == "branch" {
+			diffRes, diffErr = s.gitMgr.BranchFileDiff(r.Context(), wt.Path, baseBranch, file)
+		} else {
+			diffRes, diffErr = s.gitMgr.FileDiff(r.Context(), wt.Path, file)
+		}
+		if diffErr != nil {
+			writeError(w, http.StatusBadRequest, diffErr.Error())
 			return
 		}
 		writeJSON(w, http.StatusOK, diffRes)
 		return
 	}
 
-	files, err := s.gitMgr.ListChanges(r.Context(), wt.Path)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	var (
+		files   []git.FileChange
+		listErr error
+	)
+	if scope == "branch" {
+		files, listErr = s.gitMgr.ListBranchChanges(r.Context(), wt.Path, baseBranch)
+	} else {
+		files, listErr = s.gitMgr.ListChanges(r.Context(), wt.Path)
+	}
+	if listErr != nil {
+		writeError(w, http.StatusBadRequest, listErr.Error())
 		return
 	}
 	if files == nil {
@@ -450,14 +514,64 @@ func (s *Server) handleWorktreeDiff(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"worktreeId": wt.ID,
+		"scope":      scope,
+		"baseBranch": baseBranch,
 		"files":      files,
 	})
 }
 
 func (s *Server) handleGetAdapters(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cfgMgr.Get()
-	statuses := adapter.DetectAll(cfg.Adapters)
+	refresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
+	skipDiscover := r.URL.Query().Get("discover") == "0" || strings.EqualFold(r.URL.Query().Get("discover"), "false")
+	var statuses []adapter.AdapterStatus
+	if skipDiscover {
+		statuses = adapter.DetectAll(cfg.Adapters)
+	} else {
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		defer cancel()
+		statuses = adapter.DetectAllWithModels(ctx, cfg.Adapters, refresh)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"adapters": statuses})
+}
+
+func (s *Server) handleGetAdapterModels(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	ad, ok := s.cfgMgr.GetAdapter(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "adapter not found")
+		return
+	}
+	refresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	cat := adapter.DiscoverModels(ctx, ad, refresh)
+	statuses := adapter.DetectAll(s.cfgMgr.Get().Adapters)
+	if refresh {
+		s.events.Publish("adapters.updated", statuses)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"catalog":  cat,
+		"adapters": statuses,
+	})
+}
+
+func (s *Server) handleRefreshAdapterModels(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	ad, ok := s.cfgMgr.GetAdapter(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "adapter not found")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	cat := adapter.DiscoverModels(ctx, ad, true)
+	statuses := adapter.DetectAll(s.cfgMgr.Get().Adapters)
+	s.events.Publish("adapters.updated", statuses)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"catalog":  cat,
+		"adapters": statuses,
+	})
 }
 
 func (s *Server) handlePutAdapters(w http.ResponseWriter, r *http.Request) {
@@ -477,7 +591,9 @@ func (s *Server) handlePutAdapters(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	statuses := adapter.DetectAll(updated)
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	statuses := adapter.DetectAllWithModels(ctx, updated, false)
 	s.events.Publish("adapters.updated", statuses)
 	writeJSON(w, http.StatusOK, map[string]any{"adapters": statuses})
 }
@@ -496,6 +612,9 @@ func (s *Server) handleCreateAdapter(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	_ = adapter.DiscoverModels(ctx, saved, true)
 	statuses := adapter.DetectAll(s.cfgMgr.Get().Adapters)
 	s.events.Publish("adapters.updated", statuses)
 	writeJSON(w, http.StatusCreated, map[string]any{"adapter": saved, "adapters": statuses})
@@ -514,6 +633,9 @@ func (s *Server) handlePutAdapterByID(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	_ = adapter.DiscoverModels(ctx, saved, true)
 	statuses := adapter.DetectAll(s.cfgMgr.Get().Adapters)
 	s.events.Publish("adapters.updated", statuses)
 	writeJSON(w, http.StatusOK, map[string]any{"adapter": saved, "adapters": statuses})
@@ -556,6 +678,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		Model          string `json:"model"`
 		PermissionMode string `json:"permissionMode"` // plan | default | acceptEdits | bypassPermissions
 		Effort         string `json:"effort"`         // low | medium | high
+		ContextWindow  int    `json:"contextWindow"`
 		Cols           int    `json:"cols"`
 		Rows           int    `json:"rows"`
 	}
@@ -615,6 +738,11 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	logPath := filepath.Join(s.cfgMgr.LogsDir(), sessID+".log")
 	now := time.Now().UnixMilli()
 
+	contextWindow := body.ContextWindow
+	if contextWindow < 0 {
+		contextWindow = 0
+	}
+
 	sess := store.Session{
 		ID:             sessID,
 		WorktreeID:     wt.ID,
@@ -625,6 +753,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		Model:          model,
 		PermissionMode: permMode,
 		Effort:         effort,
+		ContextWindow:  contextWindow,
 		TodosJSON:      "[]",
 		LogPath:        logPath,
 		CreatedAt:      now,
@@ -834,7 +963,28 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	if msgs == nil {
 		msgs = []store.Message{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs})
+	var activeTurn *chat.LiveTurnSnapshot
+	if s.chatRun != nil {
+		if snap, ok := s.chatRun.ActiveTurnSnapshot(id); ok {
+			activeTurn = &snap
+			for i := range msgs {
+				if msgs[i].ID == snap.MessageID {
+					if len(snap.Content) >= len(msgs[i].Content) {
+						msgs[i].Content = snap.Content
+					}
+					if snap.StepsJSON != "" && snap.StepsJSON != "[]" && len(snap.StepsJSON) >= len(msgs[i].StepsJSON) {
+						msgs[i].StepsJSON = snap.StepsJSON
+					}
+					break
+				}
+			}
+		}
+	}
+	resp := map[string]any{"messages": msgs}
+	if activeTurn != nil {
+		resp["activeTurn"] = activeTurn
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {

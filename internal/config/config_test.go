@@ -43,7 +43,7 @@ func TestManagerDefaultsAndPersistence(t *testing.T) {
 		t.Fatalf("expected leadAutoReport=true by default")
 	}
 
-	// Verify all 6 built-in adapters exist with expected settings.
+	// Verify all built-in adapters exist and there is only 1 built-in Claude Code preset (no duplicate claude-deepseek).
 	for _, id := range BuiltinOrder {
 		ad, ok := cfg.Adapters[id]
 		if !ok {
@@ -53,13 +53,18 @@ func TestManagerDefaultsAndPersistence(t *testing.T) {
 			t.Fatalf("adapter %q should be marked builtin", id)
 		}
 	}
-
-	ds := cfg.Adapters["claude-deepseek"]
-	if ds.Env["ANTHROPIC_BASE_URL"] != "https://api.deepseek.com/anthropic" {
-		t.Fatalf("unexpected deepseek base url: %q", ds.Env["ANTHROPIC_BASE_URL"])
+	if _, dup := cfg.Adapters["claude-deepseek"]; dup {
+		t.Fatalf("did not expect legacy duplicate built-in claude-deepseek in default adapters")
 	}
-	if ds.Env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] != "1" {
-		t.Fatalf("expected CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1")
+	cl := cfg.Adapters["claude"]
+	if cl.Command != "claude" || cl.Kind != "claude" {
+		t.Fatalf("unexpected builtin claude adapter: %+v", cl)
+	}
+	if cfg.ResponseLanguage != "zh-CN" {
+		t.Fatalf("expected default responseLanguage=zh-CN, got %q", cfg.ResponseLanguage)
+	}
+	if cfg.WorkerModelStrategy != "inherit" {
+		t.Fatalf("expected default workerModelStrategy=inherit, got %q", cfg.WorkerModelStrategy)
 	}
 
 	// Custom adapter CRUD
@@ -158,5 +163,91 @@ func TestConfigLegacyUpgradeAndLeadStrictToggle(t *testing.T) {
 	}
 	if reloaded.DefaultPermissionMode != "plan" {
 		t.Fatalf("expected persisted defaultPermissionMode=plan, got %q", reloaded.DefaultPermissionMode)
+	}
+}
+
+func TestLegacyPresetModelsStrippedAndCodeBuddyBuiltin(t *testing.T) {
+	dir := t.TempDir()
+	// Simulate an older config.json containing old hardcoded preset models alongside a user-added custom model.
+	oldCfg := `{
+		"adapters": {
+			"claude-deepseek": {
+				"id": "claude-deepseek",
+				"name": "Claude Code (DeepSeek)",
+				"kind": "claude-deepseek",
+				"command": "claude",
+				"models": ["deepseek-chat", "deepseek-reasoner"],
+				"defaultModel": "deepseek-chat",
+				"env": {
+					"ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
+					"ANTHROPIC_MODEL": "deepseek-chat",
+					"ANTHROPIC_SMALL_FAST_MODEL": "deepseek-chat"
+				}
+			},
+			"claude": {
+				"id": "claude",
+				"name": "Claude Code",
+				"kind": "claude",
+				"command": "claude",
+				"models": ["my-custom-model"],
+				"defaultModel": "my-custom-model"
+			}
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(oldCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := NewManager(dir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	cfg := mgr.Get()
+
+	// Unconfigured legacy claude-deepseek stub (no auth token / no custom model) must be auto-cleaned.
+	if _, exists := cfg.Adapters["claude-deepseek"]; exists {
+		t.Fatalf("expected unconfigured legacy claude-deepseek stub to be auto-removed, got %+v", cfg.Adapters["claude-deepseek"])
+	}
+
+	// Custom user-configured models on claude must be preserved intact.
+	cl := cfg.Adapters["claude"]
+	if len(cl.Models) != 1 || cl.Models[0] != "my-custom-model" || cl.DefaultModel != "my-custom-model" {
+		t.Fatalf("expected custom user model preserved on claude, got models=%v default=%q", cl.Models, cl.DefaultModel)
+	}
+
+	// CodeBuddy built-in adapter must be auto-added on upgrade.
+	cb, ok := cfg.Adapters["codebuddy"]
+	if !ok || cb.Kind != "codebuddy" || cb.Command != "codebuddy" || !cb.Builtin {
+		t.Fatalf("expected builtin codebuddy adapter, got ok=%v ad=%+v", ok, cb)
+	}
+
+	// Configured legacy claude-deepseek (with auth token) must be preserved as deletable (Builtin=false).
+	dir2 := t.TempDir()
+	configuredLegacy := `{
+		"adapters": {
+			"claude-deepseek": {
+				"id": "claude-deepseek",
+				"name": "Claude Code (DeepSeek)",
+				"kind": "claude-deepseek",
+				"command": "claude",
+				"env": {
+					"ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
+					"ANTHROPIC_AUTH_TOKEN": "sk-user-secret"
+				}
+			}
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(dir2, "config.json"), []byte(configuredLegacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mgr2, err := NewManager(dir2)
+	if err != nil {
+		t.Fatalf("NewManager dir2: %v", err)
+	}
+	ds2, ok := mgr2.GetAdapter("claude-deepseek")
+	if !ok || ds2.Builtin || ds2.Env["ANTHROPIC_AUTH_TOKEN"] != "sk-user-secret" {
+		t.Fatalf("expected configured legacy claude-deepseek preserved as custom (Builtin=false), got ok=%v ad=%+v", ok, ds2)
+	}
+	if err := mgr2.DeleteAdapter("claude-deepseek"); err != nil {
+		t.Fatalf("expected configured legacy claude-deepseek to be deletable: %v", err)
 	}
 }

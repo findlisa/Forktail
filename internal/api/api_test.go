@@ -660,3 +660,543 @@ func TestLeadAgentContextWindowAndOrchestrationAPI(t *testing.T) {
 		t.Fatalf("delete worker worktree: %d", rs.StatusCode)
 	}
 }
+
+func TestAvatarUploadServeAndLeadNameConfig(t *testing.T) {
+	ts, token, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/auth/session", strings.NewReader(`{"token":"`+token+`"}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("auth session failed: err=%v resp=%v", err, resp)
+	}
+	authCookie := resp.Cookies()[0]
+	resp.Body.Close()
+
+	// 1. Default config should have leadDisplayName="Lead" and built-in avatar presets.
+	cfgReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/config", nil)
+	cfgReq.AddCookie(authCookie)
+	cfgResp, err := http.DefaultClient.Do(cfgReq)
+	if err != nil || cfgResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/config failed: err=%v status=%v", err, cfgResp)
+	}
+	var cfgPayload struct {
+		Config config.Config `json:"config"`
+	}
+	_ = json.NewDecoder(cfgResp.Body).Decode(&cfgPayload)
+	cfgResp.Body.Close()
+	if cfgPayload.Config.LeadDisplayName != "Lead" || cfgPayload.Config.LeadAvatar == "" || cfgPayload.Config.UserAvatar == "" || cfgPayload.Config.WorkerAvatar == "" {
+		t.Fatalf("unexpected default lead name/avatars: %+v", cfgPayload.Config)
+	}
+
+	// 2. Upload a minimal 1x1 PNG custom avatar for lead via multipart form.
+	png1x1, err := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mbuf bytes.Buffer
+	mw := multipart.NewWriter(&mbuf)
+	fw, _ := mw.CreateFormFile("file", "my-lead.png")
+	_, _ = fw.Write(png1x1)
+	_ = mw.Close()
+
+	upReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/avatars/lead", &mbuf)
+	upReq.Header.Set("Content-Type", mw.FormDataContentType())
+	upReq.AddCookie(authCookie)
+	upResp, err := http.DefaultClient.Do(upReq)
+	if err != nil || upResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/avatars/lead failed: err=%v status=%v", err, upResp)
+	}
+	var upOut struct {
+		URL    string        `json:"url"`
+		Config config.Config `json:"config"`
+	}
+	_ = json.NewDecoder(upResp.Body).Decode(&upOut)
+	upResp.Body.Close()
+	if !strings.HasPrefix(upOut.URL, "/api/avatars/lead_") || upOut.Config.LeadAvatar != upOut.URL {
+		t.Fatalf("unexpected avatar upload response: %+v", upOut)
+	}
+
+	// 3. Fetch the served avatar image back.
+	getReq, _ := http.NewRequest(http.MethodGet, ts.URL+upOut.URL, nil)
+	getReq.AddCookie(authCookie)
+	getResp, err := http.DefaultClient.Do(getReq)
+	if err != nil || getResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s failed: err=%v status=%v", upOut.URL, err, getResp)
+	}
+	gotBytes, _ := io.ReadAll(getResp.Body)
+	getResp.Body.Close()
+	if !bytes.Equal(gotBytes, png1x1) {
+		t.Fatalf("served avatar bytes mismatch: got %d bytes", len(gotBytes))
+	}
+
+	// 4. Reject invalid role.
+	badReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/avatars/admin", strings.NewReader(`{}`))
+	badReq.Header.Set("Content-Type", "application/json")
+	badReq.AddCookie(authCookie)
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil || badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid avatar role, got err=%v status=%v", err, badResp)
+	}
+	badResp.Body.Close()
+}
+
+func TestNotificationsAndFontPresetConfig(t *testing.T) {
+	ts, token, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/auth/session", strings.NewReader(`{"token":"`+token+`"}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("auth session failed: err=%v resp=%v", err, resp)
+	}
+	authCookie := resp.Cookies()[0]
+	resp.Body.Close()
+
+	// 1. Default config includes fontPreset="modern" and notification preferences.
+	getCfg := func() config.Config {
+		r, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/config", nil)
+		r.AddCookie(authCookie)
+		res, err := http.DefaultClient.Do(r)
+		if err != nil || res.StatusCode != http.StatusOK {
+			t.Fatalf("GET /api/config failed: err=%v status=%v", err, res)
+		}
+		defer res.Body.Close()
+		var payload struct {
+			Config config.Config `json:"config"`
+		}
+		_ = json.NewDecoder(res.Body).Decode(&payload)
+		return payload.Config
+	}
+
+	cfg := getCfg()
+	if cfg.FontPreset != "modern" || !cfg.NotifyDesktop || cfg.NotifySound || cfg.NotifyWorkerDone {
+		t.Fatalf("unexpected default font/notify config: %+v", cfg)
+	}
+
+	// 2. Update fontPreset and notification toggles via PUT /api/config.
+	cfg.FontPreset = "clean"
+	cfg.NotifySound = true
+	cfg.NotifyWorkerDone = true
+	cfgBytes, _ := json.Marshal(cfg)
+	putReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/config", bytes.NewReader(cfgBytes))
+	putReq.Header.Set("Content-Type", "application/json")
+	putReq.AddCookie(authCookie)
+	putResp, err := http.DefaultClient.Do(putReq)
+	if err != nil || putResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /api/config failed: err=%v status=%v", err, putResp)
+	}
+	putResp.Body.Close()
+
+	cfg2 := getCfg()
+	if cfg2.FontPreset != "clean" || !cfg2.NotifySound || !cfg2.NotifyWorkerDone {
+		t.Fatalf("font/notify config did not persist: %+v", cfg2)
+	}
+
+	// 3. Notifications endpoint starts empty and supports read / read-all cleanly.
+	listNotifs := func() []NotificationItem {
+		r, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/notifications", nil)
+		r.AddCookie(authCookie)
+		res, err := http.DefaultClient.Do(r)
+		if err != nil || res.StatusCode != http.StatusOK {
+			t.Fatalf("GET /api/notifications failed: err=%v status=%v", err, res)
+		}
+		defer res.Body.Close()
+		var out struct {
+			Notifications []NotificationItem `json:"notifications"`
+		}
+		_ = json.NewDecoder(res.Body).Decode(&out)
+		return out.Notifications
+	}
+	if items := listNotifs(); len(items) != 0 {
+		t.Fatalf("expected 0 initial notifications, got %+v", items)
+	}
+
+	raReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/notifications/read-all", nil)
+	raReq.AddCookie(authCookie)
+	raResp, err := http.DefaultClient.Do(raReq)
+	if err != nil || raResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/notifications/read-all failed: err=%v status=%v", err, raResp)
+	}
+	raResp.Body.Close()
+}
+
+func TestFSListAndWorkspaceCleanupAPI(t *testing.T) {
+	ts, token, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/auth/session", strings.NewReader(`{"token":"`+token+`"}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("auth session failed: err=%v resp=%v", err, resp)
+	}
+	authCookie := resp.Cookies()[0]
+	resp.Body.Close()
+
+	// 1. Create a temp folder with a .git subfolder and verify GET /api/fs/list marks it isGit=true.
+	tmpParent := t.TempDir()
+	gitSub := filepath.Join(tmpParent, "alpha-git-repo")
+	plainSub := filepath.Join(tmpParent, "plain-dir")
+	_ = os.MkdirAll(filepath.Join(gitSub, ".git"), 0o755)
+	_ = os.MkdirAll(plainSub, 0o755)
+
+	fsReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/fs/list?path="+strings.ReplaceAll(tmpParent, `\`, `/`), nil)
+	fsReq.AddCookie(authCookie)
+	fsResp, err := http.DefaultClient.Do(fsReq)
+	if err != nil || fsResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/fs/list failed: err=%v status=%v", err, fsResp)
+	}
+	var fsOut struct {
+		Entries []DirEntry `json:"entries"`
+	}
+	_ = json.NewDecoder(fsResp.Body).Decode(&fsOut)
+	fsResp.Body.Close()
+	if len(fsOut.Entries) != 2 || fsOut.Entries[0].Name != "alpha-git-repo" || !fsOut.Entries[0].IsGit {
+		t.Fatalf("expected git repo first with isGit=true, got %+v", fsOut.Entries)
+	}
+
+	// 2. Verify drives root listing succeeds on Windows.
+	rootReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/fs/list", nil)
+	rootReq.AddCookie(authCookie)
+	rootResp, err := http.DefaultClient.Do(rootReq)
+	if err != nil || rootResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/fs/list (root) failed: err=%v status=%v", err, rootResp)
+	}
+	rootResp.Body.Close()
+}
+
+func TestCleanGeneratedTitleAndSubWorkerFilePreview(t *testing.T) {
+	// 1. cleanGeneratedTitle trims markdown, quotes, labels, and punctuation cleanly.
+	cases := map[string]string{
+		"标题：「修复登录 500 报错」。":   "修复登录 500 报错",
+		"**优化侧边栏布局**\n更多说明":   "优化侧边栏布局",
+		"`Add OpenCode 2 CLI`": "Add OpenCode 2 CLI",
+	}
+	for in, want := range cases {
+		if got := cleanGeneratedTitle(in); got != want {
+			t.Fatalf("cleanGeneratedTitle(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	// 2. GET /api/repos/{id}/file resolves files created inside a child sub-worker worktree
+	//    (both relative path and absolute path) while still rejecting outside paths.
+	ts, token, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/auth/session", strings.NewReader(`{"token":"`+token+`"}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("auth session failed: err=%v resp=%v", err, resp)
+	}
+	authCookie := resp.Cookies()[0]
+	resp.Body.Close()
+
+	// Create a real temp git repo and a child worktree.
+	repoDir := initTempGitRepo(t)
+	addReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/repos", strings.NewReader(`{"rootPath":`+mustJSONStr(repoDir)+`}`))
+	addReq.Header.Set("Content-Type", "application/json")
+	addReq.AddCookie(authCookie)
+	addResp, err := http.DefaultClient.Do(addReq)
+	if err != nil || addResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/repos failed: err=%v status=%v", err, addResp)
+	}
+	var addOut struct {
+		Repo store.Repo `json:"repo"`
+	}
+	_ = json.NewDecoder(addResp.Body).Decode(&addOut)
+	addResp.Body.Close()
+
+	wtReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/worktrees", strings.NewReader(`{"repoId":"`+addOut.Repo.ID+`","name":"worker-docs"}`))
+	wtReq.Header.Set("Content-Type", "application/json")
+	wtReq.AddCookie(authCookie)
+	wtResp, err := http.DefaultClient.Do(wtReq)
+	if err != nil || wtResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/worktrees failed: err=%v status=%v", err, wtResp)
+	}
+	var wtOut struct {
+		Worktree store.Worktree `json:"worktree"`
+	}
+	_ = json.NewDecoder(wtResp.Body).Decode(&wtOut)
+	wtResp.Body.Close()
+
+	// Write a new file ONLY inside the child worktree (not in main repoDir).
+	workerFile := filepath.Join(wtOut.Worktree.Path, "docs", "worker-report.md")
+	_ = os.MkdirAll(filepath.Dir(workerFile), 0o755)
+	_ = os.WriteFile(workerFile, []byte("# Sub-Worker Report\nHello from child worktree!"), 0o644)
+
+	// 2a. Relative path via /api/repos/{id}/file resolves to child worktree!
+	r1, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/repos/"+addOut.Repo.ID+"/file?path=docs/worker-report.md", nil)
+	r1.AddCookie(authCookie)
+	res1, err := http.DefaultClient.Do(r1)
+	if err != nil || res1.StatusCode != http.StatusOK {
+		t.Fatalf("GET repo file (relative child worker file) failed: err=%v status=%v", err, res1)
+	}
+	var fc1 WorkspaceFileContent
+	_ = json.NewDecoder(res1.Body).Decode(&fc1)
+	res1.Body.Close()
+	if !strings.Contains(fc1.Content, "Hello from child worktree!") || fc1.SourceWorktree != "worker-docs" {
+		t.Fatalf("unexpected child worktree relative preview: %+v", fc1)
+	}
+
+	// 2b. Absolute path inside child worktree also resolves safely!
+	r2, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/repos/"+addOut.Repo.ID+"/file?path="+strings.ReplaceAll(workerFile, `\`, `/`), nil)
+	r2.AddCookie(authCookie)
+	res2, err := http.DefaultClient.Do(r2)
+	if err != nil || res2.StatusCode != http.StatusOK {
+		t.Fatalf("GET repo file (abs child worker file) failed: err=%v status=%v", err, res2)
+	}
+	res2.Body.Close()
+
+	// 2c. Arbitrary host file outside repo & worktrees MUST still be rejected.
+	outsideFile := filepath.Join(t.TempDir(), "secret.txt")
+	_ = os.WriteFile(outsideFile, []byte("top-secret"), 0o644)
+	r3, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/repos/"+addOut.Repo.ID+"/file?path="+strings.ReplaceAll(outsideFile, `\`, `/`), nil)
+	r3.AddCookie(authCookie)
+	res3, err := http.DefaultClient.Do(r3)
+	if err != nil || res3.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for outside path, got err=%v status=%v", err, res3)
+	}
+	res3.Body.Close()
+
+	// 2d. Bare filename (e.g. `worker-report.md` or with `#L1-L5` anchor) resolves into nested worktree dir!
+	r4, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/repos/"+addOut.Repo.ID+"/file?path=worker-report.md%23L1-L5", nil)
+	r4.AddCookie(authCookie)
+	res4, err := http.DefaultClient.Do(r4)
+	if err != nil || res4.StatusCode != http.StatusOK {
+		t.Fatalf("GET repo file (bare filename + anchor) failed: err=%v status=%v", err, res4)
+	}
+	var fc4 WorkspaceFileContent
+	_ = json.NewDecoder(res4.Body).Decode(&fc4)
+	res4.Body.Close()
+	if fc4.Path != "docs/worker-report.md" || fc4.SourceWorktree != "worker-docs" {
+		t.Fatalf("unexpected bare filename preview result: %+v", fc4)
+	}
+
+	// 2e. Leading-slash absolute-looking non-existent path like `/etc/passwd` still returns 400.
+	r5, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/repos/"+addOut.Repo.ID+"/file?path=/etc/passwd", nil)
+	r5.AddCookie(authCookie)
+	res5, err := http.DefaultClient.Do(r5)
+	if err != nil || res5.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for /etc/passwd, got err=%v status=%v", err, res5)
+	}
+	res5.Body.Close()
+}
+
+func TestV04SkillsCompactMemoryAndDataDirRelocationAPI(t *testing.T) {
+	ts, token, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/auth/session", strings.NewReader(`{"token":"`+token+`"}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("auth session failed: err=%v resp=%v", err, resp)
+	}
+	authCookie := resp.Cookies()[0]
+	resp.Body.Close()
+
+	// 1. Skills list + custom create + disable + delete
+	skReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/skills", nil)
+	skReq.AddCookie(authCookie)
+	skResp, err := http.DefaultClient.Do(skReq)
+	if err != nil || skResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/skills failed: err=%v status=%v", err, skResp)
+	}
+	var skList struct {
+		Skills    []map[string]any `json:"skills"`
+		Templates []map[string]any `json:"templates"`
+	}
+	_ = json.NewDecoder(skResp.Body).Decode(&skList)
+	skResp.Body.Close()
+	if len(skList.Skills) < 8 || len(skList.Templates) < 3 {
+		t.Fatalf("expected builtin skills & templates, got skills=%d templates=%d", len(skList.Skills), len(skList.Templates))
+	}
+
+	createSkillReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/skills", strings.NewReader(`{"id":"custom-check","content":"---\nname: 自定义检查\ndescription: 测试技能\n---\n\n内容"}`))
+	createSkillReq.Header.Set("Content-Type", "application/json")
+	createSkillReq.AddCookie(authCookie)
+	createSkillResp, err := http.DefaultClient.Do(createSkillReq)
+	if err != nil || createSkillResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/skills failed: err=%v status=%v", err, createSkillResp)
+	}
+	createSkillResp.Body.Close()
+
+	delSkillReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/skills/custom-check", nil)
+	delSkillReq.AddCookie(authCookie)
+	delSkillResp, err := http.DefaultClient.Do(delSkillReq)
+	if err != nil || delSkillResp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE /api/skills/custom-check failed: err=%v status=%v", err, delSkillResp)
+	}
+	delSkillResp.Body.Close()
+
+	// 2. Lead session compact + Lead MEMORY.md read/write
+	repoDir := initTempGitRepo(t)
+	addReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/repos", strings.NewReader(`{"rootPath":`+mustJSONStr(repoDir)+`}`))
+	addReq.Header.Set("Content-Type", "application/json")
+	addReq.AddCookie(authCookie)
+	addResp, err := http.DefaultClient.Do(addReq)
+	if err != nil || addResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/repos failed: err=%v status=%v", err, addResp)
+	}
+	var addOut struct {
+		Repo store.Repo `json:"repo"`
+	}
+	_ = json.NewDecoder(addResp.Body).Decode(&addOut)
+	addResp.Body.Close()
+
+	leadReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/repos/"+addOut.Repo.ID+"/lead", nil)
+	leadReq.AddCookie(authCookie)
+	leadResp, err := http.DefaultClient.Do(leadReq)
+	if err != nil || (leadResp.StatusCode != http.StatusOK && leadResp.StatusCode != http.StatusCreated) {
+		t.Fatalf("POST /api/repos/{id}/lead failed: err=%v status=%v", err, leadResp)
+	}
+	var leadOut struct {
+		Session store.Session `json:"session"`
+	}
+	_ = json.NewDecoder(leadResp.Body).Decode(&leadOut)
+	leadResp.Body.Close()
+
+	compactReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/sessions/"+leadOut.Session.ID+"/compact", nil)
+	compactReq.AddCookie(authCookie)
+	compactResp, err := http.DefaultClient.Do(compactReq)
+	if err != nil || compactResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/sessions/{id}/compact failed: err=%v status=%v", err, compactResp)
+	}
+	var compactOut struct {
+		Session store.Session `json:"session"`
+		Memory  string        `json:"memory"`
+	}
+	_ = json.NewDecoder(compactResp.Body).Decode(&compactOut)
+	compactResp.Body.Close()
+	if compactOut.Session.CLISession != "" || compactOut.Session.ContextTokens != 0 || compactOut.Memory == "" {
+		t.Fatalf("unexpected compact output: %+v", compactOut)
+	}
+
+	putMemReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/repos/"+addOut.Repo.ID+"/lead/memory", strings.NewReader(`{"memory":"# 项目记忆\n- 已完成核心模块"}`))
+	putMemReq.Header.Set("Content-Type", "application/json")
+	putMemReq.AddCookie(authCookie)
+	putMemResp, err := http.DefaultClient.Do(putMemReq)
+	if err != nil || putMemResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /api/repos/{id}/lead/memory failed: err=%v status=%v", err, putMemResp)
+	}
+	putMemResp.Body.Close()
+
+	getMemReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/repos/"+addOut.Repo.ID+"/lead/memory", nil)
+	getMemReq.AddCookie(authCookie)
+	getMemResp, err := http.DefaultClient.Do(getMemReq)
+	if err != nil || getMemResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/repos/{id}/lead/memory failed: err=%v status=%v", err, getMemResp)
+	}
+	var memOut struct {
+		Memory string `json:"memory"`
+	}
+	_ = json.NewDecoder(getMemResp.Body).Decode(&memOut)
+	getMemResp.Body.Close()
+	if !strings.Contains(memOut.Memory, "已完成核心模块") {
+		t.Fatalf("unexpected lead memory: %+v", memOut)
+	}
+
+	// 2b. Verify sub-worker inherits ALL Lead settings (adapterId, model, contextWindow, effort, permissionMode)
+	patchLeadReq, _ := http.NewRequest(http.MethodPatch, ts.URL+"/api/sessions/"+leadOut.Session.ID, strings.NewReader(`{"model":"claude-opus-4-6","contextWindow":1000000,"effort":"high","permissionMode":"acceptEdits"}`))
+	patchLeadReq.Header.Set("Content-Type", "application/json")
+	patchLeadReq.AddCookie(authCookie)
+	patchLeadResp, err := http.DefaultClient.Do(patchLeadReq)
+	if err != nil || patchLeadResp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH lead session failed: err=%v status=%v", err, patchLeadResp)
+	}
+	patchLeadResp.Body.Close()
+
+	w1Req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/orchestration/workers", strings.NewReader(`{"repoId":"`+addOut.Repo.ID+`","parentSessionId":"`+leadOut.Session.ID+`","name":"inherit-check"}`))
+	w1Req.Header.Set("Content-Type", "application/json")
+	w1Req.AddCookie(authCookie)
+	w1Resp, err := http.DefaultClient.Do(w1Req)
+	if err != nil || w1Resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/orchestration/workers (inherit) failed: err=%v status=%v", err, w1Resp)
+	}
+	var w1Out struct {
+		Session store.Session `json:"session"`
+	}
+	_ = json.NewDecoder(w1Resp.Body).Decode(&w1Out)
+	w1Resp.Body.Close()
+	if w1Out.Session.Model != "claude-opus-4-6" || w1Out.Session.ContextWindow != 1000000 || w1Out.Session.Effort != "high" || w1Out.Session.PermissionMode != "acceptEdits" {
+		t.Fatalf("expected worker to inherit full Lead settings, got %+v", w1Out.Session)
+	}
+
+	// 2c. Verify fixed worker strategy applies configured engine, model, contextWindow, effort & permissionMode
+	getCfgReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/config", nil)
+	getCfgReq.AddCookie(authCookie)
+	getCfgResp, _ := http.DefaultClient.Do(getCfgReq)
+	var curCfg struct {
+		Config config.Config `json:"config"`
+	}
+	_ = json.NewDecoder(getCfgResp.Body).Decode(&curCfg)
+	getCfgResp.Body.Close()
+	curCfg.Config.WorkerModelStrategy = "fixed"
+	curCfg.Config.WorkerDefaultAdapterID = "codebuddy"
+	curCfg.Config.WorkerDefaultModel = "hy4flash-free"
+	curCfg.Config.WorkerDefaultContextWindow = 200000
+	curCfg.Config.WorkerDefaultEffort = "low"
+	curCfg.Config.WorkerDefaultPermissionMode = "plan"
+	cfgJSON, _ := json.Marshal(curCfg.Config)
+	putCfgReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/config", bytes.NewReader(cfgJSON))
+	putCfgReq.Header.Set("Content-Type", "application/json")
+	putCfgReq.AddCookie(authCookie)
+	putCfgResp, err := http.DefaultClient.Do(putCfgReq)
+	if err != nil || putCfgResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /api/config (fixed worker) failed: err=%v status=%v", err, putCfgResp)
+	}
+	putCfgResp.Body.Close()
+
+	w2Req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/orchestration/workers", strings.NewReader(`{"repoId":"`+addOut.Repo.ID+`","name":"fixed-check"}`))
+	w2Req.Header.Set("Content-Type", "application/json")
+	w2Req.AddCookie(authCookie)
+	w2Resp, err := http.DefaultClient.Do(w2Req)
+	if err != nil || w2Resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/orchestration/workers (fixed) failed: err=%v status=%v", err, w2Resp)
+	}
+	var w2Out struct {
+		Session store.Session `json:"session"`
+	}
+	_ = json.NewDecoder(w2Resp.Body).Decode(&w2Out)
+	w2Resp.Body.Close()
+	if w2Out.Session.AdapterID != "codebuddy" || w2Out.Session.Model != "hy4flash-free" || w2Out.Session.ContextWindow != 200000 || w2Out.Session.Effort != "low" || w2Out.Session.PermissionMode != "plan" {
+		t.Fatalf("expected worker to use fixed settings, got %+v", w2Out.Session)
+	}
+
+	// 3. Relocate dataDir via POST /api/system/data-dir and verify onboardingCompleted=true & DB persisted.
+	newDataDir := filepath.Join(t.TempDir(), "custom-cove-home")
+	relocReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/system/data-dir", strings.NewReader(`{"dataDir":`+mustJSONStr(newDataDir)+`,"markOnboarded":true}`))
+	relocReq.Header.Set("Content-Type", "application/json")
+	relocReq.AddCookie(authCookie)
+	relocResp, err := http.DefaultClient.Do(relocReq)
+	if err != nil || relocResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/system/data-dir failed: err=%v status=%v", err, relocResp)
+	}
+	var relocOut struct {
+		Config    config.Config `json:"config"`
+		DataDir   string        `json:"dataDir"`
+		Relocated bool          `json:"relocated"`
+	}
+	_ = json.NewDecoder(relocResp.Body).Decode(&relocOut)
+	relocResp.Body.Close()
+	if !relocOut.Relocated || !relocOut.Config.OnboardingCompleted || !strings.EqualFold(filepath.Clean(relocOut.DataDir), filepath.Clean(newDataDir)) {
+		t.Fatalf("unexpected relocate response: %+v", relocOut)
+	}
+	// Verify repo still readable after SQLite relocation!
+	reposReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/repos", nil)
+	reposReq.AddCookie(authCookie)
+	reposResp, err := http.DefaultClient.Do(reposReq)
+	if err != nil || reposResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/repos after relocate failed: err=%v status=%v", err, reposResp)
+	}
+	reposResp.Body.Close()
+}
+
+func mustJSONStr(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}

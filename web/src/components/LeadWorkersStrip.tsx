@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   ArrowUpRight,
   Bot,
@@ -10,6 +10,7 @@ import {
   Send,
   X,
 } from 'lucide-react';
+import { getAdapterDisplayDefault, getAdapterModelInfos } from '../api';
 import type { AdapterStatus, WorkerSummary } from '../types';
 
 interface LeadWorkersStripProps {
@@ -64,14 +65,25 @@ export const LeadWorkersStrip: React.FC<LeadWorkersStripProps> = ({
 }) => {
   const [dispatchOpen, setDispatchOpen] = useState(false);
   const [name, setName] = useState('');
+  const activeAdapters = useMemo(() => {
+    const avail = adapters.filter((a) => a.available && a.kind !== 'shell');
+    return avail.length > 0 ? avail : adapters.filter((a) => a.kind !== 'shell');
+  }, [adapters]);
+
   const [adapterId, setAdapterId] = useState(
-    () => adapters.find((a) => a.id === 'claude-deepseek')?.id || adapters[0]?.id || 'claude-deepseek',
+    () =>
+      adapters.find((a) => a.id === 'claude' && a.available)?.id ||
+      adapters.find((a) => a.available && a.kind !== 'shell')?.id ||
+      adapters[0]?.id ||
+      'claude',
   );
   const [model, setModel] = useState('');
   const [prompt, setPrompt] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
   const selectedAdapter = adapters.find((a) => a.id === adapterId);
+  const selectedModelOptions = getAdapterModelInfos(selectedAdapter);
+  const selectedDefaultModel = getAdapterDisplayDefault(selectedAdapter);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -174,24 +186,31 @@ export const LeadWorkersStrip: React.FC<LeadWorkersStripProps> = ({
                   color: 'var(--text-primary)',
                 }}
               >
-                {adapters.map((ad) => (
+                {activeAdapters.map((ad) => (
                   <option key={ad.id} value={ad.id}>
                     {ad.name}
                   </option>
                 ))}
               </select>
-              <input
-                type="text"
+              <select
                 value={model}
                 onChange={(e) => setModel(e.target.value)}
-                placeholder={selectedAdapter?.defaultModel || '默认模型'}
                 className="px-2.5 py-1.5 rounded-lg border text-[12.5px] font-mono outline-none"
                 style={{
                   background: 'var(--bg-canvas)',
                   borderColor: 'var(--border)',
                   color: 'var(--text-primary)',
                 }}
-              />
+              >
+                <option value="">
+                  {selectedDefaultModel ? `CLI 默认 (${selectedDefaultModel})` : '跟随 CLI 默认模型'}
+                </option>
+                {selectedModelOptions.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.id}
+                  </option>
+                ))}
+              </select>
             </div>
             <div className="flex items-center gap-2">
               <input

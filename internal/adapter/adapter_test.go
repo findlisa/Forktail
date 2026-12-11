@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -67,13 +68,20 @@ func TestBuildChatSpecs(t *testing.T) {
 		t.Fatal("powershell not found")
 	}
 
-	claudeDS := config.DefaultAdapters()["claude-deepseek"]
-	claudeDS.Command = shellExe
+	claudeDS := config.AdapterConfig{
+		ID:      "claude-deepseek",
+		Name:    "Claude Code (DeepSeek Gateway)",
+		Kind:    "claude-deepseek",
+		Command: shellExe,
+		Env: map[string]string{
+			"ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
+		},
+	}
 	spec, err := BuildChatSpec(claudeDS, `C:\work`, "explain code", "deepseek-reasoner", "sess-prev-1")
 	if err != nil {
 		t.Fatalf("BuildChatSpec(claude-deepseek) failed: %v", err)
 	}
-	if !slices.Contains(spec.Args, "--output-format") || !slices.Contains(spec.Args, "stream-json") || !slices.Contains(spec.Args, "--resume") {
+	if !slices.Contains(spec.Args, "--output-format") || !slices.Contains(spec.Args, "stream-json") || !slices.Contains(spec.Args, "--resume") || !slices.Contains(spec.Args, "--include-partial-messages") {
 		t.Fatalf("unexpected claude-deepseek args: %v", spec.Args)
 	}
 	if !slices.Contains(spec.Env, "ANTHROPIC_MODEL=deepseek-reasoner") {
@@ -118,19 +126,24 @@ func TestPermissionModeAndEffortPropagation(t *testing.T) {
 	}
 	assertFlagPair(t, spec.Args, "--effort", "high")
 
-	// 2. Claude DeepSeek: propagates --permission-mode, omits --effort for deepseek models
-	claudeDS := config.DefaultAdapters()["claude-deepseek"]
-	claudeDS.Command = shellExe
+	// 2. Claude DeepSeek: propagates --permission-mode and --autocompact, omits --effort for deepseek models
+	claudeDS := config.AdapterConfig{
+		ID:      "claude-deepseek",
+		Kind:    "claude-deepseek",
+		Command: shellExe,
+	}
 	dsSpec, err := BuildChatSpecWithOptions(claudeDS, `C:\work`, ChatOptions{
-		Prompt:         "explain",
-		Model:          "deepseek-chat",
-		PermissionMode: "plan",
-		Effort:         "high",
+		Prompt:            "explain",
+		Model:             "deepseek-chat",
+		PermissionMode:    "plan",
+		Effort:            "high",
+		AutoCompactTokens: 200000,
 	})
 	if err != nil {
 		t.Fatalf("BuildChatSpecWithOptions(claude-deepseek): %v", err)
 	}
 	assertFlagPair(t, dsSpec.Args, "--permission-mode", "plan")
+	assertFlagPair(t, dsSpec.Args, "--autocompact", "200000")
 	if slices.Contains(dsSpec.Args, "--effort") {
 		t.Fatalf("expected --effort to be omitted for deepseek-chat, got %v", dsSpec.Args)
 	}
@@ -184,8 +197,11 @@ func TestLeadSystemPromptAndDisallowedToolsPropagation(t *testing.T) {
 	}
 
 	// Claude-DeepSeek with --resume must still pass --append-system-prompt, --disallowedTools, and bypass flags.
-	claudeDS := config.DefaultAdapters()["claude-deepseek"]
-	claudeDS.Command = shellExe
+	claudeDS := config.AdapterConfig{
+		ID:      "claude-deepseek",
+		Kind:    "claude-deepseek",
+		Command: shellExe,
+	}
 	spec, err := BuildChatSpecWithOptions(claudeDS, `C:\work`, ChatOptions{
 		Prompt:             "fix bug",
 		Model:              "deepseek-chat",
@@ -204,6 +220,32 @@ func TestLeadSystemPromptAndDisallowedToolsPropagation(t *testing.T) {
 	if !slices.Contains(spec.Args, "--dangerously-skip-permissions") {
 		t.Fatalf("expected --dangerously-skip-permissions, got %v", spec.Args)
 	}
+
+	// CodeBuddy supports stream-json, --tools, --disallowedTools, --append-system-prompt, --effort, and --model.
+	cb := config.DefaultAdapters()["codebuddy"]
+	cb.Command = shellExe
+	cbSpec, err := BuildChatSpecWithOptions(cb, `C:\work`, ChatOptions{
+		Prompt:             "delegate task",
+		Model:              "hy4flash-free",
+		CLISession:         "cb-sess-9",
+		PermissionMode:     "bypassPermissions",
+		Effort:             "high",
+		AppendSystemPrompt: "LEAD PROMPT",
+		Tools:              []string{"Bash", "PowerShell", "Read", "Glob", "Grep"},
+		DisallowedTools:    []string{"Edit", "Write"},
+	})
+	if err != nil {
+		t.Fatalf("BuildChatSpecWithOptions(codebuddy): %v", err)
+	}
+	if cbSpec.Kind != "codebuddy" {
+		t.Fatalf("codebuddy kind = %q, want codebuddy", cbSpec.Kind)
+	}
+	assertFlagPair(t, cbSpec.Args, "--model", "hy4flash-free")
+	assertFlagPair(t, cbSpec.Args, "--resume", "cb-sess-9")
+	assertFlagPair(t, cbSpec.Args, "--effort", "high")
+	assertFlagPair(t, cbSpec.Args, "--tools", "Bash,PowerShell,Read,Glob,Grep")
+	assertFlagPair(t, cbSpec.Args, "--disallowedTools", "Edit,Write")
+	assertFlagPair(t, cbSpec.Args, "--append-system-prompt", "LEAD PROMPT")
 
 	// Non-Claude CLI (codex) prepends AppendSystemPrompt cleanly into the prompt argument.
 	codex := config.DefaultAdapters()["codex"]
@@ -233,4 +275,112 @@ func assertFlagPair(t *testing.T, args []string, flag, want string) {
 		}
 	}
 	t.Fatalf("flag %s %q not found in args %v", flag, want, args)
+}
+
+func TestParseCmdShimUnwrapping(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Native .exe shim (like npm @anthropic-ai/claude-code)
+	exeTarget := filepath.Join(dir, "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe")
+	if err := os.MkdirAll(filepath.Dir(exeTarget), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(exeTarget, []byte("stub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	claudeShim := "@ECHO off\r\nGOTO start\r\n:start\r\n\"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\"   %*\r\n"
+	inv, ok := parseCmdShim(filepath.Join(dir, "claude.cmd"), claudeShim)
+	if !ok {
+		t.Fatalf("expected claude.cmd shim to unwrap")
+	}
+	if !strings.EqualFold(inv.Executable, exeTarget) || len(inv.PrefixArgs) != 0 {
+		t.Fatalf("unexpected claude unwrap: %+v (want exe=%s)", inv, exeTarget)
+	}
+
+	// 2. Node JS script shim (like npm @tencent-ai/codebuddy-code)
+	jsTarget := filepath.Join(dir, "node_modules", "@tencent-ai", "codebuddy-code", "bin", "codebuddy")
+	if err := os.MkdirAll(filepath.Dir(jsTarget), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(jsTarget, []byte("#!/usr/bin/env node\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fakeNode := filepath.Join(dir, "node.exe")
+	if err := os.WriteFile(fakeNode, []byte("stub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cbShim := "@ECHO off\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\@tencent-ai\\codebuddy-code\\bin\\codebuddy\" %*\r\n"
+	inv2, ok2 := parseCmdShim(filepath.Join(dir, "codebuddy.cmd"), cbShim)
+	if !ok2 {
+		t.Fatalf("expected codebuddy.cmd shim to unwrap")
+	}
+	if !strings.EqualFold(inv2.Executable, fakeNode) || len(inv2.PrefixArgs) != 1 || !strings.EqualFold(inv2.PrefixArgs[0], jsTarget) {
+		t.Fatalf("unexpected codebuddy unwrap: %+v (want node=%s script=%s)", inv2, fakeNode, jsTarget)
+	}
+
+	// 3. Fallback batch arg sanitizer flattens newlines so cmd.exe cannot truncate trailing flags.
+	san := sanitizeBatchArgs(`C:\tools\custom.cmd`, []string{"-p", "line1\r\nline2\nline3", "--flag"})
+	if san[1] != "line1 line2 line3" {
+		t.Fatalf("sanitizeBatchArgs = %q, want %q", san[1], "line1 line2 line3")
+	}
+}
+
+func TestDynamicModelParsingHelpers(t *testing.T) {
+	// 1. DeepSeek / OpenAI / Anthropic /models JSON
+	dsJSON := []byte(`{"object":"list","data":[{"id":"deepseek-flash","name":"DeepSeek-V4.1-Flash","context_window":1048576},{"id":"deepseek-v4-pro","name":"DeepSeek-V4-Pro","context_window":1048576}]}`)
+	models, err := parseModelListJSON(dsJSON)
+	if err != nil {
+		t.Fatalf("parseModelListJSON: %v", err)
+	}
+	if len(models) != 2 || models[0].ID != "deepseek-flash" || models[0].ContextWindow != 1048576 {
+		t.Fatalf("unexpected parsed models: %+v", models)
+	}
+
+	// 2. CodeBuddy --help output parsing
+	helpText := `Options:
+  --model <model>   Model for the current session. Please provide the model ID. Currently supported: (hy4std, hy4flash-free, glm-5.4, deepseek-v4-pro)
+  --effort <level>  Reasoning effort level`
+	b := newCatalogBuilder("codebuddy")
+	discoverFromHelpText(helpText, b)
+	if len(b.cat.Models) != 4 || b.cat.Models[0].ID != "hy4std" || b.cat.Models[3].ID != "deepseek-v4-pro" {
+		t.Fatalf("unexpected help models: %+v", b.cat.Models)
+	}
+
+	// 3. Anthropic-compatible base URL endpoint expansion
+	eps := anthropicModelEndpoints("https://api.deepseek.com/anthropic")
+	if !slices.Contains(eps, "https://api.deepseek.com/models") {
+		t.Fatalf("expected https://api.deepseek.com/models in endpoints: %v", eps)
+	}
+}
+
+func TestOpenCode2BuildChatSpec(t *testing.T) {
+	shellExe, ok := ResolveCommand(config.DefaultAdapters()["shell"])
+	if !ok {
+		t.Skip("powershell not found")
+	}
+	oc := config.DefaultAdapters()["opencode"]
+	oc.Command = shellExe
+
+	spec, err := BuildChatSpecWithOptions(oc, `C:\work`, ChatOptions{
+		Prompt:         "fix login timeout",
+		Model:          "anthropic/claude-sonnet-4",
+		CLISession:     "ses_abc123",
+		PermissionMode: "plan",
+	})
+	if err != nil {
+		t.Fatalf("BuildChatSpecWithOptions(opencode): %v", err)
+	}
+	if spec.Kind != "opencode" {
+		t.Fatalf("opencode kind = %q, want opencode", spec.Kind)
+	}
+	if len(spec.Args) == 0 || spec.Args[0] != "run" {
+		t.Fatalf("expected opencode run subcommand, got %v", spec.Args)
+	}
+	assertFlagPair(t, spec.Args, "--format", "json")
+	assertFlagPair(t, spec.Args, "--session", "ses_abc123")
+	assertFlagPair(t, spec.Args, "--model", "anthropic/claude-sonnet-4")
+	assertFlagPair(t, spec.Args, "--agent", "plan")
+	if spec.Args[len(spec.Args)-1] != "fix login timeout" {
+		t.Fatalf("expected prompt as final arg, got %v", spec.Args)
+	}
 }

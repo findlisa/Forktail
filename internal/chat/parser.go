@@ -162,11 +162,15 @@ type ParseResult struct {
 
 // StreamParser incrementally parses CLI JSON-lines or plain text lines into Chat cards.
 type StreamParser struct {
-	kind           string
-	stepSeq        int
-	taskSeq        int
-	seenTextStream bool
-	todos          []TodoItem
+	kind                  string
+	stepSeq               int
+	taskSeq               int
+	seenTextStream        bool
+	seenThinkingStream    bool
+	needsParagraphBreak   bool
+	activeThinkingStepID  string
+	thinkingBuf           strings.Builder
+	todos                 []TodoItem
 }
 
 // NewStreamParser creates a line parser for the given adapter kind.
@@ -232,12 +236,131 @@ func (p *StreamParser) parseJSONEvent(obj map[string]any) (ParseResult, bool) {
 	if sid, _ := obj["session_id"].(string); sid != "" {
 		res.CLISessionID = sid
 	}
+	if sid, _ := obj["sessionID"].(string); sid != "" && res.CLISessionID == "" {
+		res.CLISessionID = sid
+	}
 	if tid, _ := obj["thread_id"].(string); tid != "" && res.CLISessionID == "" {
 		res.CLISessionID = tid
 	}
 
 	switch evType {
-	case "system", "init", "thread.started":
+	case "system", "init", "thread.started", "step_start":
+		return res, true
+
+	case "stream_event":
+		// Claude Code & CodeBuddy `--include-partial-messages` wrap raw Anthropic SSE events inside `event`.
+		if inner, ok := obj["event"].(map[string]any); ok {
+			innerRes, handled := p.parseJSONEvent(inner)
+			if innerRes.CLISessionID == "" && res.CLISessionID != "" {
+				innerRes.CLISessionID = res.CLISessionID
+			}
+			return innerRes, handled
+		}
+		return res, true
+
+	case "content_block_start":
+		if cb, ok := obj["content_block"].(map[string]any); ok {
+			cbt, _ := cb["type"].(string)
+			switch cbt {
+			case "thinking":
+				p.stepSeq++
+				p.activeThinkingStepID = fmt.Sprintf("thought-stream-%d", p.stepSeq)
+				p.thinkingBuf.Reset()
+				p.seenThinkingStream = true
+				p.addStep(&res, Step{
+					ID:     p.activeThinkingStepID,
+					Kind:   "thought",
+					Name:   "Thinking",
+					Status: "running",
+				})
+			case "tool_use":
+				id, _ := cb["id"].(string)
+				if id == "" {
+					p.stepSeq++
+					id = fmt.Sprintf("tool-%d", p.stepSeq)
+				}
+				name, _ := cb["name"].(string)
+				if name == "" {
+					name = "Tool"
+				}
+				p.addStep(&res, Step{
+					ID:     id,
+					Kind:   "tool",
+					Name:   name,
+					Status: "running",
+				})
+			}
+		}
+		return res, true
+
+	case "content_block_stop":
+		if p.activeThinkingStepID != "" {
+			p.addStep(&res, Step{
+				ID:     p.activeThinkingStepID,
+				Kind:   "thought",
+				Name:   "Thinking",
+				Output: truncateStr(p.thinkingBuf.String(), 2000),
+				Status: "done",
+			})
+			p.activeThinkingStepID = ""
+			p.thinkingBuf.Reset()
+		}
+		return res, true
+
+	case "text":
+		// OpenCode 2 JSONL text event: {"type":"text","sessionID":"ses_...","part":{"type":"text","text":"..."}}
+		if part, ok := obj["part"].(map[string]any); ok {
+			if txt, _ := part["text"].(string); txt != "" {
+				p.seenTextStream = true
+				res.TextDelta = txt
+				return res, true
+			}
+		}
+		if txt, _ := obj["text"].(string); txt != "" {
+			p.seenTextStream = true
+			res.TextDelta = txt
+			return res, true
+		}
+		return res, true
+
+	case "reasoning":
+		if part, ok := obj["part"].(map[string]any); ok {
+			if txt, _ := part["text"].(string); txt != "" {
+				p.stepSeq++
+				p.addStep(&res, Step{
+					ID:     fmt.Sprintf("reason-%d", p.stepSeq),
+					Kind:   "thought",
+					Name:   "Thinking",
+					Output: truncateStr(txt, 1500),
+					Status: "done",
+				})
+			}
+		}
+		return res, true
+
+	case "step_finish":
+		// OpenCode 2 JSONL step_finish event with part.tokens
+		if part, ok := obj["part"].(map[string]any); ok {
+			if tokensObj, ok := part["tokens"].(map[string]any); ok {
+				inT := firstIntFromMap(tokensObj, "input", "input_tokens", "inputTokens")
+				outT := firstIntFromMap(tokensObj, "output", "output_tokens", "outputTokens")
+				outT += firstIntFromMap(tokensObj, "reasoning")
+				var cacheR, cacheW int
+				if cacheObj, ok := tokensObj["cache"].(map[string]any); ok {
+					cacheR = firstIntFromMap(cacheObj, "read")
+					cacheW = firstIntFromMap(cacheObj, "write")
+				}
+				if inT > 0 || outT > 0 || cacheR > 0 || cacheW > 0 {
+					res.Usage = &Usage{
+						InputTokens:         inT,
+						OutputTokens:        outT,
+						CacheReadTokens:     cacheR,
+						CacheCreationTokens: cacheW,
+					}
+					res.UsageNote = fmt.Sprintf("tokens: %d in / %d out", inT+cacheR+cacheW, outT)
+				}
+			}
+		}
 		return res, true
 
 	case "tool_progress":
@@ -270,6 +393,9 @@ func (p *StreamParser) parseJSONEvent(obj map[string]any) (ParseResult, bool) {
 		return res, true
 
 	case "message_start":
+		if p.seenTextStream {
+			p.needsParagraphBreak = true
+		}
 		if msg, ok := obj["message"].(map[string]any); ok {
 			if usageObj, ok := msg["usage"].(map[string]any); ok {
 				if u := extractUsageMap(usageObj); u != nil {
@@ -294,17 +420,31 @@ func (p *StreamParser) parseJSONEvent(obj map[string]any) (ParseResult, bool) {
 			case "text_delta":
 				if txt, _ := delta["text"].(string); txt != "" {
 					p.seenTextStream = true
+					if p.needsParagraphBreak {
+						p.needsParagraphBreak = false
+						if !strings.HasPrefix(txt, "\n") {
+							txt = "\n\n" + txt
+						}
+					}
 					res.TextDelta = txt
 				}
 			case "thinking_delta":
 				if th, _ := delta["thinking"].(string); th != "" {
-					p.stepSeq++
+					p.seenThinkingStream = true
+					if p.activeThinkingStepID == "" {
+						p.stepSeq++
+						p.activeThinkingStepID = fmt.Sprintf("thought-stream-%d", p.stepSeq)
+						p.thinkingBuf.Reset()
+					}
+					if p.thinkingBuf.Len() < 4000 {
+						p.thinkingBuf.WriteString(th)
+					}
 					p.addStep(&res, Step{
-						ID:     "thinking",
+						ID:     p.activeThinkingStepID,
 						Kind:   "thought",
 						Name:   "Thinking",
-						Output: truncateStr(th, 1500),
-						Status: "done",
+						Output: truncateStr(p.thinkingBuf.String(), 2000),
+						Status: "running",
 					})
 				}
 			}
@@ -343,7 +483,7 @@ func (p *StreamParser) parseJSONEvent(obj map[string]any) (ParseResult, bool) {
 					textParts = append(textParts, txt)
 				}
 			case "thinking":
-				if th, _ := blk["thinking"].(string); th != "" {
+				if th, _ := blk["thinking"].(string); th != "" && !p.seenThinkingStream {
 					p.stepSeq++
 					p.addStep(&res, Step{
 						ID:     fmt.Sprintf("thought-%d", p.stepSeq),
@@ -413,6 +553,53 @@ func (p *StreamParser) parseJSONEvent(obj map[string]any) (ParseResult, bool) {
 		return res, true
 
 	case "tool_use":
+		// OpenCode 2 JSONL tool_use event: {"type":"tool_use","sessionID":"...","part":{"callID":"...","tool":"bash","state":{"status":"completed","input":{...},"output":"..."}}}
+		if part, ok := obj["part"].(map[string]any); ok {
+			toolName := firstNonEmptyStr(part, "tool", "name")
+			if toolName == "" {
+				toolName = "Tool"
+			}
+			callID := firstNonEmptyStr(part, "callID", "id")
+			if callID == "" {
+				p.stepSeq++
+				callID = fmt.Sprintf("oc-tool-%d", p.stepSeq)
+			}
+			status := "running"
+			var inputStr, outputStr string
+			if state, ok := part["state"].(map[string]any); ok {
+				switch strings.ToLower(firstNonEmptyStr(state, "status")) {
+				case "completed", "done", "success":
+					status = "done"
+				case "error", "failed":
+					status = "error"
+				}
+				if rawIn, ok := state["input"]; ok {
+					inputStr = summarizeAny(rawIn, 800)
+					p.handleToolUseSpecial(toolName, rawIn, &res)
+				}
+				if rawOut, ok := state["output"]; ok {
+					outputStr = summarizeAny(rawOut, 1500)
+				} else if errMsg := firstNonEmptyStr(state, "error"); errMsg != "" {
+					outputStr = truncateStr(errMsg, 1500)
+				}
+			}
+			kind := "tool"
+			if strings.EqualFold(toolName, "bash") || strings.EqualFold(toolName, "powershell") {
+				kind = "command"
+			}
+			p.addStep(&res, Step{
+				ID:     callID,
+				Kind:   kind,
+				Name:   toolName,
+				Input:  inputStr,
+				Output: outputStr,
+				Status: status,
+			})
+			if status == "error" && isPermissionErrorText(outputStr) {
+				res.PermissionDenied = true
+			}
+			return res, true
+		}
 		// Gemini CLI stream-json tool_use
 		id, _ := obj["tool_id"].(string)
 		if id == "" {
@@ -573,8 +760,8 @@ func (p *StreamParser) parseJSONEvent(obj map[string]any) (ParseResult, bool) {
 	}
 
 	// Never leak unrecognized structured stream-json protocol events (any JSON object with a "type" field)
-	// into assistant TextDelta for Claude/Codex/Gemini CLIs.
-	if evType != "" && (p.kind == "claude" || p.kind == "claude-deepseek" || p.kind == "codex" || p.kind == "gemini") {
+	// into assistant TextDelta for structured streaming CLIs.
+	if evType != "" && (p.kind == "claude" || p.kind == "claude-deepseek" || p.kind == "codebuddy" || p.kind == "codex" || p.kind == "gemini" || p.kind == "opencode") {
 		return res, true
 	}
 
@@ -962,6 +1149,86 @@ func ExtractChoiceActions(content string) []Action {
 	return actions
 }
 
+// DetectQuestionPrompt reports whether the final assistant message explicitly asks the user
+// to confirm, approve, or decide something (even without numbered choice buttons).
+func DetectQuestionPrompt(content string) bool {
+	s := strings.TrimSpace(strings.ReplaceAll(content, "\r\n", "\n"))
+	if s == "" {
+		return false
+	}
+	// Look at the trailing non-empty non-code lines (up to 6 lines).
+	lines := strings.Split(s, "\n")
+	var tail []string
+	inCode := false
+	for i := len(lines) - 1; i >= 0 && len(tail) < 6; i-- {
+		t := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(t, "```") {
+			inCode = !inCode
+			continue
+		}
+		if inCode || t == "" {
+			continue
+		}
+		tail = append(tail, t)
+	}
+	if len(tail) == 0 {
+		return false
+	}
+
+	isQuestionLine := func(line string) bool {
+		// Ignore URLs with query strings unless the line truly ends with a question mark outside a URL.
+		if strings.Contains(line, "http://") || strings.Contains(line, "https://") {
+			if idx := strings.LastIndexAny(line, " \t"); idx >= 0 {
+				lastToken := line[idx+1:]
+				if strings.HasPrefix(lastToken, "http://") || strings.HasPrefix(lastToken, "https://") {
+					return false
+				}
+			} else {
+				return false
+			}
+		}
+		return strings.HasSuffix(line, "?") || strings.HasSuffix(line, "？") ||
+			strings.HasSuffix(line, "？)") || strings.HasSuffix(line, "?)") ||
+			strings.HasSuffix(line, "？**") || strings.HasSuffix(line, "?**")
+	}
+
+	lastLineLower := strings.ToLower(tail[0])
+	directConfirmCues := []string{
+		"请确认", "请告诉我", "请选择", "请拍板", "等待你的确认", "等待你确认", "待你确认",
+		"please confirm", "let me know", "awaiting your confirmation", "please choose", "please select",
+	}
+	for _, cue := range directConfirmCues {
+		if strings.Contains(lastLineLower, cue) {
+			return true
+		}
+	}
+
+	hasQuestionLine := false
+	for _, line := range tail {
+		if isQuestionLine(line) {
+			hasQuestionLine = true
+			break
+		}
+	}
+	if !hasQuestionLine {
+		return false
+	}
+
+	joinedLower := strings.ToLower(strings.Join(tail, " "))
+	cues := []string{
+		"请确认", "请问", "是否", "要不要", "需要我", "你希望", "您希望", "你倾向", "您倾向",
+		"选择哪", "用哪", "哪种", "方案", "继续吗", "可以吗", "行吗", "拍板", "告诉我",
+		"confirm", "would you like", "should i", "do you want", "do you prefer",
+		"which option", "which approach", "please choose", "proceed?", "approve", "let me know",
+	}
+	for _, cue := range cues {
+		if strings.Contains(joinedLower, cue) {
+			return true
+		}
+	}
+	return false
+}
+
 func cleanChoiceLabel(s string) string {
 	// Prefer the bold headline if item starts with **Headline**：detail
 	if m := markdownBold.FindStringSubmatch(s); m != nil && strings.HasPrefix(strings.TrimSpace(s), "**") {
@@ -1239,6 +1506,34 @@ func summarizeAny(v any, maxLen int) string {
 	switch x := v.(type) {
 	case string:
 		return truncateStr(x, maxLen)
+	case []any:
+		// Extract readable text from Anthropic/CodeBuddy content block arrays like
+		// [{"type":"text","text":"..."}].
+		var parts []string
+		allText := len(x) > 0
+		for _, item := range x {
+			m, ok := item.(map[string]any)
+			if !ok {
+				allText = false
+				break
+			}
+			if bt, _ := m["type"].(string); bt == "text" {
+				if t, ok := m["text"].(string); ok {
+					parts = append(parts, t)
+					continue
+				}
+			}
+			allText = false
+			break
+		}
+		if allText && len(parts) > 0 {
+			return truncateStr(strings.Join(parts, "\n"), maxLen)
+		}
+		b, err := MarshalJSONNoEscape(x)
+		if err != nil {
+			return truncateStr(fmt.Sprint(v), maxLen)
+		}
+		return truncateStr(string(b), maxLen)
 	default:
 		b, err := MarshalJSONNoEscape(x)
 		if err != nil {

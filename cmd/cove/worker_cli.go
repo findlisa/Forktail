@@ -121,7 +121,7 @@ func runWorkerStart(cfg workerCLIConfig, args []string, stdout, stderr io.Writer
 		asJSON     bool
 	)
 	fs.StringVar(&name, "name", "", "Worker task / worktree name")
-	fs.StringVar(&agent, "agent", "", "Adapter ID (e.g. claude-deepseek, claude, codex, gemini, trae)")
+	fs.StringVar(&agent, "agent", "", "Adapter ID (e.g. claude-deepseek, claude, codebuddy, codex, gemini, trae)")
 	fs.StringVar(&model, "model", "", "Model override")
 	fs.StringVar(&baseBranch, "base", "", "Base Git branch")
 	fs.StringVar(&branch, "branch", "", "Explicit target branch name")

@@ -5,6 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -100,7 +103,8 @@ type Message struct {
 
 // Store wraps pure-Go SQLite persistence for Cove.
 type Store struct {
-	db *sql.DB
+	db     *sql.DB
+	dbPath string
 }
 
 // Open initializes the SQLite database in WAL mode with foreign keys enabled,
@@ -121,7 +125,7 @@ func Open(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("ping sqlite: %w", err)
 	}
 
-	s := &Store{db: db}
+	s := &Store{db: db, dbPath: dbPath}
 	if err := s.migrate(); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate sqlite: %w", err)
@@ -131,6 +135,45 @@ func Open(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("reconcile stale sessions: %w", err)
 	}
 	return s, nil
+}
+
+// Relocate checkpoints the current database, copies it to newDBPath if target does not yet exist,
+// and seamlessly swaps the active SQLite handle to newDBPath.
+func (s *Store) Relocate(newDBPath string) error {
+	if s == nil || s.db == nil {
+		return errors.New("store is not open")
+	}
+	if strings.EqualFold(s.dbPath, newDBPath) {
+		return nil
+	}
+	_, _ = s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
+	oldPath := s.dbPath
+	if err := s.db.Close(); err != nil {
+		return fmt.Errorf("close previous sqlite: %w", err)
+	}
+	if _, statErr := os.Stat(newDBPath); errors.Is(statErr, os.ErrNotExist) {
+		if oldPath != "" {
+			if src, err := os.Open(oldPath); err == nil {
+				if dst, err2 := os.OpenFile(newDBPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600); err2 == nil {
+					_, _ = io.Copy(dst, src)
+					_ = dst.Close()
+				}
+				_ = src.Close()
+			}
+		}
+	}
+	next, err := Open(newDBPath)
+	if err != nil {
+		// Try to recover old DB handle if target open failed.
+		if prev, pErr := Open(oldPath); pErr == nil {
+			s.db = prev.db
+			s.dbPath = prev.dbPath
+		}
+		return err
+	}
+	s.db = next.db
+	s.dbPath = next.dbPath
+	return nil
 }
 
 // Close closes the underlying SQLite connection.
@@ -152,7 +195,7 @@ CREATE TABLE IF NOT EXISTS repos (
   root_path       TEXT NOT NULL UNIQUE,
   default_branch  TEXT NOT NULL DEFAULT 'main',
   color           TEXT NOT NULL DEFAULT '#2563eb',
-  lead_adapter_id TEXT NOT NULL DEFAULT 'claude-deepseek',
+  lead_adapter_id TEXT NOT NULL DEFAULT 'claude',
   lead_model      TEXT NOT NULL DEFAULT '',
   created_at      INTEGER NOT NULL
 );
@@ -218,7 +261,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id, creat
 		col   string
 		def   string
 	}{
-		{"repos", "lead_adapter_id", "TEXT NOT NULL DEFAULT 'claude-deepseek'"},
+		{"repos", "lead_adapter_id", "TEXT NOT NULL DEFAULT 'claude'"},
 		{"repos", "lead_model", "TEXT NOT NULL DEFAULT ''"},
 		{"worktrees", "is_lead", "INTEGER NOT NULL DEFAULT 0"},
 		{"sessions", "permission_mode", "TEXT NOT NULL DEFAULT 'acceptEdits'"},
@@ -303,7 +346,7 @@ func (s *Store) CreateRepo(ctx context.Context, repo Repo) error {
 		}
 	}
 	if repo.LeadAdapterID == "" {
-		repo.LeadAdapterID = "claude-deepseek"
+		repo.LeadAdapterID = "claude"
 	}
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO repos (id, name, root_path, default_branch, color, lead_adapter_id, lead_model, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -315,7 +358,7 @@ func (s *Store) CreateRepo(ctx context.Context, repo Repo) error {
 // ListRepos returns all registered repositories ordered by creation time.
 func (s *Store) ListRepos(ctx context.Context) ([]Repo, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, name, root_path, default_branch, color, COALESCE(lead_adapter_id, 'claude-deepseek'), COALESCE(lead_model, ''), created_at FROM repos ORDER BY created_at ASC`)
+		`SELECT id, name, root_path, default_branch, color, COALESCE(lead_adapter_id, 'claude'), COALESCE(lead_model, ''), created_at FROM repos ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -328,7 +371,7 @@ func (s *Store) ListRepos(ctx context.Context) ([]Repo, error) {
 			return nil, err
 		}
 		if r.LeadAdapterID == "" {
-			r.LeadAdapterID = "claude-deepseek"
+			r.LeadAdapterID = "claude"
 		}
 		out = append(out, r)
 	}
@@ -339,13 +382,13 @@ func (s *Store) ListRepos(ctx context.Context) ([]Repo, error) {
 func (s *Store) GetRepo(ctx context.Context, id string) (Repo, error) {
 	var r Repo
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, name, root_path, default_branch, color, COALESCE(lead_adapter_id, 'claude-deepseek'), COALESCE(lead_model, ''), created_at FROM repos WHERE id = ?`, id,
+		`SELECT id, name, root_path, default_branch, color, COALESCE(lead_adapter_id, 'claude'), COALESCE(lead_model, ''), created_at FROM repos WHERE id = ?`, id,
 	).Scan(&r.ID, &r.Name, &r.RootPath, &r.DefaultBranch, &r.Color, &r.LeadAdapterID, &r.LeadModel, &r.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Repo{}, sql.ErrNoRows
 	}
 	if err == nil && r.LeadAdapterID == "" {
-		r.LeadAdapterID = "claude-deepseek"
+		r.LeadAdapterID = "claude"
 	}
 	return r, err
 }
@@ -450,6 +493,19 @@ func (s *Store) FindLeadWorktree(ctx context.Context, repoID string) (Worktree, 
 	).Scan(&w.ID, &w.RepoID, &w.Name, &w.Branch, &w.Path, &isLead, &w.CreatedAt)
 	w.IsLead = isLead != 0
 	return w, err
+}
+
+// UpdateWorktreeName updates the display name of an existing worktree.
+func (s *Store) UpdateWorktreeName(ctx context.Context, id, name string) (Worktree, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE worktrees SET name = ? WHERE id = ?`, strings.TrimSpace(name), id)
+	if err != nil {
+		return Worktree{}, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return Worktree{}, sql.ErrNoRows
+	}
+	return s.GetWorktree(ctx, id)
 }
 
 // DeleteWorktree deletes a worktree record from SQLite.

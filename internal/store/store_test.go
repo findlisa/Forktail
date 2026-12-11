@@ -273,7 +273,7 @@ func TestStoreContextWindowAndLeadOrchestrationFields(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetRepo: %v", err)
 	}
-	if gotRepo.LeadAdapterID != "claude-deepseek" || gotRepo.LeadModel != "" {
+	if gotRepo.LeadAdapterID != "claude" || gotRepo.LeadModel != "" {
 		t.Fatalf("unexpected default lead config: %+v", gotRepo)
 	}
 

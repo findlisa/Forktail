@@ -1,21 +1,25 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ArrowUpRight,
-  Bot,
   Check,
   ChevronDown,
   ChevronRight,
   Copy,
   CornerDownRight,
-  Crown,
+  Eye,
   FileCode2,
   FileText,
+  Image as ImageIcon,
+  Lightbulb,
   Loader2,
+  PenLine,
   Search,
   ShieldCheck,
   Terminal as TermIcon,
   Wrench,
   X,
+  Zap,
 } from 'lucide-react';
 import type {
   AdapterStatus,
@@ -24,10 +28,12 @@ import type {
   FileChange,
   LiveProgress,
   MessageAction,
+  MessageUsage,
   Session,
   Step,
 } from '../types';
 import { MarkdownView } from './MarkdownView';
+import { ModelIcon } from './ModelIcon';
 
 interface ChatPaneProps {
   session: Session;
@@ -36,9 +42,13 @@ interface ChatPaneProps {
   diffFiles: FileChange[];
   streamingMessageId?: string | null;
   liveProgress?: LiveProgress | null;
+  leadDisplayName?: string;
+  leadAvatar?: string;
+  userAvatar?: string;
+  workerAvatar?: string;
   onActionClick?: (session: Session, message: ChatMessage, action: MessageAction) => Promise<void> | void;
-  onOpenFile: (relPath: string) => void;
-  onOpenDiff: () => void;
+  onOpenFile: (relPath: string, sourceWorktreeId?: string) => void;
+  onOpenDiff: (initialFile?: string) => void;
   onScrolledUpChange?: (scrolledUp: boolean) => void;
   scrollToBottomSignal?: number;
 }
@@ -293,9 +303,110 @@ function formatStepInput(st: Step): FormattedStepInput | null {
   return { raw: decodeHtmlUnicodeEscapes(st.input) };
 }
 
+type SemanticStepKind = 'thought' | 'read' | 'search' | 'edit' | 'command' | 'worker' | 'tool';
+
+function classifyStepKind(st: Step, formatted: FormattedStepInput | null): SemanticStepKind {
+  const nameLower = (st.name || '').trim().toLowerCase();
+  const kindLower = (st.kind || '').trim().toLowerCase();
+  if (kindLower === 'thought' || nameLower === 'thinking' || nameLower === 'reasoning' || nameLower === 'thought') {
+    return 'thought';
+  }
+  const cmd = formatted?.command || '';
+  if (
+    /\bcove(?:\.exe)?\s+worker\s+spawn\b/i.test(cmd) ||
+    nameLower.includes('spawn_worker') ||
+    nameLower === 'subagent' ||
+    nameLower === 'agent' ||
+    nameLower === 'task'
+  ) {
+    return 'worker';
+  }
+  if (
+    nameLower === 'read' ||
+    nameLower === 'read_file' ||
+    nameLower === 'view_file' ||
+    nameLower === 'list_dir' ||
+    nameLower === 'ls'
+  ) {
+    return 'read';
+  }
+  if (
+    nameLower === 'grep' ||
+    nameLower === 'glob' ||
+    nameLower === 'find' ||
+    nameLower === 'search' ||
+    nameLower === 'search_web' ||
+    nameLower === 'websearch' ||
+    nameLower === 'ripgrep'
+  ) {
+    return 'search';
+  }
+  if (
+    nameLower === 'edit' ||
+    nameLower === 'multiedit' ||
+    nameLower === 'write' ||
+    nameLower === 'notebookedit' ||
+    nameLower === 'filechange' ||
+    nameLower === 'edit_file' ||
+    nameLower === 'write_file' ||
+    nameLower === 'apply_patch'
+  ) {
+    return 'edit';
+  }
+  if (
+    kindLower === 'command' ||
+    nameLower === 'bash' ||
+    nameLower === 'powershell' ||
+    nameLower === 'run' ||
+    nameLower === 'terminal' ||
+    nameLower === 'exec'
+  ) {
+    return 'command';
+  }
+  return 'tool';
+}
+
+function extractWorkerSpawnLabel(cmd?: string, fallback?: string): string {
+  if (cmd) {
+    const m = cmd.match(/--name\s+(?:"([^"]+)"|'([^']+)'|(\S+))/i);
+    const found = m?.[1] || m?.[2] || m?.[3];
+    if (found) return found;
+  }
+  return fallback || '子 Worker';
+}
+
+function buildProcessSummary(steps: Step[]): string {
+  let thoughts = 0;
+  let reads = 0;
+  let searches = 0;
+  let edits = 0;
+  let commands = 0;
+  let workers = 0;
+  let others = 0;
+  for (const st of steps) {
+    const k = classifyStepKind(st, formatStepInput(st));
+    if (k === 'thought') thoughts++;
+    else if (k === 'read') reads++;
+    else if (k === 'search') searches++;
+    else if (k === 'edit') edits++;
+    else if (k === 'command') commands++;
+    else if (k === 'worker') workers++;
+    else others++;
+  }
+  const parts: string[] = [];
+  if (thoughts > 0) parts.push(thoughts > 1 ? `思考 ${thoughts} 次` : '思考');
+  if (reads > 0) parts.push(`读取 ${reads} 个文件`);
+  if (searches > 0) parts.push(`搜索 ${searches} 次`);
+  if (edits > 0) parts.push(`修改 ${edits} 个文件`);
+  if (commands > 0) parts.push(`运行 ${commands} 条命令`);
+  if (workers > 0) parts.push(`派发 ${workers} 个 Worker`);
+  if (others > 0) parts.push(`${others} 项工具调用`);
+  return parts.length > 0 ? parts.join(' · ') : `共 ${steps.length} 个步骤`;
+}
+
 function isRelativeWorkspacePath(p: string): boolean {
   const clean = normalizeCandidatePath(p);
-  if (!clean || clean.includes('://') || clean.startsWith('/') || /^[a-zA-Z]:\//.test(clean) || clean.includes('..')) {
+  if (!clean || clean.includes('://') || clean.includes('..')) {
     return false;
   }
   return !/\s/.test(clean);
@@ -324,18 +435,67 @@ function formatTimestamp(ms?: number): string {
   return `${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+function estimateOutputTokens(text: string): number {
+  const trimmed = text.trim();
+  if (!trimmed) return 0;
+  // Mixed CJK + code averages ~2.6 UTF-16 chars per token
+  return Math.max(1, Math.round(trimmed.length / 2.6));
+}
+
+function parseMessageSpeed(
+  msg: ChatMessage,
+  cleanContent: string,
+): {
+  tps: number;
+  outputTokens: number;
+  inputTokens: number;
+  cacheTokens: number;
+  estimated: boolean;
+} | null {
+  if (!msg.durationMs || msg.durationMs < 100) return null;
+  let outputTokens = 0;
+  let inputTokens = 0;
+  let cacheTokens = 0;
+  let estimated = false;
+  if (msg.usageJson && msg.usageJson !== '{}') {
+    try {
+      const u: MessageUsage = JSON.parse(msg.usageJson);
+      outputTokens = u.outputTokens || 0;
+      inputTokens = u.inputTokens || 0;
+      cacheTokens = (u.cacheReadTokens || 0) + (u.cacheCreationTokens || 0);
+      estimated = !!u.estimated;
+    } catch {
+      // ignore invalid usageJson
+    }
+  }
+  if (outputTokens <= 0) {
+    outputTokens = estimateOutputTokens(cleanContent);
+    estimated = true;
+  }
+  if (outputTokens <= 0) return null;
+  const sec = msg.durationMs / 1000;
+  return {
+    tps: outputTokens / sec,
+    outputTokens,
+    inputTokens,
+    cacheTokens,
+    estimated,
+  };
+}
+
 function normalizeCandidatePath(raw: string): string {
   let p = raw.trim().replace(/^["'`(<]+|["'`>),.;:]+$/g, '');
+  p = p.replace(/(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)$/, '');
   p = p.replace(/\\/g, '/');
   if (p.startsWith('./')) p = p.slice(2);
   return p;
 }
 
 function isLikelyRelativeDocPath(p: string): boolean {
-  if (!p || p.includes('://') || p.startsWith('/') || /^[a-zA-Z]:\//.test(p) || p.includes('..')) {
+  if (!p || p.includes('://') || p.includes('..')) {
     return false;
   }
-  if (p.length > 180 || /\s/.test(p)) return false;
+  if (p.length > 260 || /\s/.test(p)) return false;
   return /\.(md|mdx)$/i.test(p);
 }
 
@@ -374,33 +534,103 @@ function extractDocumentCards(steps: Step[], content: string): { path: string; n
   return out.slice(0, 6);
 }
 
+function renderUserContentWithChips(
+  text: string,
+  mediaAtts: AttachmentItem[],
+  onPreviewImg: (att: AttachmentItem) => void,
+): React.ReactNode {
+  const re = /\[(图片|文件)\s*#(\d+)\]/g;
+  const parts: React.ReactNode[] = [];
+  let last = 0;
+  let m: RegExpExecArray | null;
+  let k = 0;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) {
+      parts.push(text.slice(last, m.index));
+    }
+    const kind = m[1];
+    const num = Number.parseInt(m[2], 10);
+    const att = mediaAtts[num - 1];
+    const isClickableImg = kind === '图片' && att && att.url;
+    parts.push(
+      <button
+        key={`chip-${k++}`}
+        type="button"
+        onClick={() => {
+          if (isClickableImg) onPreviewImg(att);
+        }}
+        className={`cove-img-chip ${isClickableImg ? 'cursor-pointer hover:border-[var(--accent)]' : 'cursor-default'}`}
+        title={att ? `${att.name}${isClickableImg ? '（点击预览大图）' : ''}` : `${kind} #${num}`}
+      >
+        {kind === '图片' ? <ImageIcon size={12} /> : <FileText size={12} />}
+        <span>{`${kind} #${num}`}</span>
+      </button>,
+    );
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) {
+    parts.push(text.slice(last));
+  }
+  return parts.length > 0 ? parts : text;
+}
+
 function extractTurnEditedFiles(steps: Step[], diffFiles: FileChange[], isLatestAssistant: boolean): FileChange[] {
   const diffMap = new Map(diffFiles.map((f) => [f.path.toLowerCase(), f]));
-  const editedPaths = new Set<string>();
+  const editCounts = new Map<string, { path: string; count: number; matched?: FileChange }>();
   const editTools = new Set(['write', 'edit', 'multiedit', 'filechange', 'notebookedit', 'write_file', 'edit_file']);
   const pathKeyRe = /"(?:file_path|path|target_file|filename)"\s*:\s*"([^"]+)"/gi;
+
+  const resolveDiffMatch = (cleanPath: string): FileChange | undefined => {
+    const lower = cleanPath.toLowerCase();
+    const direct = diffMap.get(lower);
+    if (direct) return direct;
+    // Match Windows/Unix absolute tool paths (e.g. D:/code/repo/src/App.tsx) against relative git diff paths
+    for (const df of diffFiles) {
+      const dfLower = df.path.toLowerCase();
+      if (lower.endsWith('/' + dfLower) || lower === dfLower) {
+        return df;
+      }
+    }
+    return undefined;
+  };
 
   for (const st of steps) {
     const nameLower = (st.name || '').toLowerCase();
     if (!editTools.has(nameLower)) continue;
     const src = (st.input || '') + '\n' + (st.output || '');
+    const seenInStep = new Set<string>();
     let m: RegExpExecArray | null;
     while ((m = pathKeyRe.exec(src)) !== null) {
       const clean = normalizeCandidatePath(m[1]);
-      if (clean && !clean.startsWith('/') && !/^[a-zA-Z]:\//.test(clean)) {
-        editedPaths.add(clean);
+      if (!clean) continue;
+      const matched = resolveDiffMatch(clean);
+      const displayPath = matched ? matched.path : clean;
+      // Skip unresolvable absolute paths outside the repo unless matched to a diff file
+      if (!matched && (displayPath.startsWith('/') || /^[a-zA-Z]:\//.test(displayPath))) {
+        continue;
+      }
+      const key = displayPath.toLowerCase();
+      if (seenInStep.has(key)) continue;
+      seenInStep.add(key);
+      const prev = editCounts.get(key);
+      if (prev) {
+        prev.count += 1;
+      } else {
+        editCounts.set(key, { path: displayPath, count: 1, matched });
       }
     }
   }
 
-  if (editedPaths.size > 0) {
+  if (editCounts.size > 0) {
     const list: FileChange[] = [];
-    for (const p of editedPaths) {
-      const matched = diffMap.get(p.toLowerCase());
-      if (matched) {
-        list.push(matched);
+    for (const entry of editCounts.values()) {
+      if (entry.matched) {
+        list.push({
+          ...entry.matched,
+          hunks: entry.matched.hunks && entry.matched.hunks > 0 ? entry.matched.hunks : entry.count,
+        });
       } else {
-        list.push({ path: p, status: 'M', additions: 0, deletions: 0, untracked: false });
+        list.push({ path: entry.path, status: 'M', additions: 0, deletions: 0, hunks: entry.count, untracked: false });
       }
     }
     return list;
@@ -419,30 +649,91 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   diffFiles,
   streamingMessageId,
   liveProgress,
+  leadDisplayName = 'Lead',
   onActionClick,
   onOpenFile,
   onOpenDiff,
   onScrolledUpChange,
   scrollToBottomSignal,
 }) => {
+  const containerRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const turnRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const pinnedToBottomRef = useRef(true);
+  const needsInstantJumpRef = useRef(true);
+  const streamFirstTextRef = useRef<{ msgId: string; startedAt: number } | null>(null);
 
   const [clickedActions, setClickedActions] = useState<Record<string, string>>({});
   const [previewImg, setPreviewImg] = useState<AttachmentItem | null>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
+  const [expandedSubSteps, setExpandedSubSteps] = useState<Record<string, boolean>>({});
   const [expandedDiffTurn, setExpandedDiffTurn] = useState<Record<string, boolean>>({});
+  const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
+  const [hoveredTurn, setHoveredTurn] = useState<{ id: string; index: number; preview: string; top: number } | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const isRunning = session.status === 'running' || session.status === 'starting';
   const isLead = session.role === 'lead';
 
+  // User turns for left-edge dot-rail jump navigation
+  const userTurns = useMemo(() => {
+    const list: { id: string; index: number; preview: string }[] = [];
+    for (const m of messages) {
+      if (m.role !== 'user') continue;
+      const clean = (m.content || '').replace(/\s+/g, ' ').trim();
+      const preview = clean.length > 42 ? clean.slice(0, 42) + '…' : clean || '(附件消息)';
+      list.push({ id: m.id, index: list.length + 1, preview });
+    }
+    return list;
+  }, [messages]);
+
+  const syncActiveTurn = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el || userTurns.length === 0) {
+      setActiveTurnId(null);
+      return;
+    }
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+    if (nearBottom) {
+      setActiveTurnId(userTurns[userTurns.length - 1].id);
+      return;
+    }
+    const containerRect = el.getBoundingClientRect();
+    const anchorY = containerRect.top + Math.min(160, containerRect.height * 0.28);
+    let current = userTurns[0].id;
+    for (const turn of userTurns) {
+      const node = turnRefs.current[turn.id];
+      if (!node) continue;
+      if (node.getBoundingClientRect().top <= anchorY) {
+        current = turn.id;
+      } else {
+        break;
+      }
+    }
+    setActiveTurnId(current);
+  }, [userTurns]);
+
   useEffect(() => {
-    if (!isRunning) return;
+    syncActiveTurn();
+  }, [syncActiveTurn, session.id]);
+
+  const handleJumpToTurn = (turnId: string) => {
+    const node = turnRefs.current[turnId];
+    if (!node) return;
+    pinnedToBottomRef.current = false;
+    setActiveTurnId(turnId);
+    node.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
+  useEffect(() => {
+    if (!isRunning) {
+      streamFirstTextRef.current = null;
+      return;
+    }
     setNowMs(Date.now());
-    const t = window.setInterval(() => setNowMs(Date.now()), 1000);
+    const t = window.setInterval(() => setNowMs(Date.now()), 350);
     return () => window.clearInterval(t);
   }, [isRunning, session.id]);
 
@@ -453,17 +744,32 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     const isNearBottom = distFromBottom < 80;
     pinnedToBottomRef.current = isNearBottom;
     onScrolledUpChange?.(!isNearBottom);
-  }, [onScrolledUpChange]);
+    syncActiveTurn();
+  }, [onScrolledUpChange, syncActiveTurn]);
 
-  useEffect(() => {
+  // Instant jump to bottom on session switch & live updates when pinned (zero slow top-to-bottom animation)
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    if (needsInstantJumpRef.current) {
+      el.scrollTop = el.scrollHeight;
+      if (messages.length > 0) {
+        needsInstantJumpRef.current = false;
+      }
+      syncActiveTurn();
+      return;
+    }
     if (pinnedToBottomRef.current) {
-      bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+      el.scrollTop = el.scrollHeight;
+      syncActiveTurn();
     }
   }, [
+    session.id,
     messages.length,
     messages[messages.length - 1]?.content,
     messages[messages.length - 1]?.stepsJson,
     messages[messages.length - 1]?.actionsJson,
+    syncActiveTurn,
   ]);
 
   useEffect(() => {
@@ -473,9 +779,14 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     onScrolledUpChange?.(false);
   }, [scrollToBottomSignal, onScrolledUpChange]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     pinnedToBottomRef.current = true;
+    needsInstantJumpRef.current = true;
     onScrolledUpChange?.(false);
+    const el = scrollRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
   }, [session.id, onScrolledUpChange]);
 
   const handleActionTrigger = async (msg: ChatMessage, act: MessageAction) => {
@@ -514,39 +825,114 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   })();
 
   return (
-    <div className="flex-1 min-w-0 min-h-0 flex flex-col" style={{ background: 'var(--bg-canvas)' }}>
+    <div ref={containerRef} className="relative flex-1 min-w-0 min-h-0 flex flex-col" style={{ background: 'var(--bg-canvas)' }}>
+      {/* Left-edge Whisper-Quiet Vertical Dash Turn Navigator */}
+      {userTurns.length > 0 && (
+        <>
+          <nav
+            aria-label="对话轮次快捷跳转"
+            className="hidden md:flex flex-col items-center gap-1.5 absolute left-3 top-1/2 -translate-y-1/2 z-20 max-h-[68%] overflow-y-auto py-2 px-0.5"
+            style={{ scrollbarWidth: 'none' }}
+          >
+            {userTurns.map((turn) => {
+              const isActive = (activeTurnId || userTurns[userTurns.length - 1]?.id) === turn.id;
+              const isHovered = hoveredTurn?.id === turn.id;
+              return (
+                <button
+                  key={turn.id}
+                  type="button"
+                  onClick={() => handleJumpToTurn(turn.id)}
+                  onMouseEnter={(e) => {
+                    const cRect = containerRef.current?.getBoundingClientRect();
+                    const bRect = e.currentTarget.getBoundingClientRect();
+                    const top = cRect ? bRect.top - cRect.top + bRect.height / 2 : 0;
+                    setHoveredTurn({ ...turn, top });
+                  }}
+                  onMouseLeave={() => setHoveredTurn((cur) => (cur?.id === turn.id ? null : cur))}
+                  aria-label={`跳转到第 ${turn.index} 轮: ${turn.preview}`}
+                  className="p-1 cursor-pointer flex items-center justify-center shrink-0"
+                >
+                  <span
+                    className="block rounded-full transition-all duration-150"
+                    style={{
+                      width: 3,
+                      height: isActive ? 20 : isHovered ? 16 : 10,
+                      background: isActive
+                        ? 'var(--text-secondary)'
+                        : isHovered
+                          ? 'var(--text-muted)'
+                          : 'var(--border-strong)',
+                    }}
+                  />
+                </button>
+              );
+            })}
+          </nav>
+
+          {hoveredTurn && (
+            <div
+              className="cove-pop pointer-events-none hidden md:flex items-center gap-1.5 absolute left-9 -translate-y-1/2 px-2.5 py-1 rounded-lg text-[11.5px] whitespace-nowrap max-w-[280px] truncate z-30"
+              style={{
+                top: hoveredTurn.top,
+                background: 'var(--bg-elevated)',
+                color: 'var(--text-primary)',
+                boxShadow: 'var(--shadow-popover)',
+              }}
+            >
+              <span className="font-mono opacity-60 shrink-0">#{hoveredTurn.index}</span>
+              <span className="truncate">{hoveredTurn.preview}</span>
+            </div>
+          )}
+        </>
+      )}
+
       <div
         ref={scrollRef}
         onScroll={handleScroll}
-        className="flex-1 min-h-0 overflow-y-auto px-5 py-6"
+        className="flex-1 min-h-0 overflow-y-auto px-5 md:px-10 py-6"
       >
         {messages.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center text-center max-w-md mx-auto py-10">
-            <div
-              className="w-12 h-12 rounded-2xl flex items-center justify-center mb-3.5"
-              style={{
-                background: isLead ? 'rgba(217, 119, 6, 0.12)' : 'var(--accent-soft)',
-                color: isLead ? '#b45309' : 'var(--accent)',
-              }}
-            >
-              {isLead ? <Crown size={23} /> : adapter?.kind === 'shell' ? <TermIcon size={22} /> : <Bot size={22} />}
+            <div className="mb-3.5">
+              <div
+                className="w-11 h-11 rounded-xl flex items-center justify-center"
+                style={{
+                  background: 'var(--bg-surface)',
+                  boxShadow: 'var(--shadow-card)',
+                  color: 'var(--accent)',
+                }}
+              >
+                {adapter?.kind === 'shell' ? (
+                  <TermIcon size={20} />
+                ) : (
+                  <ModelIcon
+                    modelId={session.model || adapter?.defaultModel || adapter?.detectedDefault}
+                    size={22}
+                    variant="color"
+                  />
+                )}
+              </div>
             </div>
-            <div className="text-[16px] font-semibold mb-1.5" style={{ color: 'var(--text-primary)' }}>
-              {isLead ? '项目主控 Agent' : session.title}
+            <div className="text-[16px] font-semibold tracking-tight mb-1.5 flex items-center gap-2" style={{ color: 'var(--text-primary)' }}>
+              <span
+                className={`w-2 h-2 shrink-0 ${isLead ? 'rounded-[2px]' : 'rounded-full'}`}
+                style={{ background: 'var(--accent)' }}
+              />
+              <span>{isLead ? leadDisplayName : session.title}</span>
             </div>
-            <div className="text-[13px] mb-3" style={{ color: 'var(--text-secondary)' }}>
+            <div className="text-[13px] mb-2.5" style={{ color: 'var(--text-secondary)' }}>
               {adapter?.available
-                ? `已就绪 · ${session.model || adapter.defaultModel || adapter.command}`
+                ? `已就绪 · ${session.model || adapter.defaultModel || adapter.detectedDefault || adapter.command}`
                 : `未检测到命令 "${adapter?.command ?? session.adapterId}"，可在「设置」中配置路径或环境变量`}
             </div>
             <div className="text-[12.5px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
               {isLead
-                ? '可直接提问、用 @ 引用项目文件，或让我为你拆分任务并派发多个隔离 Worktree 子 Worker 并行执行。'
+                ? `可直接提问、用 @ 引用项目文件，或让 ${leadDisplayName} 拆分任务并派发多个隔离 Worktree 子 Worker 并行执行。`
                 : '输入指令、输入 @ 引用工作区文件，或 Ctrl+V 粘贴 / 截取屏幕图片。Enter 发送 · Shift+Enter 换行'}
             </div>
           </div>
         ) : (
-          <div className="max-w-[820px] mx-auto space-y-6 pb-4">
+          <div className="max-w-[740px] mx-auto space-y-8 pb-6">
             {messages.map((msg, idx) => {
               const isUser = msg.role === 'user';
               const isSystem = msg.role === 'system';
@@ -564,39 +950,67 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
               const hasLaterUserReply = messages.slice(idx + 1).some((m) => m.role === 'user');
 
               if (isSystem) {
+                if (msg.model === 'context-compact') {
+                  return (
+                    <div key={msg.id} className="flex justify-center">
+                      <div
+                        className="w-full max-w-[740px] rounded-xl border px-4 py-3 space-y-2 text-[12.5px]"
+                        style={{
+                          background: 'var(--bg-surface)',
+                          borderColor: 'var(--border-strong)',
+                          color: 'var(--text-secondary)',
+                        }}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span
+                            className="inline-flex items-center gap-1.5 font-semibold"
+                            style={{ color: 'var(--accent)' }}
+                          >
+                            <Check size={13} />
+                            <span>上下文已压缩 · 已开启干净轮次</span>
+                          </span>
+                          {msg.createdAt > 0 && (
+                            <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                              {formatTimestamp(msg.createdAt)}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[12.5px] leading-relaxed">
+                          <MarkdownView content={msg.content} />
+                        </div>
+                      </div>
+                    </div>
+                  );
+                }
                 const openWorkerAction = actions.find((a) => a.kind === 'open_worker');
                 const isFailed = msg.content.includes('执行失败');
                 return (
                   <div key={msg.id} className="flex justify-center">
                     <div
-                      className="inline-flex flex-wrap items-center gap-2 px-3.5 py-1.5 rounded-full border text-[12px]"
+                      className="inline-flex flex-wrap items-center gap-2 px-3 py-1 rounded-full text-[12px]"
                       style={{
                         background: 'var(--bg-surface)',
-                        borderColor: 'var(--border)',
+                        boxShadow: 'inset 0 0 0 1px var(--border)',
                         color: 'var(--text-secondary)',
                       }}
                     >
                       <span
-                        className="inline-flex items-center gap-1 font-semibold shrink-0"
-                        style={{ color: isFailed ? '#dc2626' : '#059669' }}
+                        className="inline-flex items-center gap-1 font-medium shrink-0"
+                        style={{ color: isFailed ? 'var(--status-err)' : 'var(--status-ok)' }}
                       >
-                        <Check size={12.5} />
-                        <span>Worker 完成回报</span>
+                        <Check size={12} strokeWidth={2.5} />
+                        <span>Worker 回报</span>
                       </span>
                       <span className="break-words">{msg.content}</span>
                       {openWorkerAction && (
                         <button
                           type="button"
                           onClick={() => handleActionTrigger(msg, openWorkerAction)}
-                          className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full border text-[11px] font-medium cursor-pointer hover:bg-[var(--bg-hover)] transition-colors shrink-0"
-                          style={{
-                            background: 'var(--bg-elevated)',
-                            borderColor: 'var(--border-strong)',
-                            color: 'var(--accent)',
-                          }}
+                          className="inline-flex items-center gap-0.5 font-medium cursor-pointer hover:underline shrink-0"
+                          style={{ color: 'var(--accent)' }}
                         >
-                          <span>查看 Worker</span>
-                          <ArrowUpRight size={11} />
+                          <span>查看</span>
+                          <ArrowUpRight size={11.5} />
                         </button>
                       )}
                     </div>
@@ -609,12 +1023,18 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                 const mediaAtts = attachments.filter((a) => a.type !== 'file_ref');
 
                 return (
-                  <div key={msg.id} className="flex justify-end">
+                  <div
+                    key={msg.id}
+                    ref={(el) => {
+                      turnRefs.current[msg.id] = el;
+                    }}
+                    className="flex justify-end scroll-mt-4"
+                  >
                     <div
-                      className="max-w-[82%] rounded-2xl rounded-tr-sm px-4 py-3 border"
+                      className="max-w-[82%] rounded-2xl rounded-tr-[6px] px-4 py-3"
                       style={{
                         background: 'var(--user-bubble)',
-                        borderColor: 'var(--user-bubble-border)',
+                        boxShadow: 'inset 0 0 0 1px var(--user-bubble-border)',
                         color: 'var(--text-primary)',
                       }}
                     >
@@ -625,15 +1045,15 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                               key={ref.id || rIdx}
                               type="button"
                               onClick={() => ref.path && onOpenFile(ref.path)}
-                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[12px] font-mono cursor-pointer hover:opacity-80 transition-opacity"
+                              className="inline-flex items-center gap-1 px-2 py-[2px] rounded-md text-[11.5px] font-mono font-medium cursor-pointer hover:opacity-80 transition-opacity"
                               style={{
                                 background: 'var(--bg-elevated)',
-                                borderColor: 'var(--border-strong)',
+                                boxShadow: 'inset 0 0 0 1px var(--border)',
                                 color: 'var(--accent)',
                               }}
                               title={`点击预览 ${ref.path}`}
                             >
-                              <FileCode2 size={12} />
+                              <FileCode2 size={11} />
                               <span>@{ref.path || ref.name}</span>
                             </button>
                           ))}
@@ -694,7 +1114,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
                       {msg.content && (
                         <div className="whitespace-pre-wrap text-[14px] leading-[1.68] break-words">
-                          {msg.content}
+                          {renderUserContentWithChips(msg.content, mediaAtts, (att) => setPreviewImg(att))}
                         </div>
                       )}
                     </div>
@@ -703,16 +1123,35 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
               }
 
               const cleanContent = sanitizeLegacyStreamNoise(msg.content || '');
-              const docCards = !isLastStreaming && !isWorkerReport ? extractDocumentCards(steps, cleanContent) : [];
+              let workerReportWtId = actions.find((a) => a.kind === 'open_worker' && a.worktreeId)?.worktreeId;
+              // For auto-woken Lead summaries, inherit the worktreeId from the immediately preceding system worker-done card.
+              if (!workerReportWtId && isLead) {
+                for (let back = idx - 1; back >= 0 && back >= idx - 2; back--) {
+                  const prevMsg = messages[back];
+                  if (prevMsg.role === 'user') break;
+                  if (prevMsg.role === 'system') {
+                    const prevActs = parseJSONArray<MessageAction>(prevMsg.actionsJson);
+                    const found = prevActs.find((a) => a.kind === 'open_worker' && a.worktreeId)?.worktreeId;
+                    if (found) {
+                      workerReportWtId = found;
+                      break;
+                    }
+                  }
+                }
+              }
+              const docCards = !isLastStreaming ? extractDocumentCards(steps, cleanContent) : [];
               const turnChanges =
                 !isLastStreaming && !isWorkerReport
                   ? extractTurnEditedFiles(steps, diffFiles, idx === lastAssistantIdx)
                   : [];
               const totalAdd = turnChanges.reduce((acc, f) => acc + (f.additions || 0), 0);
               const totalDel = turnChanges.reduce((acc, f) => acc + (f.deletions || 0), 0);
+              const totalHunks = turnChanges.reduce((acc, f) => acc + (f.hunks || 0), 0);
               const diffBarOpen = !!expandedDiffTurn[msg.id];
               const visibleSteps = deduplicateVisibleSteps(steps);
-              const stepsOpen = !!expandedSteps[msg.id];
+              // Style 1 ZCode behavior: auto-unfold while running; auto-fold on completion unless user toggled
+              const stepsOpen =
+                expandedSteps[msg.id] !== undefined ? expandedSteps[msg.id] : isLastStreaming;
               const activeRunningStep = (() => {
                 for (let i = visibleSteps.length - 1; i >= 0; i--) {
                   if (visibleSteps[i].status === 'running') return visibleSteps[i];
@@ -728,28 +1167,19 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
               );
               const activeToolName = liveProgress?.toolName || activeRunningStep?.name || '';
               const hasHeartbeat = Boolean(liveProgress?.heartbeat || activeRunningStep?.heartbeat);
-              const runningSummaryText = (() => {
-                const parts: string[] = [
-                  activeToolName
-                    ? `正在执行 ${activeToolName}`
-                    : `${session.title} 正在思考与执行`,
-                ];
-                if (hasHeartbeat) {
-                  parts.push('心跳正常');
-                }
-                parts.push(`已运行 ${formatElapsedSeconds(effectiveElapsedSec)}`);
-                if (visibleSteps.length > 0) {
-                  parts.push(`共 ${visibleSteps.length} 个步骤`);
-                }
-                return parts.join(' · ');
-              })();
+              const processSummaryText = buildProcessSummary(visibleSteps);
+              const runningMetaParts: string[] = [];
+              if (hasHeartbeat) runningMetaParts.push('心跳正常');
+              runningMetaParts.push(`已运行 ${formatElapsedSeconds(effectiveElapsedSec)}`);
+              if (visibleSteps.length > 0) runningMetaParts.push(`${visibleSteps.length} 步`);
+              const diffByPathLower = new Map(diffFiles.map((f) => [f.path.toLowerCase(), f]));
 
               return (
                 <article
                   key={msg.id}
                   className={
                     isWorkerReport
-                      ? 'w-full space-y-2.5 rounded-xl border px-4 py-3'
+                      ? 'w-full space-y-3 rounded-xl border px-4 py-3'
                       : 'w-full space-y-3'
                   }
                   style={
@@ -758,196 +1188,497 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                       : undefined
                   }
                 >
-                  {/* Default-collapsed sleek single-line step/heartbeat summary bar */}
-                  {(isLastStreaming || visibleSteps.length > 0) && (
-                    <div
-                      className="rounded-xl border text-[12.5px] overflow-hidden"
-                      style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
-                    >
-                      {visibleSteps.length > 0 ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setExpandedSteps((prev) => ({ ...prev, [msg.id]: !prev[msg.id] }))
-                          }
-                          aria-expanded={stepsOpen}
-                          data-testid="steps-summary-bar"
-                          className="w-full px-3 py-2 cursor-pointer select-none flex items-center gap-2 font-medium text-left hover:bg-[var(--bg-hover)] transition-colors"
-                          style={{ color: 'var(--text-secondary)' }}
-                        >
-                          {isLastStreaming ? (
-                            <>
-                              <span
-                                className="w-2 h-2 rounded-full animate-pulse-dot shrink-0"
-                                style={{ background: '#10b981' }}
-                              />
-                              <Loader2 size={13} className="animate-spin shrink-0" style={{ color: 'var(--accent)' }} />
-                              <span className="truncate">{runningSummaryText}</span>
-                            </>
-                          ) : (
-                            <>
-                              <Check size={13.5} className="shrink-0" style={{ color: '#059669' }} />
-                              <span className="truncate">{`已执行 ${visibleSteps.length} 个步骤`}</span>
-                            </>
-                          )}
-                          {stepsOpen ? (
-                            <ChevronDown size={13.5} className="ml-auto shrink-0 opacity-60" />
-                          ) : (
-                            <ChevronRight size={13.5} className="ml-auto shrink-0 opacity-60" />
-                          )}
-                        </button>
-                      ) : (
-                        <div
-                          className="px-3 py-2 flex items-center gap-2 font-medium"
-                          style={{ color: 'var(--text-secondary)' }}
-                        >
-                          <span
-                            className="w-2 h-2 rounded-full animate-pulse-dot shrink-0"
-                            style={{ background: '#10b981' }}
-                          />
-                          <Loader2 size={13} className="animate-spin shrink-0" style={{ color: 'var(--accent)' }} />
-                          <span className="truncate">{runningSummaryText}</span>
-                        </div>
-                      )}
-
-                      {visibleSteps.length > 0 && stepsOpen && (
-                        <div
-                          className="px-3 pb-2.5 pt-2 space-y-1.5 border-t"
-                          style={{ borderColor: 'var(--border)' }}
-                        >
-                          {visibleSteps.map((st, sIdx) => {
-                            const formatted = formatStepInput(st);
-                            const decodedOutput = st.output ? decodeHtmlUnicodeEscapes(st.output) : '';
-                            return (
-                              <div
-                                key={st.id || sIdx}
-                                className="rounded-lg px-2.5 py-2 text-[11.5px] border"
-                                style={{ background: 'var(--bg-canvas)', borderColor: 'var(--border)' }}
-                              >
-                                <div className="flex items-center justify-between gap-2 font-mono">
-                                  <span className="font-semibold flex items-center gap-1.5" style={{ color: 'var(--text-primary)' }}>
-                                    <Wrench size={11.5} className="opacity-65 shrink-0" />
-                                    <span>{st.name}</span>
-                                  </span>
-                                  <span className="inline-flex items-center gap-1.5 shrink-0">
-                                    {typeof st.elapsedSeconds === 'number' && st.elapsedSeconds > 0 && (
-                                      <span className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
-                                        {formatElapsedSeconds(st.elapsedSeconds)}
-                                      </span>
-                                    )}
-                                    <span
-                                      className="text-[10.5px] px-1.5 py-0.2 rounded"
-                                      style={{
-                                        color:
-                                          st.status === 'error'
-                                            ? '#dc2626'
-                                            : st.status === 'running'
-                                              ? 'var(--accent)'
-                                              : '#059669',
-                                      }}
-                                    >
-                                      {st.status}
-                                    </span>
-                                  </span>
-                                </div>
-                                {formatted && (
-                                  <div className="mt-1.5 space-y-1">
-                                    {formatted.subtitle && (
-                                      <div
-                                        className="text-[11.5px] font-sans leading-snug"
-                                        style={{ color: 'var(--text-secondary)' }}
-                                      >
-                                        {formatted.subtitle}
-                                      </div>
-                                    )}
-                                    {formatted.command && (
-                                      <pre
-                                        className="rounded-md px-2.5 py-1.5 font-mono text-[11.5px] whitespace-pre-wrap break-words leading-relaxed max-h-40 overflow-y-auto m-0"
-                                        style={{
-                                          background: 'var(--bg-surface)',
-                                          color: 'var(--text-primary)',
-                                        }}
-                                      >
-                                        {formatted.command}
-                                      </pre>
-                                    )}
-                                    {formatted.filePath && (
-                                      <div className="flex items-center flex-wrap gap-1.5 font-mono text-[11.5px]">
-                                        {isRelativeWorkspacePath(formatted.filePath) ? (
-                                          <button
-                                            type="button"
-                                            onClick={() => onOpenFile(normalizeCandidatePath(formatted.filePath!))}
-                                            className="inline-flex items-center gap-1 text-left hover:underline cursor-pointer break-all"
-                                            style={{ color: 'var(--accent)' }}
-                                          >
-                                            <FileCode2 size={12} className="shrink-0" />
-                                            <span>{formatted.filePath}</span>
-                                          </button>
-                                        ) : (
-                                          <span
-                                            className="inline-flex items-center gap-1 break-all"
-                                            style={{ color: 'var(--text-secondary)' }}
-                                          >
-                                            <FileCode2 size={12} className="shrink-0 opacity-75" />
-                                            <span>{formatted.filePath}</span>
-                                          </span>
-                                        )}
-                                        {formatted.meta && (
-                                          <span
-                                            className="text-[10.5px] px-1.5 py-0.2 rounded"
-                                            style={{ background: 'var(--bg-surface)', color: 'var(--text-muted)' }}
-                                          >
-                                            {formatted.meta}
-                                          </span>
-                                        )}
-                                      </div>
-                                    )}
-                                    {formatted.pattern && (
-                                      <div className="flex items-center flex-wrap gap-1.5 font-mono text-[11.5px]">
-                                        <span
-                                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded break-all"
-                                          style={{ background: 'var(--bg-surface)', color: 'var(--text-primary)' }}
-                                        >
-                                          <Search size={11} className="shrink-0 opacity-75" />
-                                          <span>{formatted.pattern}</span>
-                                        </span>
-                                        {formatted.meta && (
-                                          <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                                            {formatted.meta}
-                                          </span>
-                                        )}
-                                      </div>
-                                    )}
-                                    {formatted.raw && (
-                                      <div
-                                        className="font-mono whitespace-pre-wrap break-words opacity-85 max-h-28 overflow-y-auto"
-                                        style={{ color: 'var(--text-secondary)' }}
-                                      >
-                                        {formatted.raw}
-                                      </div>
-                                    )}
-                                  </div>
-                                )}
-                                {decodedOutput && (
-                                  <div
-                                    className="mt-1.5 pt-1.5 border-t font-mono whitespace-pre-wrap break-words max-h-32 overflow-y-auto"
-                                    style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
-                                  >
-                                    {decodedOutput}
-                                  </div>
-                                )}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
+                  {/* Compact subtle header only for Sub-Worker Report cards (zero avatar clutter for normal turns) */}
+                  {isWorkerReport && (
+                    <div className="flex items-center gap-2 text-[12px]">
+                      <span
+                        className="w-2 h-2 rounded-full shrink-0"
+                        style={{ background: 'var(--status-ok)' }}
+                      />
+                      <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+                        子 Worker 回报
+                      </span>
                     </div>
                   )}
+
+                  <div className="space-y-3">
+                    {/* ZCode Style 1: Borderless Vertical Execution Process Timeline */}
+                    {(isLastStreaming || visibleSteps.length > 0) && (
+                      <div className="w-full">
+                        {visibleSteps.length > 0 ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedSteps((prev) => ({
+                                ...prev,
+                                [msg.id]: !(prev[msg.id] !== undefined ? prev[msg.id] : isLastStreaming),
+                              }))
+                            }
+                            aria-expanded={stepsOpen}
+                            data-testid="steps-summary-bar"
+                            className="w-full py-1 px-2 -mx-2 rounded-lg cursor-pointer select-none flex items-center gap-2 text-left hover:bg-[var(--bg-hover)] transition-colors"
+                          >
+                            {isLastStreaming ? (
+                              <>
+                                <span
+                                  className="w-2 h-2 rounded-full animate-pulse-dot shrink-0"
+                                  style={{ background: 'var(--accent)' }}
+                                />
+                                <span className="text-[12.5px] font-medium shrink-0" style={{ color: 'var(--text-primary)' }}>
+                                  {activeToolName ? `正在执行 ${activeToolName}` : '正在执行任务'}
+                                </span>
+                                <span className="text-[12px] font-mono truncate" style={{ color: 'var(--text-muted)' }}>
+                                  {runningMetaParts.join(' · ')}
+                                </span>
+                              </>
+                            ) : (
+                              <>
+                                <span
+                                  className="w-4 h-4 rounded-full inline-flex items-center justify-center shrink-0"
+                                  style={{ background: 'var(--status-ok-bg)', color: 'var(--status-ok)' }}
+                                >
+                                  <Check size={10.5} strokeWidth={2.8} />
+                                </span>
+                                <span className="text-[12.5px] font-medium shrink-0" style={{ color: 'var(--text-secondary)' }}>
+                                  执行过程
+                                </span>
+                                <span className="text-[12px] truncate" style={{ color: 'var(--text-muted)' }}>
+                                  {processSummaryText}
+                                </span>
+                              </>
+                            )}
+                            <span
+                              className="ml-auto inline-flex items-center gap-1 text-[11.5px] shrink-0"
+                              style={{ color: 'var(--text-muted)' }}
+                            >
+                              <span>{stepsOpen ? '收起' : '展开'}</span>
+                              {stepsOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                            </span>
+                          </button>
+                        ) : (
+                          <div className="py-1 flex items-center gap-2">
+                            <span
+                              className="w-2 h-2 rounded-full animate-pulse-dot shrink-0"
+                              style={{ background: 'var(--accent)' }}
+                            />
+                            <span className="text-[12.5px] font-medium cove-shimmer" style={{ color: 'var(--text-secondary)' }}>
+                              {activeToolName ? `正在执行 ${activeToolName}` : '正在思考与规划...'}
+                            </span>
+                            <span className="text-[12px] font-mono" style={{ color: 'var(--text-muted)' }}>
+                              {runningMetaParts.join(' · ')}
+                            </span>
+                          </div>
+                        )}
+
+                        {visibleSteps.length > 0 && stepsOpen && (
+                          <div
+                            className="mt-1.5 ml-[7px] pl-4 border-l space-y-2"
+                            style={{ borderColor: 'var(--border-strong)' }}
+                          >
+                            {visibleSteps.map((st, sIdx) => {
+                              const formatted = formatStepInput(st);
+                              const semKind = classifyStepKind(st, formatted);
+                              const decodedOutput = st.output ? decodeHtmlUnicodeEscapes(st.output).trim() : '';
+                              const subKey = `${msg.id}:${st.id || sIdx}`;
+                              const isRunningStep = st.status === 'running';
+                              const isErrorStep = st.status === 'error';
+                              const isLatestStep = sIdx === visibleSteps.length - 1;
+
+                              // 1. Thinking / Reasoning node
+                              if (semKind === 'thought') {
+                                const thoughtText = decodedOutput || formatted?.raw || '';
+                                const thoughtOpen =
+                                  expandedSubSteps[subKey] !== undefined
+                                    ? expandedSubSteps[subKey]
+                                    : isLastStreaming && isLatestStep;
+                                return (
+                                  <div key={subKey} className="space-y-1">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        thoughtText &&
+                                        setExpandedSubSteps((prev) => ({ ...prev, [subKey]: !thoughtOpen }))
+                                      }
+                                      className={`inline-flex items-center gap-1.5 text-[12px] font-medium transition-colors ${
+                                        thoughtText ? 'cursor-pointer hover:opacity-80' : 'cursor-default'
+                                      }`}
+                                      style={{ color: 'var(--text-muted)' }}
+                                    >
+                                      <Lightbulb size={13} className="shrink-0" />
+                                      <span>
+                                        {isRunningStep ? '思考中' : '已思考'}
+                                        {typeof st.elapsedSeconds === 'number' && st.elapsedSeconds > 0
+                                          ? ` ${formatElapsedSeconds(st.elapsedSeconds)}`
+                                          : ''}
+                                      </span>
+                                      {thoughtText &&
+                                        (thoughtOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />)}
+                                    </button>
+                                    {thoughtText && thoughtOpen && (
+                                      <div
+                                        className="pl-3 border-l-2 text-[12.5px] leading-[1.65] whitespace-pre-wrap break-words max-h-52 overflow-y-auto"
+                                        style={{
+                                          borderColor: 'var(--border-strong)',
+                                          color: 'var(--text-muted)',
+                                        }}
+                                      >
+                                        {thoughtText}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              }
+
+                              // 2. Read file node (single clean inline row)
+                              if (semKind === 'read' && formatted?.filePath) {
+                                const canOpen = isRelativeWorkspacePath(formatted.filePath);
+                                return (
+                                  <div
+                                    key={subKey}
+                                    className="flex items-center gap-2 text-[12px] py-0.5 min-w-0"
+                                    style={{ color: 'var(--text-secondary)' }}
+                                  >
+                                    {isRunningStep ? (
+                                      <Loader2 size={13} className="animate-spin shrink-0" style={{ color: 'var(--accent)' }} />
+                                    ) : isErrorStep ? (
+                                      <AlertCircle size={13} className="shrink-0" style={{ color: 'var(--status-err)' }} />
+                                    ) : (
+                                      <Eye size={13} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
+                                    )}
+                                    <span className="shrink-0" style={{ color: 'var(--text-muted)' }}>
+                                      读取
+                                    </span>
+                                    {canOpen ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => onOpenFile(normalizeCandidatePath(formatted.filePath!), workerReportWtId)}
+                                        className="font-mono text-[11.5px] truncate hover:underline cursor-pointer text-left"
+                                        style={{ color: 'var(--text-secondary)' }}
+                                        title={`点击预览 ${formatted.filePath}`}
+                                      >
+                                        {formatted.filePath}
+                                      </button>
+                                    ) : (
+                                      <span className="font-mono text-[11.5px] truncate" style={{ color: 'var(--text-secondary)' }}>
+                                        {formatted.filePath}
+                                      </span>
+                                    )}
+                                    {formatted.meta && (
+                                      <span className="text-[11px] shrink-0" style={{ color: 'var(--text-muted)' }}>
+                                        {formatted.meta}
+                                      </span>
+                                    )}
+                                  </div>
+                                );
+                              }
+
+                              // 3. Search / Grep / Glob node (single clean inline row)
+                              if (semKind === 'search') {
+                                return (
+                                  <div
+                                    key={subKey}
+                                    className="flex items-center gap-2 text-[12px] py-0.5 min-w-0 flex-wrap"
+                                    style={{ color: 'var(--text-secondary)' }}
+                                  >
+                                    {isRunningStep ? (
+                                      <Loader2 size={13} className="animate-spin shrink-0" style={{ color: 'var(--accent)' }} />
+                                    ) : (
+                                      <Search size={13} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
+                                    )}
+                                    <span className="shrink-0" style={{ color: 'var(--text-muted)' }}>
+                                      搜索
+                                    </span>
+                                    <span
+                                      className="font-mono text-[11.5px] px-1.5 py-0 rounded truncate max-w-[320px]"
+                                      style={{ background: 'var(--bg-surface)', color: 'var(--text-primary)' }}
+                                    >
+                                      {formatted?.pattern || formatted?.raw || st.name}
+                                    </span>
+                                    {formatted?.meta && (
+                                      <span className="text-[11px] truncate" style={{ color: 'var(--text-muted)' }}>
+                                        {formatted.meta}
+                                      </span>
+                                    )}
+                                  </div>
+                                );
+                              }
+
+                              // 4. File Edit / Write node (single inline row with diff stats if known)
+                              if (semKind === 'edit' && formatted?.filePath) {
+                                const norm = normalizeCandidatePath(formatted.filePath);
+                                const canOpen = isRelativeWorkspacePath(formatted.filePath);
+                                const matchedDiff =
+                                  diffByPathLower.get(norm.toLowerCase()) ||
+                                  diffFiles.find((df) => norm.toLowerCase().endsWith('/' + df.path.toLowerCase()));
+                                return (
+                                  <div
+                                    key={subKey}
+                                    className="flex items-center gap-2 text-[12px] py-0.5 min-w-0"
+                                  >
+                                    {isRunningStep ? (
+                                      <Loader2 size={13} className="animate-spin shrink-0" style={{ color: 'var(--accent)' }} />
+                                    ) : isErrorStep ? (
+                                      <AlertCircle size={13} className="shrink-0" style={{ color: 'var(--status-err)' }} />
+                                    ) : (
+                                      <PenLine size={13} className="shrink-0" style={{ color: 'var(--accent)' }} />
+                                    )}
+                                    <span className="shrink-0" style={{ color: 'var(--text-muted)' }}>
+                                      编辑
+                                    </span>
+                                    {canOpen ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => onOpenFile(norm, workerReportWtId)}
+                                        className="font-mono text-[11.5px] font-medium truncate hover:underline cursor-pointer text-left"
+                                        style={{ color: 'var(--text-primary)' }}
+                                        title={`点击预览 ${formatted.filePath}`}
+                                      >
+                                        {formatted.filePath}
+                                      </button>
+                                    ) : (
+                                      <span className="font-mono text-[11.5px] font-medium truncate" style={{ color: 'var(--text-primary)' }}>
+                                        {formatted.filePath}
+                                      </span>
+                                    )}
+                                    {matchedDiff && (matchedDiff.additions > 0 || matchedDiff.deletions > 0) && (
+                                      <span className="inline-flex items-center gap-1 font-mono text-[11px] shrink-0">
+                                        {matchedDiff.additions > 0 && (
+                                          <span style={{ color: 'var(--status-ok)' }}>+{matchedDiff.additions}</span>
+                                        )}
+                                        {matchedDiff.deletions > 0 && (
+                                          <span style={{ color: 'var(--status-err)' }}>-{matchedDiff.deletions}</span>
+                                        )}
+                                      </span>
+                                    )}
+                                  </div>
+                                );
+                              }
+
+                              // 5. Sub-Worker Delegation node (Cove multi-agent signature)
+                              if (semKind === 'worker') {
+                                const workerLabel = extractWorkerSpawnLabel(formatted?.command, formatted?.subtitle || st.name);
+                                const workerOutOpen = !!expandedSubSteps[subKey];
+                                return (
+                                  <div
+                                    key={subKey}
+                                    className="rounded-[10px] overflow-hidden"
+                                    style={{ background: 'var(--bg-surface)', boxShadow: 'inset 0 0 0 1px var(--border)' }}
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        decodedOutput &&
+                                        setExpandedSubSteps((prev) => ({ ...prev, [subKey]: !workerOutOpen }))
+                                      }
+                                      className={`w-full px-3 py-2 flex items-center gap-2.5 text-left text-[12px] ${
+                                        decodedOutput ? 'cursor-pointer hover:bg-[var(--bg-hover)]' : 'cursor-default'
+                                      }`}
+                                    >
+                                      <span
+                                        className={`w-2 h-2 rounded-full shrink-0 ${isRunningStep ? 'cove-pulse-ring' : ''}`}
+                                        style={{
+                                          background: isErrorStep
+                                            ? 'var(--status-err-dot)'
+                                            : isRunningStep
+                                              ? 'var(--status-ok-dot)'
+                                              : 'var(--status-ok-dot)',
+                                          color: isErrorStep
+                                            ? 'var(--status-err-dot)'
+                                            : 'var(--status-ok-dot)',
+                                        }}
+                                      />
+                                      <span className="shrink-0" style={{ color: 'var(--text-muted)' }}>
+                                        派发子 Worker
+                                      </span>
+                                      <span className="font-mono font-medium truncate flex-1" style={{ color: 'var(--text-primary)' }}>
+                                        {workerLabel}
+                                      </span>
+                                      {typeof st.elapsedSeconds === 'number' && st.elapsedSeconds > 0 && (
+                                        <span className="font-mono text-[11px] shrink-0" style={{ color: 'var(--text-muted)' }}>
+                                          {formatElapsedSeconds(st.elapsedSeconds)}
+                                        </span>
+                                      )}
+                                      {decodedOutput &&
+                                        (workerOutOpen ? (
+                                          <ChevronDown size={12.5} style={{ color: 'var(--text-muted)' }} />
+                                        ) : (
+                                          <ChevronRight size={12.5} style={{ color: 'var(--text-muted)' }} />
+                                        ))}
+                                    </button>
+                                    {decodedOutput && workerOutOpen && (
+                                      <pre
+                                        className="m-0 px-3 py-2 border-t font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words max-h-36 overflow-y-auto"
+                                        style={{ borderColor: 'var(--border)', color: 'var(--text-secondary)' }}
+                                      >
+                                        {decodedOutput}
+                                      </pre>
+                                    )}
+                                  </div>
+                                );
+                              }
+
+                              // 6. Terminal / Command node (compact single-line bar with click-to-expand stdout)
+                              if (semKind === 'command') {
+                                const cmdText = (formatted?.command || formatted?.raw || st.name || '').trim();
+                                const cmdSingleLine = cmdText.replace(/\s+/g, ' ');
+                                const cmdOpen =
+                                  expandedSubSteps[subKey] !== undefined
+                                    ? expandedSubSteps[subKey]
+                                    : isErrorStep && !!decodedOutput;
+                                const canExpand = !!decodedOutput || cmdText.includes('\n');
+                                return (
+                                  <div
+                                    key={subKey}
+                                    className="rounded-[10px] overflow-hidden"
+                                    style={{ background: 'var(--code-bg)', boxShadow: 'inset 0 0 0 1px var(--border)' }}
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        canExpand &&
+                                        setExpandedSubSteps((prev) => ({ ...prev, [subKey]: !cmdOpen }))
+                                      }
+                                      className={`w-full px-3 py-1.5 flex items-center gap-2 text-left transition-colors ${
+                                        canExpand ? 'cursor-pointer hover:bg-[var(--bg-hover)]' : 'cursor-default'
+                                      }`}
+                                      title={formatted?.subtitle || cmdText}
+                                    >
+                                      <TermIcon size={12.5} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
+                                      <span
+                                        className="font-mono text-[11.5px] truncate flex-1"
+                                        style={{ color: 'var(--text-primary)' }}
+                                      >
+                                        {cmdSingleLine}
+                                      </span>
+                                      {typeof st.elapsedSeconds === 'number' && st.elapsedSeconds > 0 && (
+                                        <span className="font-mono text-[11px] shrink-0" style={{ color: 'var(--text-muted)' }}>
+                                          {formatElapsedSeconds(st.elapsedSeconds)}
+                                        </span>
+                                      )}
+                                      {isRunningStep ? (
+                                        <Loader2 size={12.5} className="animate-spin shrink-0" style={{ color: 'var(--accent)' }} />
+                                      ) : isErrorStep ? (
+                                        <AlertCircle size={12.5} className="shrink-0" style={{ color: 'var(--status-err)' }} />
+                                      ) : (
+                                        <Check size={12.5} className="shrink-0" style={{ color: 'var(--status-ok)' }} />
+                                      )}
+                                    </button>
+                                    {cmdOpen && (
+                                      <div className="border-t px-3 py-2 space-y-1.5" style={{ borderColor: 'var(--border)' }}>
+                                        {cmdText.includes('\n') && (
+                                          <pre
+                                            className="m-0 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words max-h-36 overflow-y-auto"
+                                            style={{ color: 'var(--text-primary)' }}
+                                          >
+                                            {cmdText}
+                                          </pre>
+                                        )}
+                                        {decodedOutput && (
+                                          <pre
+                                            className="m-0 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words max-h-40 overflow-y-auto"
+                                            style={{ color: isErrorStep ? 'var(--status-err)' : 'var(--text-muted)' }}
+                                          >
+                                            {decodedOutput}
+                                          </pre>
+                                        )}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              }
+
+                              // 7. Generic tool node (quiet compact single-line row, click to inspect output)
+                              const genericDetail = formatted?.subtitle || formatted?.raw || formatted?.filePath || formatted?.pattern || '';
+                              const genericOpen = !!expandedSubSteps[subKey];
+                              return (
+                                <div key={subKey} className="space-y-1">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      decodedOutput &&
+                                      setExpandedSubSteps((prev) => ({ ...prev, [subKey]: !genericOpen }))
+                                    }
+                                    className={`w-full flex items-center gap-2 text-[12px] py-0.5 text-left min-w-0 ${
+                                      decodedOutput ? 'cursor-pointer hover:opacity-85' : 'cursor-default'
+                                    }`}
+                                  >
+                                    {isRunningStep ? (
+                                      <Loader2 size={12.5} className="animate-spin shrink-0" style={{ color: 'var(--accent)' }} />
+                                    ) : isErrorStep ? (
+                                      <AlertCircle size={12.5} className="shrink-0" style={{ color: 'var(--status-err)' }} />
+                                    ) : (
+                                      <Wrench size={12.5} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
+                                    )}
+                                    <span className="font-mono text-[11.5px] font-medium shrink-0" style={{ color: 'var(--text-secondary)' }}>
+                                      {st.name}
+                                    </span>
+                                    {genericDetail && (
+                                      <span className="text-[11.5px] truncate flex-1" style={{ color: 'var(--text-muted)' }}>
+                                        {genericDetail}
+                                      </span>
+                                    )}
+                                    {decodedOutput &&
+                                      (genericOpen ? (
+                                        <ChevronDown size={12} className="ml-auto shrink-0" style={{ color: 'var(--text-muted)' }} />
+                                      ) : (
+                                        <ChevronRight size={12} className="ml-auto shrink-0" style={{ color: 'var(--text-muted)' }} />
+                                      ))}
+                                  </button>
+                                  {decodedOutput && genericOpen && (
+                                    <pre
+                                      className="m-0 pl-3 border-l-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words max-h-36 overflow-y-auto"
+                                      style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
+                                    >
+                                      {decodedOutput}
+                                    </pre>
+                                  )}
+                                </div>
+                              );
+                            })}
+
+                            {/* Live pulse tail row when streaming with no active running step at tail */}
+                            {isLastStreaming && !activeRunningStep && (
+                              <div className="flex items-center gap-2 text-[12px] py-0.5">
+                                <Loader2 size={12.5} className="animate-spin shrink-0" style={{ color: 'var(--accent)' }} />
+                                <span className="cove-shimmer" style={{ color: 'var(--text-muted)' }}>
+                                  正在整理与生成回复...
+                                </span>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
 
                   {/* Clean, borderless assistant prose directly on the canvas */}
                   {cleanContent ? (
                     <div className="px-0.5">
                       <MarkdownView content={cleanContent} />
+                      {isLastStreaming && (() => {
+                        if (!streamFirstTextRef.current || streamFirstTextRef.current.msgId !== msg.id) {
+                          streamFirstTextRef.current = { msgId: msg.id, startedAt: Date.now() };
+                        }
+                        const estTok = estimateOutputTokens(cleanContent);
+                        const genSec = Math.max(0.25, (nowMs - streamFirstTextRef.current.startedAt) / 1000);
+                        const liveTps = estTok / genSec;
+                        return (
+                          <div
+                            className="mt-2 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[11px] font-mono tabular-nums"
+                            style={{
+                              background: 'var(--bg-surface)',
+                              borderColor: 'var(--border)',
+                              color: 'var(--text-muted)',
+                            }}
+                          >
+                            <Zap size={11} style={{ color: 'var(--accent)' }} />
+                            <span style={{ color: 'var(--accent)' }}>~{liveTps.toFixed(1)} tok/s</span>
+                            <span>·</span>
+                            <span>~{estTok} tok</span>
+                            <span>·</span>
+                            <span>{genSec.toFixed(1)}s</span>
+                          </div>
+                        );
+                      })()}
                     </div>
                   ) : isLastStreaming ? (
                     <div className="text-[13px] italic px-0.5" style={{ color: 'var(--text-muted)' }}>
@@ -961,11 +1692,10 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                       {docCards.map((doc) => (
                         <div
                           key={doc.path}
-                          className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl border transition-colors"
+                          className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-[10px] transition-colors"
                           style={{
                             background: 'var(--bg-elevated)',
-                            borderColor: 'var(--border)',
-                            boxShadow: '0 1px 2px rgba(15, 23, 42, 0.03)',
+                            boxShadow: 'var(--shadow-card)',
                           }}
                         >
                           <div className="flex items-center gap-3 min-w-0">
@@ -973,10 +1703,10 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                               className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0"
                               style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
                             >
-                              <FileText size={16} />
+                              <FileText size={15} />
                             </span>
                             <div className="min-w-0">
-                              <div className="text-[13.5px] font-medium truncate" style={{ color: 'var(--text-primary)' }}>
+                              <div className="text-[13px] font-medium truncate" style={{ color: 'var(--text-primary)' }}>
                                 {doc.name}
                               </div>
                               <div className="text-[11.5px] flex items-center gap-1.5 truncate" style={{ color: 'var(--text-muted)' }}>
@@ -989,11 +1719,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
                           <button
                             type="button"
-                            onClick={() => onOpenFile(doc.path)}
-                            className="px-3 py-1 rounded-lg border text-[12px] font-medium shrink-0 cursor-pointer hover:bg-[var(--bg-hover)] transition-colors"
+                            onClick={() => onOpenFile(doc.path, workerReportWtId)}
+                            className="px-3 py-1 rounded-[7px] text-[12px] font-medium shrink-0 cursor-pointer hover:bg-[var(--bg-hover)] transition-colors"
                             style={{
-                              background: 'var(--bg-canvas)',
-                              borderColor: 'var(--border-strong)',
+                              background: 'var(--bg-surface)',
+                              boxShadow: 'inset 0 0 0 1px var(--border)',
                               color: 'var(--text-primary)',
                             }}
                           >
@@ -1007,8 +1737,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                   {/* Per-turn Changed Files Summary Bar */}
                   {turnChanges.length > 0 && (
                     <div
-                      className="rounded-xl border overflow-hidden"
-                      style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
+                      className="rounded-[10px] overflow-hidden"
+                      style={{ background: 'var(--bg-surface)', boxShadow: 'inset 0 0 0 1px var(--border)' }}
                     >
                       <div className="px-3 py-2 flex items-center justify-between gap-2">
                         <button
@@ -1016,44 +1746,72 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                           onClick={() =>
                             setExpandedDiffTurn((prev) => ({ ...prev, [msg.id]: !prev[msg.id] }))
                           }
-                          className="flex items-center gap-1.5 text-[12.5px] font-medium cursor-pointer flex-1 text-left"
+                          className="flex items-center gap-2 text-[12.5px] font-medium cursor-pointer flex-1 text-left"
                           style={{ color: 'var(--text-secondary)' }}
                         >
-                          {diffBarOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                          <span>{turnChanges.length} 个文件已更改</span>
+                          {diffBarOpen ? <ChevronDown size={13.5} /> : <ChevronRight size={13.5} />}
+                          <span>
+                            {turnChanges.length} 个文件已更改
+                            {totalHunks > 0 ? ` · 共 ${totalHunks} 处修改` : ''}
+                          </span>
                           {(totalAdd > 0 || totalDel > 0) && (
-                            <span className="font-mono text-[12px] ml-1 inline-flex items-center gap-1.5">
-                              {totalAdd > 0 && <span style={{ color: '#059669' }}>+{totalAdd}</span>}
-                              {totalDel > 0 && <span style={{ color: '#dc2626' }}>-{totalDel}</span>}
+                            <span className="font-mono text-[11.5px] ml-1 inline-flex items-center gap-1.5">
+                              {totalAdd > 0 && <span style={{ color: 'var(--status-ok)' }}>+{totalAdd}</span>}
+                              {totalDel > 0 && <span style={{ color: 'var(--status-err)' }}>-{totalDel}</span>}
                             </span>
                           )}
                         </button>
                         <button
                           type="button"
-                          onClick={onOpenDiff}
-                          className="text-[11.5px] font-medium px-2 py-0.5 rounded-md hover:bg-[var(--bg-hover)] cursor-pointer"
+                          onClick={() => onOpenDiff(turnChanges[0]?.path)}
+                          className="text-[12px] font-medium px-2 py-0.5 rounded-md hover:bg-[var(--bg-hover)] cursor-pointer shrink-0 transition-colors"
                           style={{ color: 'var(--accent)' }}
                         >
-                          查看 Diff
+                          审查 Diff →
                         </button>
                       </div>
 
                       {diffBarOpen && (
-                        <div className="px-3 pb-2 pt-1 border-t space-y-1" style={{ borderColor: 'var(--border)' }}>
+                        <div
+                          className="px-2 pb-2 pt-1 border-t space-y-0.5 max-h-52 overflow-y-auto"
+                          style={{ borderColor: 'var(--border)' }}
+                        >
                           {turnChanges.map((fc) => (
-                            <button
+                            <div
                               key={fc.path}
-                              type="button"
-                              onClick={() => onOpenFile(fc.path)}
-                              className="w-full flex items-center justify-between gap-2 px-2 py-1 rounded-lg hover:bg-[var(--bg-hover)] text-left text-[12px] font-mono cursor-pointer"
-                              style={{ color: 'var(--text-primary)' }}
+                              className="group flex items-center gap-1 rounded-md hover:bg-[var(--bg-hover)] px-2 py-1"
                             >
-                              <span className="truncate">{fc.path}</span>
-                              <span className="shrink-0 flex items-center gap-1 text-[11px]">
-                                {fc.additions > 0 && <span style={{ color: '#059669' }}>+{fc.additions}</span>}
-                                {fc.deletions > 0 && <span style={{ color: '#dc2626' }}>-{fc.deletions}</span>}
-                              </span>
-                            </button>
+                              <button
+                                type="button"
+                                onClick={() => onOpenDiff(fc.path)}
+                                className="flex-1 min-w-0 flex items-center justify-between gap-2 text-left text-[12px] font-mono cursor-pointer"
+                                style={{ color: 'var(--text-primary)' }}
+                                title="点击在 Diff 窗口查看此文件差异"
+                              >
+                                <span className="truncate">{fc.path}</span>
+                                <span className="shrink-0 flex items-center gap-1.5 text-[11px]">
+                                  {fc.hunks && fc.hunks > 0 ? (
+                                    <span
+                                      className="font-sans text-[10.5px] px-1.5 py-[0.5px] rounded-md"
+                                      style={{ background: 'var(--bg-elevated)', color: 'var(--text-muted)', boxShadow: 'inset 0 0 0 1px var(--border)' }}
+                                    >
+                                      {fc.hunks} 处
+                                    </span>
+                                  ) : null}
+                                  {fc.additions > 0 && <span style={{ color: 'var(--status-ok)' }}>+{fc.additions}</span>}
+                                  {fc.deletions > 0 && <span style={{ color: 'var(--status-err)' }}>-{fc.deletions}</span>}
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onOpenFile(fc.path)}
+                                className="px-1.5 py-0.5 rounded text-[10.5px] opacity-0 group-hover:opacity-100 hover:bg-[var(--bg-active)] cursor-pointer shrink-0 transition-opacity"
+                                style={{ color: 'var(--text-muted)' }}
+                                title="预览源文件全文"
+                              >
+                                源码
+                              </button>
+                            </div>
                           ))}
                         </div>
                       )}
@@ -1062,7 +1820,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
                   {/* Clickable Option Cards, Worker Report Actions & Permission Approval Actions */}
                   {actions.length > 0 && !isLastStreaming && (
-                    <div className="pt-1 flex flex-wrap gap-2">
+                    <div className="pt-0.5 flex flex-wrap gap-2">
                       {actions.map((act) => {
                         const isOpenWorker = act.kind === 'open_worker';
                         const isSelected = !isOpenWorker && chosenActionId === act.id;
@@ -1080,34 +1838,31 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                             type="button"
                             disabled={isDisabled}
                             onClick={() => handleActionTrigger(msg, act)}
-                            className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-[12.5px] font-medium border transition-all text-left ${
-                              isDisabled ? 'cursor-default' : 'cursor-pointer hover:-translate-y-[0.5px]'
+                            className={`h-8 inline-flex items-center gap-1.5 px-3.5 rounded-[8px] text-[12.5px] font-medium transition-all text-left ${
+                              isDisabled ? 'cursor-default' : 'cursor-pointer hover:opacity-90'
                             }`}
                             style={
                               isSelected
                                 ? {
                                     background: 'var(--accent-soft)',
-                                    borderColor: 'var(--accent)',
+                                    boxShadow: 'inset 0 0 0 1px var(--accent-border)',
                                     color: 'var(--accent)',
                                   }
                                 : isPrimary
                                   ? {
-                                      background: 'var(--accent)',
-                                      borderColor: 'var(--accent)',
-                                      color: '#ffffff',
-                                      opacity: isDisabled ? 0.55 : 1,
-                                      boxShadow: isDisabled ? 'none' : '0 2px 6px rgba(37, 99, 235, 0.22)',
+                                      background: 'var(--ink-bg)',
+                                      color: 'var(--ink-fg)',
+                                      opacity: isDisabled ? 0.5 : 1,
                                     }
                                   : isGhost
                                     ? {
                                         background: 'transparent',
-                                        borderColor: 'var(--border)',
                                         color: 'var(--text-secondary)',
                                         opacity: isDisabled ? 0.5 : 1,
                                       }
                                     : {
                                         background: 'var(--bg-elevated)',
-                                        borderColor: 'var(--border-strong)',
+                                        boxShadow: 'var(--shadow-card)',
                                         color: 'var(--text-primary)',
                                         opacity: isDisabled ? 0.55 : 1,
                                       }
@@ -1115,15 +1870,15 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                             title={act.description || act.replyText || act.label}
                           >
                             {isSelected ? (
-                              <Check size={14} className="shrink-0" />
+                              <Check size={13.5} className="shrink-0" />
                             ) : isOpenWorker ? (
-                              <ArrowUpRight size={14} className="shrink-0" />
+                              <ArrowUpRight size={13.5} className="shrink-0" />
                             ) : act.kind === 'set_permission_and_reply' ? (
-                              <ShieldCheck size={14} className="shrink-0" />
+                              <ShieldCheck size={13.5} className="shrink-0" />
                             ) : act.kind === 'switch_terminal' ? (
-                              <TermIcon size={14} className="shrink-0" />
+                              <TermIcon size={13.5} className="shrink-0" />
                             ) : (
-                              <CornerDownRight size={13} className="shrink-0 opacity-75" />
+                              <CornerDownRight size={12.5} className="shrink-0 opacity-70" />
                             )}
                             <span>{act.label}</span>
                           </button>
@@ -1132,33 +1887,54 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                     </div>
                   )}
 
-                  {/* Minimal message footer: copy + MM/DD HH:mm + model & duration */}
-                  {!isLastStreaming && (
-                    <div
-                      className="pt-0.5 flex flex-wrap items-center gap-2.5 text-[11.5px]"
-                      style={{ color: 'var(--text-muted)' }}
-                    >
-                      {msg.content && (
-                        <button
-                          type="button"
-                          onClick={() => handleCopyMessage(msg)}
-                          className="inline-flex items-center gap-1 px-1.5 py-0.5 -ml-1.5 rounded-md hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
-                          style={{ color: copiedMsgId === msg.id ? '#059669' : 'var(--text-muted)' }}
-                          title="复制回答内容"
-                        >
-                          {copiedMsgId === msg.id ? <Check size={12.5} /> : <Copy size={12.5} />}
-                        </button>
-                      )}
-                      {msg.createdAt > 0 && <span>{formatTimestamp(msg.createdAt)}</span>}
-                      {(msg.model || msg.durationMs !== undefined) && (
-                        <span className="font-mono text-[11px]">
-                          {[msg.model, msg.durationMs !== undefined ? formatDuration(msg.durationMs) : '']
-                            .filter(Boolean)
-                            .join(' · ')}
-                        </span>
-                      )}
-                    </div>
-                  )}
+                  {/* Whisper-quiet Metadata Footer */}
+                  {!isLastStreaming && (() => {
+                    const speed = !isWorkerReport ? parseMessageSpeed(msg, cleanContent) : null;
+                    return (
+                      <div
+                        className="pt-0.5 flex flex-wrap items-center gap-2 text-[11.5px]"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        {msg.content && (
+                          <button
+                            type="button"
+                            onClick={() => handleCopyMessage(msg)}
+                            className="inline-flex items-center gap-1 p-1 -ml-1 rounded hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                            style={{ color: copiedMsgId === msg.id ? 'var(--status-ok)' : 'var(--text-muted)' }}
+                            title="复制回答内容"
+                          >
+                            {copiedMsgId === msg.id ? <Check size={12.5} /> : <Copy size={12.5} />}
+                          </button>
+                        )}
+                        {msg.createdAt > 0 && <span>{formatTimestamp(msg.createdAt)}</span>}
+                        {msg.model && (
+                          <>
+                            <span style={{ color: 'var(--text-faint)' }}>·</span>
+                            <span className="font-mono text-[11px]">{msg.model}</span>
+                          </>
+                        )}
+                        {msg.durationMs !== undefined && (
+                          <>
+                            <span style={{ color: 'var(--text-faint)' }}>·</span>
+                            <span className="font-mono text-[11px] tabular-nums">{formatDuration(msg.durationMs)}</span>
+                          </>
+                        )}
+                        {speed && (
+                          <>
+                            <span style={{ color: 'var(--text-faint)' }}>·</span>
+                            <span
+                              className="font-mono text-[11px] tabular-nums"
+                              title={`输出 ${speed.estimated ? '~' : ''}${speed.outputTokens.toLocaleString()} tokens · 耗时 ${formatDuration(msg.durationMs)} · 速度 ${speed.estimated ? '~' : ''}${speed.tps.toFixed(1)} tok/s${speed.inputTokens > 0 ? ` · 输入 ${speed.inputTokens.toLocaleString()}` : ''}${speed.cacheTokens > 0 ? ` · 缓存 ${speed.cacheTokens.toLocaleString()}` : ''}`}
+                            >
+                              {speed.estimated ? '~' : ''}
+                              {speed.tps >= 100 ? Math.round(speed.tps) : speed.tps.toFixed(1)} tok/s
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    );
+                  })()}
+                  </div>
                 </article>
               );
             })}

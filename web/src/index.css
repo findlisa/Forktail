@@ -1,64 +1,228 @@
 @import "tailwindcss";
 @import "@xterm/xterm/css/xterm.css";
 
-:root {
-  --bg-sidebar: #f5f6f8;
-  --bg-canvas: #ffffff;
-  --bg-surface: #f9fafb;
-  --bg-elevated: #ffffff;
-  --bg-hover: #edf0f5;
-  --bg-active: #e6eefc;
-  --border: #e5e7eb;
-  --border-strong: #d1d5db;
-  --text-primary: #1f2329;
-  --text-secondary: #4e5969;
-  --text-muted: #86909c;
-  --accent: #2563eb;
-  --accent-hover: #1d4ed8;
-  --accent-soft: #eff6ff;
-  --user-bubble: #f2f5fa;
-  --user-bubble-border: #e2e8f0;
-  --code-bg: #f4f6f9;
-  --inline-code-bg: #f1f5f9;
-  --inline-code-border: #e2e8f0;
-  --table-head-bg: #f9fafb;
-  --diff-add-bg: #ecfdf3;
-  --diff-add-text: #15623a;
-  --diff-del-bg: #fef2f2;
-  --diff-del-text: #b42318;
-  --diff-hunk-bg: #eef4ff;
-  --diff-hunk-text: #1d4ed8;
-  --shadow-modal: 0 20px 50px rgba(15, 23, 42, 0.14);
+@font-face {
+  font-family: "Inter Variable";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("@fontsource-variable/inter/files/inter-latin-wght-normal.woff2") format("woff2-variations"),
+       url("@fontsource-variable/inter/files/inter-latin-wght-normal.woff2") format("woff2");
 }
 
+@font-face {
+  font-family: "JetBrains Mono Variable";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2") format("woff2-variations"),
+       url("@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2") format("woff2");
+}
+
+/* ============================================================
+   Cove v0.5 Design System — Quiet Precision
+   Light: Porcelain & Ink  |  Dark: Obsidian Graphite
+   ============================================================ */
+:root {
+  --font-sans: "Inter Variable", "Noto Sans SC", "Source Han Sans SC", "PingFang SC", "HarmonyOS Sans SC", "MiSans", "DengXian", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono Variable", "Cascadia Code", "Cascadia Mono", "Fira Code", "Consolas", "Noto Sans SC", monospace;
+
+  /* Surfaces (Warm Alabaster Sidebar + Pure Porcelain Canvas) */
+  --bg-sidebar: #F5F5F3;
+  --bg-canvas: #FFFFFF;
+  --bg-surface: #F7F7F5;
+  --bg-surface-2: #F0F0ED;
+  --bg-elevated: #FFFFFF;
+  --bg-active-row: #FFFFFF;
+  --bg-hover: rgba(24, 24, 27, 0.042);
+  --bg-active: rgba(47, 92, 224, 0.085);
+  --bg-header-glass: rgba(255, 255, 255, 0.86);
+
+  /* Hairline Borders */
+  --border: rgba(24, 24, 27, 0.075);
+  --border-strong: rgba(24, 24, 27, 0.13);
+  --border-subtle: rgba(24, 24, 27, 0.048);
+
+  /* Ink Typography Hierarchy */
+  --text-primary: #18181B;
+  --text-secondary: #52525B;
+  --text-muted: #8A8A93;
+  --text-faint: #B0B0B8;
+
+  /* Monochrome Ink Primary Action */
+  --ink-bg: #18181B;
+  --ink-fg: #FFFFFF;
+  --ink-hover: #2C2C32;
+
+  /* Brand Accent Default: Cove Indigo */
+  --accent: #2F5CE0;
+  --accent-hover: #244BC4;
+  --accent-soft: rgba(47, 92, 224, 0.085);
+  --accent-border: rgba(47, 92, 224, 0.24);
+  --accent-ring: rgba(47, 92, 224, 0.14);
+
+  /* Harmonized Semantic Status */
+  --status-ok: #15803D;
+  --status-ok-dot: #16A34A;
+  --status-ok-bg: rgba(22, 163, 74, 0.09);
+  --status-warn: #A16207;
+  --status-warn-dot: #D97706;
+  --status-warn-bg: rgba(217, 119, 6, 0.10);
+  --status-err: #BE123C;
+  --status-err-dot: #E11D48;
+  --status-err-bg: rgba(225, 29, 72, 0.09);
+
+  /* Conversation & Code Surfaces */
+  --user-bubble: #F4F4F2;
+  --user-bubble-border: rgba(24, 24, 27, 0.055);
+  --code-bg: #F8F8F6;
+  --inline-code-bg: #F4F4F2;
+  --inline-code-border: rgba(24, 24, 27, 0.08);
+  --table-head-bg: #F7F7F5;
+
+  /* Restful Diff Palette */
+  --diff-add-bg: #ECFDF3;
+  --diff-add-gutter: #D8F5E3;
+  --diff-add-text: #14532D;
+  --diff-del-bg: #FEF2F2;
+  --diff-del-gutter: #FDE0E0;
+  --diff-del-text: #881337;
+  --diff-hunk-bg: #F4F6FA;
+  --diff-hunk-text: #475569;
+
+  /* Chips */
+  --chip-bg: #F0F0ED;
+  --chip-border: rgba(24, 24, 27, 0.11);
+
+  /* Optical Multi-Layer Elevation Shadows */
+  --shadow-row: 0 1px 2px rgba(24, 24, 27, 0.05), 0 0 0 1px rgba(24, 24, 27, 0.055);
+  --shadow-card: 0 1px 2px rgba(24, 24, 27, 0.035), 0 0 0 1px rgba(24, 24, 27, 0.07);
+  --shadow-composer: 0 2px 6px rgba(24, 24, 27, 0.03), 0 12px 32px -8px rgba(24, 24, 27, 0.08), 0 0 0 1px rgba(24, 24, 27, 0.085);
+  --shadow-popover: 0 4px 12px rgba(24, 24, 27, 0.06), 0 18px 42px -8px rgba(24, 24, 27, 0.14), 0 0 0 1px rgba(24, 24, 27, 0.08);
+  --shadow-modal: 0 12px 30px rgba(24, 24, 27, 0.10), 0 32px 72px -12px rgba(24, 24, 27, 0.22), 0 0 0 1px rgba(24, 24, 27, 0.09);
+  --backdrop: rgba(18, 18, 22, 0.32);
+}
+
+/* Light Accent Presets */
+html[data-accent="teal"] {
+  --accent: #0D7A71;
+  --accent-hover: #0A635B;
+  --accent-soft: rgba(13, 122, 113, 0.085);
+  --accent-border: rgba(13, 122, 113, 0.24);
+  --accent-ring: rgba(13, 122, 113, 0.14);
+  --bg-active: rgba(13, 122, 113, 0.085);
+}
+
+html[data-accent="clay"] {
+  --accent: #C05633;
+  --accent-hover: #A64627;
+  --accent-soft: rgba(192, 86, 51, 0.085);
+  --accent-border: rgba(192, 86, 51, 0.25);
+  --accent-ring: rgba(192, 86, 51, 0.15);
+  --bg-active: rgba(192, 86, 51, 0.085);
+}
+
+/* Dark Theme — Obsidian Graphite */
 html.dark {
-  --bg-sidebar: #141821;
-  --bg-canvas: #0e1118;
-  --bg-surface: #161b26;
-  --bg-elevated: #1c2230;
-  --bg-hover: #21293a;
-  --bg-active: #223252;
-  --border: #252d3e;
-  --border-strong: #37435c;
-  --text-primary: #edf2f9;
-  --text-secondary: #a5b1c7;
-  --text-muted: #71809b;
-  --accent: #60a5fa;
-  --accent-hover: #3b82f6;
-  --accent-soft: #1b2c4a;
-  --user-bubble: #1a2a47;
-  --user-bubble-border: #29416e;
-  --code-bg: #151b26;
-  --inline-code-bg: #1e2738;
-  --inline-code-border: #2e3b52;
-  --table-head-bg: #161c28;
-  --diff-add-bg: rgba(16, 185, 129, 0.14);
-  --diff-add-text: #6ee7b7;
-  --diff-del-bg: rgba(239, 68, 68, 0.14);
-  --diff-del-text: #fca5a5;
-  --diff-hunk-bg: rgba(96, 165, 250, 0.12);
-  --diff-hunk-text: #93c5fd;
-  --shadow-modal: 0 24px 60px rgba(0, 0, 0, 0.55);
+  --bg-sidebar: #111214;
+  --bg-canvas: #16171A;
+  --bg-surface: #1C1E22;
+  --bg-surface-2: #23262C;
+  --bg-elevated: #1E2025;
+  --bg-active-row: #202228;
+  --bg-hover: rgba(255, 255, 255, 0.05);
+  --bg-active: rgba(110, 149, 255, 0.13);
+  --bg-header-glass: rgba(22, 23, 26, 0.84);
+
+  --border: rgba(255, 255, 255, 0.07);
+  --border-strong: rgba(255, 255, 255, 0.125);
+  --border-subtle: rgba(255, 255, 255, 0.045);
+
+  --text-primary: #ECECEF;
+  --text-secondary: #A1A4AE;
+  --text-muted: #6E727F;
+  --text-faint: #4A4E59;
+
+  --ink-bg: #F2F2F5;
+  --ink-fg: #111214;
+  --ink-hover: #FFFFFF;
+
+  --accent: #6E95FF;
+  --accent-hover: #87A7FF;
+  --accent-soft: rgba(110, 149, 255, 0.13);
+  --accent-border: rgba(110, 149, 255, 0.28);
+  --accent-ring: rgba(110, 149, 255, 0.20);
+
+  --status-ok: #4ADE80;
+  --status-ok-dot: #34D399;
+  --status-ok-bg: rgba(52, 211, 153, 0.12);
+  --status-warn: #FBBF24;
+  --status-warn-dot: #F59E0B;
+  --status-warn-bg: rgba(245, 158, 11, 0.13);
+  --status-err: #FB7185;
+  --status-err-dot: #F43F5E;
+  --status-err-bg: rgba(244, 63, 94, 0.13);
+
+  --user-bubble: #202228;
+  --user-bubble-border: rgba(255, 255, 255, 0.06);
+  --code-bg: #121316;
+  --inline-code-bg: rgba(255, 255, 255, 0.065);
+  --inline-code-border: rgba(255, 255, 255, 0.09);
+  --table-head-bg: #1A1C20;
+
+  --diff-add-bg: rgba(34, 197, 94, 0.11);
+  --diff-add-gutter: rgba(34, 197, 94, 0.18);
+  --diff-add-text: #86EFAC;
+  --diff-del-bg: rgba(244, 63, 94, 0.12);
+  --diff-del-gutter: rgba(244, 63, 94, 0.20);
+  --diff-del-text: #FDA4AF;
+  --diff-hunk-bg: rgba(107, 147, 255, 0.09);
+  --diff-hunk-text: #93B4FF;
+
+  --chip-bg: rgba(255, 255, 255, 0.07);
+  --chip-border: rgba(255, 255, 255, 0.12);
+
+  --shadow-row: 0 1px 2px rgba(0, 0, 0, 0.28), 0 0 0 1px rgba(255, 255, 255, 0.075), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.25), 0 0 0 1px rgba(255, 255, 255, 0.07);
+  --shadow-composer: 0 8px 32px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(255, 255, 255, 0.095), inset 0 1px 0 rgba(255, 255, 255, 0.055);
+  --shadow-popover: 0 14px 40px rgba(0, 0, 0, 0.56), 0 0 0 1px rgba(255, 255, 255, 0.10), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --shadow-modal: 0 24px 68px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.11), inset 0 1px 0 rgba(255, 255, 255, 0.065);
+  --backdrop: rgba(0, 0, 0, 0.58);
+}
+
+html.dark[data-accent="teal"] {
+  --accent: #2DD4BF;
+  --accent-hover: #5EEAD4;
+  --accent-soft: rgba(45, 212, 191, 0.12);
+  --accent-border: rgba(45, 212, 191, 0.26);
+  --accent-ring: rgba(45, 212, 191, 0.18);
+  --bg-active: rgba(45, 212, 191, 0.12);
+}
+
+html.dark[data-accent="clay"] {
+  --accent: #E28562;
+  --accent-hover: #ED9A7A;
+  --accent-soft: rgba(226, 133, 98, 0.13);
+  --accent-border: rgba(226, 133, 98, 0.28);
+  --accent-ring: rgba(226, 133, 98, 0.20);
+  --bg-active: rgba(226, 133, 98, 0.13);
+}
+
+/* Font Presets */
+html[data-font="modern"] {
+  --font-sans: "Inter Variable", "Noto Sans SC", "Source Han Sans SC", "PingFang SC", "HarmonyOS Sans SC", "MiSans", "DengXian", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+}
+
+html[data-font="clean"] {
+  --font-sans: "Inter Variable", "DengXian", "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+}
+
+html[data-font="serif"] {
+  --font-sans: "Inter Variable", "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong", Georgia, serif;
+}
+
+html[data-font="system"] {
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
 }
 
 * {
@@ -74,22 +238,27 @@ body,
   overflow: hidden;
   background: var(--bg-canvas);
   color: var(--text-primary);
-  font-family: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+  font-family: var(--font-sans);
   font-size: 13.5px;
-  line-height: 1.5;
+  line-height: 1.58;
+  letter-spacing: -0.005em;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 code,
 pre,
 .font-mono {
-  font-family: "Cascadia Mono", "Cascadia Code", "Consolas", "Courier New", monospace;
+  font-family: var(--font-mono);
+  font-variant-ligatures: none;
 }
 
-/* Custom subtle scrollbars */
+/* Ultra-subtle precision scrollbars */
 ::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
+  width: 5px;
+  height: 5px;
 }
 
 ::-webkit-scrollbar-track {
@@ -97,12 +266,12 @@ pre,
 }
 
 ::-webkit-scrollbar-thumb {
-  background: var(--border-strong);
+  background: rgba(140, 140, 150, 0.26);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: var(--text-muted);
+  background: rgba(140, 140, 150, 0.48);
 }
 
 /* Xterm container polish */
@@ -115,20 +284,210 @@ pre,
   overflow-y: auto !important;
 }
 
+/* Keyframes & micro-interactions */
 @keyframes pulse-dot {
-  0%, 100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.4;
-  }
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.4; }
 }
 
 .animate-pulse-dot {
   animation: pulse-dot 1.4s ease-in-out infinite;
 }
 
+@keyframes cove-halo {
+  0% { transform: scale(1); opacity: 0.65; }
+  70% { transform: scale(2.35); opacity: 0; }
+  100% { transform: scale(2.35); opacity: 0; }
+}
+
+.cove-pulse-ring {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.cove-pulse-ring::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  background: currentColor;
+  animation: cove-halo 1.9s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
+@keyframes cove-shimmer {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+
+.cove-shimmer {
+  animation: cove-shimmer 1.8s ease-in-out infinite;
+}
+
+@keyframes cove-pop-in {
+  from { opacity: 0; transform: translateY(4px) scale(0.985); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.cove-pop {
+  animation: cove-pop-in 0.14s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* Placeholder consistency */
+input::placeholder,
+textarea::placeholder {
+  color: var(--text-muted);
+  opacity: 1;
+}
+
+/* Elevated list rows (Sidebar / Diff Tree / Settings Nav) */
+.cove-row {
+  transition: background 0.14s ease, box-shadow 0.14s ease, color 0.14s ease;
+}
+
+.cove-row:hover:not(.is-active) {
+  background: var(--bg-hover);
+}
+
+.cove-row.is-active {
+  background: var(--bg-active-row);
+  box-shadow: var(--shadow-row);
+}
+
+.cove-btn-ghost {
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.cove-btn-ghost:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+/* Tactile keyboard shortcut cap */
+.cove-kbd {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1;
+  padding: 3px 5px;
+  border-radius: 5px;
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  box-shadow: inset 0 -1px 0 var(--border-strong), 0 0 0 1px var(--border);
+}
+
+/* Quiet starter prompt chip */
+.cove-chip-starter {
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-card);
+  transition: transform 0.16s ease, box-shadow 0.16s ease, color 0.16s ease;
+}
+
+.cove-chip-starter:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 4px 12px rgba(24, 24, 27, 0.06), 0 0 0 1px var(--border-strong);
+  color: var(--text-primary);
+}
+
+html.dark .cove-chip-starter:hover {
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.35), 0 0 0 1px var(--border-strong);
+}
+
+/* Sidebar model icons: quiet monochrome -> brand color on row hover or active */
+.cove-model-swap .cove-ic-color {
+  display: none;
+}
+
+.cove-model-swap .cove-ic-mono {
+  display: inline-flex;
+  color: var(--text-muted);
+  opacity: 0.72;
+}
+
+.group:hover .cove-model-swap .cove-ic-color,
+.is-active .cove-model-swap .cove-ic-color {
+  display: inline-flex;
+}
+
+.group:hover .cove-model-swap .cove-ic-mono,
+.is-active .cove-model-swap .cove-ic-mono {
+  display: none;
+}
+
+/* Elevated Floating Composer Card */
+.cove-composer-card {
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-composer);
+  transition: box-shadow 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
 .cove-composer-card:focus-within {
-  border-color: var(--accent) !important;
-  box-shadow: 0 0 0 3px var(--accent-soft), 0 4px 16px rgba(15, 23, 42, 0.06) !important;
+  box-shadow: 0 0 0 3px var(--accent-ring), 0 12px 32px -8px rgba(0, 0, 0, 0.10), 0 0 0 1px var(--accent) !important;
+}
+
+/* Rich composer input with inline [图片 #N] chips */
+.cove-rich-input {
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.cove-rich-input:empty::before {
+  content: attr(data-placeholder);
+  color: var(--text-muted);
+  pointer-events: none;
+}
+
+.cove-img-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px 1px 6px;
+  margin: 0 2px;
+  border-radius: 9999px;
+  background: var(--chip-bg);
+  border: 1px solid var(--chip-border);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.5;
+  vertical-align: 1px;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.cove-img-chip svg {
+  width: 12.5px;
+  height: 12.5px;
+  opacity: 0.78;
+  flex-shrink: 0;
+}
+
+/* Draggable sidebar width handle */
+.cove-sidebar-resizer {
+  width: 5px;
+  margin-left: -2px;
+  margin-right: -3px;
+  cursor: col-resize;
+  position: relative;
+  z-index: 20;
+  flex-shrink: 0;
+}
+
+.cove-sidebar-resizer::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 1px;
+  background: var(--border);
+  transition: background 0.15s ease, width 0.15s ease, left 0.15s ease;
+}
+
+.cove-sidebar-resizer:hover::after,
+.cove-sidebar-resizer.is-dragging::after {
+  left: 1px;
+  width: 2.5px;
+  background: var(--accent);
 }

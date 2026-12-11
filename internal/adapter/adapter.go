@@ -1,22 +1,31 @@
 package adapter
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"cove/internal/config"
 )
 
-// AdapterStatus enriches AdapterConfig with runtime detection info.
+// AdapterStatus enriches AdapterConfig with runtime detection and discovered models.
 type AdapterStatus struct {
 	config.AdapterConfig
-	Available    bool   `json:"available"`
-	ResolvedPath string `json:"resolvedPath,omitempty"`
+	Available        bool        `json:"available"`
+	ResolvedPath     string      `json:"resolvedPath,omitempty"`
+	DiscoveredModels []ModelInfo `json:"discoveredModels,omitempty"`
+	DetectedDefault  string      `json:"detectedDefault,omitempty"`
+	ModelSources     []string    `json:"modelSources,omitempty"`
+	ModelErrors      []string    `json:"modelErrors,omitempty"`
+	ModelsFetchedAt  int64       `json:"modelsFetchedAt,omitempty"`
 }
 
 // CommandSpec describes an isolated child process invocation.
@@ -35,8 +44,10 @@ type ChatOptions struct {
 	CLISession         string
 	PermissionMode     string   // plan | default | acceptEdits | bypassPermissions
 	Effort             string   // low | medium | high
-	AppendSystemPrompt string   // Appended to Claude system prompt on every turn; prepended for non-Claude CLIs
-	DisallowedTools    []string // Claude CLI --disallowedTools list (e.g. Edit,Write,NotebookEdit)
+	AutoCompactTokens  int      // Optional context auto-compact threshold (e.g. 128000) for Claude/CodeBuddy
+	AppendSystemPrompt string   // Appended to Claude/CodeBuddy system prompt; prepended for non-Claude CLIs
+	Tools              []string // Built-in tool allowlist for Claude/CodeBuddy (--tools Bash,PowerShell,Read,Glob,Grep)
+	DisallowedTools    []string // Claude/CodeBuddy --disallowedTools list (e.g. Edit,Write,NotebookEdit)
 }
 
 // InteractiveOptions configures an interactive ConPTY session invocation.
@@ -100,13 +111,62 @@ func DetectAll(adapters map[string]config.AdapterConfig) []AdapterStatus {
 			ad.Env = map[string]string{}
 		}
 		resolved, ok := ResolveCommand(ad)
-		result = append(result, AdapterStatus{
+		st := AdapterStatus{
 			AdapterConfig: ad,
 			Available:     ok,
 			ResolvedPath:  resolved,
-		})
+		}
+		if cat, cached := CachedModels(ad); cached {
+			applyModelCatalog(&st, cat)
+		}
+		result = append(result, st)
 	}
 	return result
+}
+
+// DetectAllWithModels probes all adapters and discovers their live model catalogs in parallel.
+func DetectAllWithModels(ctx context.Context, adapters map[string]config.AdapterConfig, refresh bool) []AdapterStatus {
+	statuses := DetectAll(adapters)
+	var wg sync.WaitGroup
+	for i := range statuses {
+		kind := effectiveKind(statuses[i].AdapterConfig)
+		if kind == "shell" {
+			continue
+		}
+		// Skip shelling out to uninstalled CLI-only adapters.
+		if !statuses[i].Available && kind != "claude" && kind != "claude-deepseek" && kind != "codex" && kind != "gemini" {
+			continue
+		}
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			cat := DiscoverModels(ctx, statuses[idx].AdapterConfig, refresh)
+			applyModelCatalog(&statuses[idx], cat)
+		}(i)
+	}
+	wg.Wait()
+	return statuses
+}
+
+// WarmupModels populates the in-memory model catalog cache asynchronously.
+func WarmupModels(adapters map[string]config.AdapterConfig) {
+	copied := make(map[string]config.AdapterConfig, len(adapters))
+	for k, v := range adapters {
+		copied[k] = v
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+		_ = DetectAllWithModels(ctx, copied, false)
+	}()
+}
+
+func applyModelCatalog(st *AdapterStatus, cat ModelCatalog) {
+	st.DiscoveredModels = cat.Models
+	st.DetectedDefault = cat.DefaultModel
+	st.ModelSources = cat.Sources
+	st.ModelErrors = cat.Errors
+	st.ModelsFetchedAt = cat.FetchedAt
 }
 
 // ResolveCommand finds the executable path for an adapter.
@@ -124,6 +184,15 @@ func ResolveCommand(ad config.AdapterConfig) (string, bool) {
 				candidates = append(candidates, "pwsh.exe")
 			}
 			candidates = append(candidates, "powershell.exe")
+		}
+	} else if kind == "opencode" {
+		for _, alt := range []string{"opencode", "opencode2"} {
+			if !strings.EqualFold(cmd, alt) {
+				candidates = append(candidates, alt)
+			}
+		}
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			candidates = append(candidates, filepath.Join(home, ".opencode", "bin", "opencode.exe"))
 		}
 	}
 
@@ -170,7 +239,10 @@ func effectiveKind(ad config.AdapterConfig) string {
 		return k
 	}
 	switch strings.ToLower(ad.ID) {
-	case "trae", "claude", "claude-deepseek", "codex", "gemini", "shell":
+	case "trae", "claude", "claude-deepseek", "codex", "gemini", "codebuddy", "opencode", "opencode2", "shell":
+		if strings.ToLower(ad.ID) == "opencode2" {
+			return "opencode"
+		}
 		return strings.ToLower(ad.ID)
 	}
 	base := strings.ToLower(filepath.Base(ad.Command))
@@ -188,6 +260,10 @@ func effectiveKind(ad config.AdapterConfig) string {
 		return "codex"
 	case "gemini":
 		return "gemini"
+	case "codebuddy", "cbc":
+		return "codebuddy"
+	case "opencode", "opencode2":
+		return "opencode"
 	case "pwsh", "powershell":
 		return "shell"
 	default:
@@ -263,7 +339,7 @@ func BuildInteractiveSpec(ad config.AdapterConfig, cwd, model string) (CommandSp
 // BuildInteractiveSpecWithOptions builds the command spec for ConPTY interactive mode
 // with permission mode and effort propagation.
 func BuildInteractiveSpecWithOptions(ad config.AdapterConfig, cwd string, opts InteractiveOptions) (CommandSpec, error) {
-	exe, ok := ResolveCommand(ad)
+	inv, ok := ResolveInvocation(ad)
 	if !ok {
 		return CommandSpec{}, fmt.Errorf("executable %q for adapter %q was not found in PATH", ad.Command, ad.Name)
 	}
@@ -285,7 +361,7 @@ func BuildInteractiveSpecWithOptions(ad config.AdapterConfig, cwd string, opts I
 		if model != "" && !containsArg(args, "--model") {
 			args = append(args, "--model", model)
 		}
-	case "claude":
+	case "claude", "codebuddy":
 		if model != "" && !containsArg(args, "--model") {
 			args = append(args, "--model", model)
 		}
@@ -302,6 +378,11 @@ func BuildInteractiveSpecWithOptions(ad config.AdapterConfig, cwd string, opts I
 		if model != "" {
 			extraEnv["ANTHROPIC_MODEL"] = model
 			extraEnv["ANTHROPIC_SMALL_FAST_MODEL"] = model
+			// ~/.claude/settings.json "env" overrides process env, so the flag is the only
+			// reliable way to make the selected model actually take effect.
+			if !containsArg(args, "--model") {
+				args = append(args, "--model", model)
+			}
 		}
 		if opts.PermissionMode != "" && !containsArg(args, "--permission-mode") {
 			args = append(args, "--permission-mode", perm)
@@ -326,6 +407,10 @@ func BuildInteractiveSpecWithOptions(ad config.AdapterConfig, cwd string, opts I
 		if perm == "bypassPermissions" && !containsArg(args, "--yolo") {
 			args = append(args, "--yolo")
 		}
+	case "opencode":
+		if model != "" && !containsArg(args, "--model") && !containsArg(args, "-m") {
+			args = append(args, "--model", model)
+		}
 	case "shell":
 		if len(args) == 0 {
 			args = []string{"-NoLogo"}
@@ -333,8 +418,8 @@ func BuildInteractiveSpecWithOptions(ad config.AdapterConfig, cwd string, opts I
 	}
 
 	return CommandSpec{
-		Executable: exe,
-		Args:       args,
+		Executable: inv.Executable,
+		Args:       sanitizeBatchArgs(inv.Executable, append(slices.Clone(inv.PrefixArgs), args...)),
 		Env:        BuildEnv(os.Environ(), ad.Env, extraEnv),
 		Cwd:        cwd,
 		Kind:       kind,
@@ -355,7 +440,7 @@ func BuildChatSpec(ad config.AdapterConfig, cwd, prompt, model, cliSession strin
 // BuildChatSpecWithOptions builds the command spec for one structured Chat turn with full
 // permission mode, effort, system prompt, and tool-guardrail propagation.
 func BuildChatSpecWithOptions(ad config.AdapterConfig, cwd string, opts ChatOptions) (CommandSpec, error) {
-	exe, ok := ResolveCommand(ad)
+	inv, ok := ResolveInvocation(ad)
 	if !ok {
 		return CommandSpec{}, fmt.Errorf("executable %q for adapter %q was not found in PATH", ad.Command, ad.Name)
 	}
@@ -366,24 +451,31 @@ func BuildChatSpecWithOptions(ad config.AdapterConfig, cwd string, opts ChatOpti
 	perm := NormalizePermissionMode(opts.PermissionMode)
 	effort := NormalizeEffort(opts.Effort)
 	sysPrompt := strings.TrimSpace(opts.AppendSystemPrompt)
+	allowedTools := cleanToolList(opts.Tools)
 	disallowed := cleanToolList(opts.DisallowedTools)
 	extraEnv := map[string]string{}
 	var args []string
 
 	// For non-Claude CLIs (except raw shell), prepend system prompt cleanly to the prompt.
 	effectivePrompt := prompt
-	if sysPrompt != "" && kind != "claude" && kind != "claude-deepseek" && kind != "shell" {
+	if sysPrompt != "" && !IsClaudeFamily(kind) && kind != "shell" {
 		effectivePrompt = "[System Instructions]\n" + sysPrompt + "\n\n[User Request]\n" + prompt
 	}
 
 	switch kind {
-	case "claude":
-		args = append(args, "-p", prompt, "--output-format", "stream-json", "--verbose")
+	case "claude", "claude-deepseek", "codebuddy":
+		args = append(args, "-p", prompt, "--output-format", "stream-json", "--verbose", "--include-partial-messages")
 		if cliSession != "" {
 			args = append(args, "--resume", cliSession)
 		}
 		if model != "" {
+			// Always pass --model: ~/.claude/settings.json "env" overrides process env, so
+			// ANTHROPIC_MODEL alone is silently ignored when the user has settings configured.
 			args = append(args, "--model", model)
+			if kind == "claude-deepseek" {
+				extraEnv["ANTHROPIC_MODEL"] = model
+				extraEnv["ANTHROPIC_SMALL_FAST_MODEL"] = model
+			}
 		}
 		args = append(args, "--permission-mode", perm)
 		if perm == "bypassPermissions" {
@@ -392,32 +484,8 @@ func BuildChatSpecWithOptions(ad config.AdapterConfig, cwd string, opts ChatOpti
 		if sysPrompt != "" {
 			args = append(args, "--append-system-prompt", sysPrompt)
 		}
-		if len(disallowed) > 0 {
-			args = append(args, "--disallowedTools", strings.Join(disallowed, ","))
-		}
-		if supportsClaudeEffort(kind, model) {
-			args = append(args, "--effort", effort)
-		}
-		args = append(args, filterExtraArgs(ad.DefaultArgs, []string{
-			"-p", "--output-format", "--verbose", "--resume", "--model",
-			"--permission-mode", "--dangerously-skip-permissions",
-			"--append-system-prompt", "--disallowedTools", "--disallowed-tools", "--effort",
-		})...)
-	case "claude-deepseek":
-		args = append(args, "-p", prompt, "--output-format", "stream-json", "--verbose")
-		if cliSession != "" {
-			args = append(args, "--resume", cliSession)
-		}
-		if model != "" {
-			extraEnv["ANTHROPIC_MODEL"] = model
-			extraEnv["ANTHROPIC_SMALL_FAST_MODEL"] = model
-		}
-		args = append(args, "--permission-mode", perm)
-		if perm == "bypassPermissions" {
-			args = append(args, "--dangerously-skip-permissions")
-		}
-		if sysPrompt != "" {
-			args = append(args, "--append-system-prompt", sysPrompt)
+		if len(allowedTools) > 0 {
+			args = append(args, "--tools", strings.Join(allowedTools, ","))
 		}
 		if len(disallowed) > 0 {
 			args = append(args, "--disallowedTools", strings.Join(disallowed, ","))
@@ -425,10 +493,20 @@ func BuildChatSpecWithOptions(ad config.AdapterConfig, cwd string, opts ChatOpti
 		if supportsClaudeEffort(kind, model) {
 			args = append(args, "--effort", effort)
 		}
+		if opts.AutoCompactTokens > 0 {
+			clamped := opts.AutoCompactTokens
+			if clamped < 100_000 {
+				clamped = 100_000
+			}
+			if clamped > 1_000_000 {
+				clamped = 1_000_000
+			}
+			args = append(args, "--autocompact", strconv.Itoa(clamped))
+		}
 		args = append(args, filterExtraArgs(ad.DefaultArgs, []string{
-			"-p", "--output-format", "--verbose", "--resume",
-			"--permission-mode", "--dangerously-skip-permissions",
-			"--append-system-prompt", "--disallowedTools", "--disallowed-tools", "--effort",
+			"-p", "--output-format", "--verbose", "--include-partial-messages", "--resume", "--model",
+			"--permission-mode", "--dangerously-skip-permissions", "--autocompact",
+			"--append-system-prompt", "--tools", "--disallowedTools", "--disallowed-tools", "--effort",
 		})...)
 	case "trae":
 		args = append(args, "run", effectivePrompt)
@@ -461,6 +539,21 @@ func BuildChatSpecWithOptions(ad config.AdapterConfig, cwd string, opts ChatOpti
 			args = append(args, "--yolo")
 		}
 		args = append(args, filterExtraArgs(ad.DefaultArgs, []string{"-p", "--output-format", "--model", "--yolo"})...)
+	case "opencode":
+		args = append(args, "run", "--format", "json")
+		if cliSession != "" {
+			args = append(args, "--session", cliSession)
+		}
+		if model != "" {
+			args = append(args, "--model", model)
+		}
+		if perm == "plan" {
+			args = append(args, "--agent", "plan")
+		}
+		args = append(args, filterExtraArgs(ad.DefaultArgs, []string{
+			"run", "--format", "--session", "-s", "--model", "-m", "--agent",
+		})...)
+		args = append(args, effectivePrompt)
 	case "shell":
 		args = append(args, "-NoLogo", "-NoProfile", "-Command", prompt)
 	default:
@@ -472,12 +565,22 @@ func BuildChatSpecWithOptions(ad config.AdapterConfig, cwd string, opts ChatOpti
 	}
 
 	return CommandSpec{
-		Executable: exe,
-		Args:       args,
+		Executable: inv.Executable,
+		Args:       sanitizeBatchArgs(inv.Executable, append(slices.Clone(inv.PrefixArgs), args...)),
 		Env:        BuildEnv(os.Environ(), ad.Env, extraEnv),
 		Cwd:        cwd,
 		Kind:       kind,
 	}, nil
+}
+
+// IsClaudeFamily reports whether a kind speaks the Claude Code CLI protocol
+// (-p/stream-json/--append-system-prompt/--disallowedTools/--resume).
+func IsClaudeFamily(kind string) bool {
+	switch kind {
+	case "claude", "claude-deepseek", "codebuddy":
+		return true
+	}
+	return false
 }
 
 func cleanToolList(in []string) []string {
@@ -499,6 +602,9 @@ func cleanToolList(in []string) []string {
 }
 
 func supportsClaudeEffort(kind, model string) bool {
+	if kind == "codebuddy" {
+		return true
+	}
 	lower := strings.ToLower(strings.TrimSpace(model))
 	if kind == "claude-deepseek" {
 		// DeepSeek's Anthropic compatibility endpoint does not use Anthropic effort tiers;
@@ -541,9 +647,10 @@ func containsArg(args []string, flag string) bool {
 func filterExtraArgs(args []string, skipFlags []string) []string {
 	out := make([]string, 0, len(args))
 	valueFlags := map[string]bool{
-		"-p": true, "--output-format": true, "--resume": true, "--model": true,
-		"--permission-mode": true, "--effort": true, "--sandbox": true,
-		"--append-system-prompt": true, "--disallowedTools": true, "--disallowed-tools": true,
+		"-p": true, "--output-format": true, "--resume": true, "--model": true, "-m": true,
+		"--permission-mode": true, "--effort": true, "--autocompact": true, "--sandbox": true,
+		"--format": true, "--session": true, "-s": true, "--agent": true,
+		"--append-system-prompt": true, "--tools": true, "--disallowedTools": true, "--disallowed-tools": true,
 	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]

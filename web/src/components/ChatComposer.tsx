@@ -2,13 +2,13 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowUp,
   AtSign,
-  Bot,
+  BookOpen,
   Camera,
   Check,
-  ChevronDown,
   FileCode2,
   FileText,
   Loader2,
+  Minimize2,
   Paperclip,
   Plus,
   Shield,
@@ -17,7 +17,7 @@ import {
   Square,
   X,
 } from 'lucide-react';
-import { api } from '../api';
+import { api, getAdapterDisplayDefault, getAdapterModelInfos } from '../api';
 import type {
   AdapterStatus,
   AttachmentItem,
@@ -28,6 +28,18 @@ import type {
   Session,
   WorkspaceFileEntry,
 } from '../types';
+import {
+  detectMentionAtCursor,
+  filterMentionFiles,
+  renderHighlightedMatch,
+  type MentionCategory,
+  type MentionToken,
+} from './mentionUtils';
+import {
+  CONTEXT_WINDOW_OPTIONS,
+  DEFAULT_CONTEXT_WINDOW,
+  ModelPickerPopover,
+} from './ModelPickerPopover';
 
 interface ChatComposerProps {
   session: Session;
@@ -35,6 +47,7 @@ interface ChatComposerProps {
   repoId: string | null;
   adapters: AdapterStatus[];
   activeAdapter?: AdapterStatus;
+  leadDisplayName?: string;
   messages: ChatMessage[];
   prompt: string;
   onPromptChange: (val: string) => void;
@@ -47,14 +60,18 @@ interface ChatComposerProps {
   onEffortChange: (effort: EffortLevel) => void;
   onModelChange: (model: string) => void;
   onAdapterChange: (adapterId: string) => void;
+  onRefreshModels?: () => Promise<unknown>;
   onContextWindowChange: (contextWindow: number) => void;
+  onCompactContext?: () => void;
+  compacting?: boolean;
+  onOpenLeadMemory?: () => void;
   onOpenFile?: (relPath: string) => void;
   onNotify: (msg: string) => void;
   sending: boolean;
   isRunning: boolean;
   onSend: () => void;
   onStop: () => void;
-  textareaRef: React.RefObject<HTMLTextAreaElement | null>;
+  textareaRef: React.RefObject<HTMLDivElement | null>;
 }
 
 const PERMISSION_OPTIONS: {
@@ -69,54 +86,43 @@ const PERMISSION_OPTIONS: {
     label: '只读规划',
     tag: 'Plan',
     desc: '仅读取分析代码，不修改文件也不执行命令',
-    color: '#2563eb',
+    color: 'var(--accent)',
   },
   {
     value: 'default',
     label: '默认询问',
     tag: 'Default',
     desc: '遵循 CLI 默认策略，敏感操作需确认',
-    color: '#64748b',
+    color: 'var(--text-secondary)',
   },
   {
     value: 'acceptEdits',
     label: '允许改文件',
     tag: 'AcceptEdits',
     desc: '自动放行文件编辑，拦截危险命令',
-    color: '#059669',
+    color: 'var(--status-ok)',
   },
   {
     value: 'bypassPermissions',
     label: '全部放行含 Bash',
     tag: 'Bypass',
     desc: '允许编辑文件与直接执行 Bash / 终端命令',
-    color: '#d97706',
+    color: 'var(--status-warn)',
   },
 ];
 
-const EFFORT_OPTIONS: { value: EffortLevel; label: string }[] = [
-  { value: 'low', label: 'Low' },
-  { value: 'medium', label: 'Medium' },
-  { value: 'high', label: 'High' },
-];
-
-const CONTEXT_WINDOW_PRESETS: { value: number; label: string }[] = [
-  { value: 0, label: '自动' },
-  { value: 32_000, label: '32K' },
-  { value: 64_000, label: '64K' },
-  { value: 128_000, label: '128K' },
-  { value: 200_000, label: '200K' },
-  { value: 1_000_000, label: '1M' },
-];
+const CONTEXT_WINDOW_PRESETS = CONTEXT_WINDOW_OPTIONS;
 
 export function defaultContextWindowForModel(model: string, adapterKind?: string): number {
   const m = (model || '').toLowerCase();
-  if (m.includes('gemini') || adapterKind === 'gemini') return 1_000_000;
+  if (m.includes('[1m]') || m.includes('gemini') || adapterKind === 'gemini') return 1_000_000;
   if (m.includes('claude') || adapterKind === 'claude') return 200_000;
   if (m.includes('deepseek-reasoner')) return 64_000;
   if (m.includes('deepseek') || adapterKind === 'claude-deepseek') return 128_000;
+  if (adapterKind === 'codebuddy') return 200_000;
+  if (adapterKind === 'opencode') return 200_000;
   if (adapterKind === 'trae') return 128_000;
-  if (m.includes('gpt-5') || m.includes('codex') || adapterKind === 'codex') return 200_000;
+  if (m.includes('gpt-5') || m.includes('gpt-6') || m.includes('codex') || adapterKind === 'codex') return 200_000;
   return 128_000;
 }
 
@@ -126,21 +132,153 @@ function formatTokens(n: number): string {
   return String(n);
 }
 
-interface MentionToken {
-  start: number;
-  end: number;
-  query: string;
+const ATT_TOKEN_RE = /\[(图片|文件)\s*#(\d+)\]/g;
+
+const IMG_ICON_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>';
+const FILE_ICON_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>';
+
+function createAttChipElement(kind: string, num: number): HTMLSpanElement {
+  const token = `[${kind} #${num}]`;
+  const span = document.createElement('span');
+  span.contentEditable = 'false';
+  span.dataset.attToken = token;
+  span.className = 'cove-img-chip';
+  span.innerHTML = `${kind === '图片' ? IMG_ICON_SVG : FILE_ICON_SVG}<span>${kind} #${num}</span>`;
+  return span;
 }
 
-function detectMentionAtCursor(text: string, cursorPos: number): MentionToken | null {
-  if (cursorPos < 0 || cursorPos > text.length) return null;
-  const before = text.slice(0, cursorPos);
-  const atIdx = before.lastIndexOf('@');
-  if (atIdx < 0) return null;
-  if (atIdx > 0 && !/\s/.test(before[atIdx - 1])) return null;
-  const query = before.slice(atIdx + 1);
-  if (/\s/.test(query)) return null;
-  return { start: atIdx, end: cursorPos, query };
+function renderPromptIntoEditor(root: HTMLElement, text: string) {
+  root.innerHTML = '';
+  if (!text) return;
+  const lines = text.split('\n');
+  lines.forEach((line, lineIdx) => {
+    if (lineIdx > 0) {
+      root.appendChild(document.createElement('br'));
+    }
+    ATT_TOKEN_RE.lastIndex = 0;
+    let last = 0;
+    let m: RegExpExecArray | null;
+    while ((m = ATT_TOKEN_RE.exec(line)) !== null) {
+      if (m.index > last) {
+        root.appendChild(document.createTextNode(line.slice(last, m.index)));
+      }
+      root.appendChild(createAttChipElement(m[1], Number.parseInt(m[2], 10)));
+      last = m.index + m[0].length;
+    }
+    if (last < line.length) {
+      root.appendChild(document.createTextNode(line.slice(last)));
+    }
+  });
+}
+
+function serializeEditor(root: HTMLElement): string {
+  let out = '';
+  const walk = (node: Node) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      out += (node.textContent || '').replace(/\u00A0/g, ' ');
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const el = node as HTMLElement;
+    if (el.dataset.attToken) {
+      out += el.dataset.attToken;
+      return;
+    }
+    if (el.tagName === 'BR') {
+      out += '\n';
+      return;
+    }
+    const isBlock = el.tagName === 'DIV' || el.tagName === 'P';
+    if (isBlock && out.length > 0 && !out.endsWith('\n')) {
+      out += '\n';
+    }
+    el.childNodes.forEach(walk);
+  };
+  root.childNodes.forEach(walk);
+  // Browsers often keep a lone trailing <br> in empty contentEditable elements.
+  if (out === '\n' && !root.querySelector('[data-att-token]') && (root.textContent || '') === '') {
+    return '';
+  }
+  return out;
+}
+
+function getEditorCaretOffset(root: HTMLElement): number {
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0 || !root.contains(sel.focusNode)) {
+    return serializeEditor(root).length;
+  }
+  const range = sel.getRangeAt(0);
+  const pre = document.createRange();
+  pre.selectNodeContents(root);
+  pre.setEnd(range.endContainer, range.endOffset);
+  const frag = pre.cloneContents();
+  const tmp = document.createElement('div');
+  tmp.appendChild(frag);
+  return serializeEditor(tmp).length;
+}
+
+function setEditorCaretOffset(root: HTMLElement, targetOffset: number) {
+  const sel = window.getSelection();
+  if (!sel) return;
+  let remaining = Math.max(0, targetOffset);
+
+  const place = (parent: Node): boolean => {
+    const children = Array.from(parent.childNodes);
+    for (let i = 0; i < children.length; i++) {
+      const node = children[i];
+      if (node.nodeType === Node.TEXT_NODE) {
+        const len = (node.textContent || '').length;
+        if (remaining <= len) {
+          const r = document.createRange();
+          r.setStart(node, remaining);
+          r.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(r);
+          return true;
+        }
+        remaining -= len;
+      } else if (node.nodeType === Node.ELEMENT_NODE) {
+        const el = node as HTMLElement;
+        if (el.dataset.attToken) {
+          const len = el.dataset.attToken.length;
+          if (remaining <= len) {
+            const r = document.createRange();
+            if (remaining === 0) r.setStartBefore(el);
+            else r.setStartAfter(el);
+            r.collapse(true);
+            sel.removeAllRanges();
+            sel.addRange(r);
+            return true;
+          }
+          remaining -= len;
+        } else if (el.tagName === 'BR') {
+          if (remaining <= 1) {
+            const r = document.createRange();
+            if (remaining === 0) r.setStartBefore(el);
+            else r.setStartAfter(el);
+            r.collapse(true);
+            sel.removeAllRanges();
+            sel.addRange(r);
+            return true;
+          }
+          remaining -= 1;
+        } else if (place(el)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  if (!place(root)) {
+    const r = document.createRange();
+    r.selectNodeContents(root);
+    r.collapse(false);
+    sel.removeAllRanges();
+    sel.addRange(r);
+  }
 }
 
 export const ChatComposer: React.FC<ChatComposerProps> = ({
@@ -149,6 +287,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   repoId,
   adapters,
   activeAdapter,
+  leadDisplayName = 'Lead',
   messages,
   prompt,
   onPromptChange,
@@ -161,7 +300,11 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   onEffortChange,
   onModelChange,
   onAdapterChange,
+  onRefreshModels,
   onContextWindowChange,
+  onCompactContext,
+  compacting = false,
+  onOpenLeadMemory,
   onOpenFile,
   onNotify,
   sending,
@@ -174,8 +317,6 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   const [permOpen, setPermOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
   const [contextOpen, setContextOpen] = useState(false);
-  const [addingCustom, setAddingCustom] = useState(false);
-  const [customModel, setCustomModel] = useState('');
   const [dragOver, setDragOver] = useState(false);
   const [capturing, setCapturing] = useState(false);
 
@@ -183,32 +324,136 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   const [mention, setMention] = useState<MentionToken | null>(null);
   const [mentionFiles, setMentionFiles] = useState<WorkspaceFileEntry[]>([]);
   const [mentionLoading, setMentionLoading] = useState(false);
+  const [mentionCategory, setMentionCategory] = useState<MentionCategory>('all');
   const [mentionIdx, setMentionIdx] = useState(0);
+
+  const filteredMentionFiles = useMemo(
+    () => filterMentionFiles(mentionFiles, mentionCategory),
+    [mentionFiles, mentionCategory],
+  );
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const plusRef = useRef<HTMLDivElement>(null);
   const permRef = useRef<HTMLDivElement>(null);
-  const modelRef = useRef<HTMLDivElement>(null);
   const contextRef = useRef<HTMLDivElement>(null);
-  const customInputRef = useRef<HTMLInputElement>(null);
+  const isComposingRef = useRef(false);
+  const lastDomPromptRef = useRef<string>('');
+  const prevSessionIdRef = useRef<string>(session.id);
+  const prevMediaIdsRef = useRef<string[]>([]);
 
   const permMode: PermissionMode = session.permissionMode || 'bypassPermissions';
   const effort: EffortLevel = session.effort || 'medium';
-  const effortLabel = effort === 'low' ? 'Low' : effort === 'high' ? 'High' : 'Medium';
   const isLead = session.role === 'lead';
 
-  // Auto-grow textarea height smoothly
+  const fileRefAttachments = useMemo(
+    () => attachments.filter((a) => a.type === 'file_ref'),
+    [attachments],
+  );
+  const mediaAttachments = useMemo(
+    () => attachments.filter((a) => a.type !== 'file_ref'),
+    [attachments],
+  );
+
+  // Sync external prompt changes (e.g. cleared after send, @mention select, chip insert) into contentEditable
   useEffect(() => {
     const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    const next = Math.min(Math.max(el.scrollHeight, 44), 184);
-    el.style.height = `${next}px`;
+    if (!el || isComposingRef.current) return;
+    if (prompt === lastDomPromptRef.current) return;
+    renderPromptIntoEditor(el, prompt);
+    lastDomPromptRef.current = prompt;
   }, [prompt, textareaRef]);
+
+  const applyPromptWithCaret = useCallback(
+    (nextText: string, nextCursor: number) => {
+      const el = textareaRef.current;
+      lastDomPromptRef.current = nextText;
+      onPromptChange(nextText);
+      if (el) {
+        renderPromptIntoEditor(el, nextText);
+        el.focus();
+        setEditorCaretOffset(el, nextCursor);
+      }
+    },
+    [onPromptChange, textareaRef],
+  );
+
+  const insertAttachmentToken = useCallback(
+    (kind: '图片' | '文件', num: number) => {
+      const el = textareaRef.current;
+      const curText = el ? serializeEditor(el) : prompt;
+      const cursor = el && document.activeElement === el ? getEditorCaretOffset(el) : curText.length;
+      const before = curText.slice(0, cursor);
+      const after = curText.slice(cursor);
+      const token = `[${kind} #${num}]`;
+      const leadSpace = before.length > 0 && !/[\s\n]$/.test(before) ? ' ' : '';
+      const trailSpace = after.length === 0 || !/^[\s\n]/.test(after) ? ' ' : '';
+      const inserted = `${leadSpace}${token}${trailSpace}`;
+      const nextText = before + inserted + after;
+      const nextCursor = before.length + inserted.length;
+      applyPromptWithCaret(nextText, nextCursor);
+    },
+    [applyPromptWithCaret, prompt, textareaRef],
+  );
+
+  // Auto-insert inline [图片 #N] chip when new image/file attachments are added in the current session
+  useEffect(() => {
+    const curIds = mediaAttachments.map((a) => a.id);
+    if (prevSessionIdRef.current !== session.id) {
+      prevSessionIdRef.current = session.id;
+      prevMediaIdsRef.current = curIds;
+      return;
+    }
+    const prevSet = new Set(prevMediaIdsRef.current);
+    const addedTokens: string[] = [];
+    mediaAttachments.forEach((att, idx) => {
+      if (!prevSet.has(att.id)) {
+        const kind = (att.mimeType || '').startsWith('image/') ? '图片' : '文件';
+        const tok = `[${kind} #${idx + 1}]`;
+        if (!prompt.includes(tok)) {
+          addedTokens.push(tok);
+        }
+      }
+    });
+    prevMediaIdsRef.current = curIds;
+
+    if (addedTokens.length > 0) {
+      const el = textareaRef.current;
+      const curText = el ? serializeEditor(el) : prompt;
+      const cursor = el && document.activeElement === el ? getEditorCaretOffset(el) : curText.length;
+      const before = curText.slice(0, cursor);
+      const after = curText.slice(cursor);
+      const leadSpace = before.length > 0 && !/[\s\n]$/.test(before) ? ' ' : '';
+      const joined = addedTokens.join(' ');
+      const trailSpace = after.length === 0 || !/^[\s\n]/.test(after) ? ' ' : '';
+      const inserted = `${leadSpace}${joined}${trailSpace}`;
+      applyPromptWithCaret(before + inserted + after, before.length + inserted.length);
+    }
+  }, [mediaAttachments, session.id, prompt, applyPromptWithCaret, textareaRef]);
+
+  const handleRemoveMediaAttachment = (attId: string, removedNum: number) => {
+    const el = textareaRef.current;
+    const curText = el ? serializeEditor(el) : prompt;
+    // Remove tokens referencing removedNum and shift higher #N down by 1 so chips stay aligned
+    let next = curText.replace(new RegExp(`\\s?\\[(图片|文件)\\s*#${removedNum}\\]`, 'g'), '');
+    next = next.replace(ATT_TOKEN_RE, (_m, kind: string, rawNum: string) => {
+      const n = Number.parseInt(rawNum, 10);
+      if (n > removedNum) return `[${kind} #${n - 1}]`;
+      return `[${kind} #${n}]`;
+    });
+    next = next.replace(/ {2,}/g, ' ');
+    if (next !== curText) {
+      lastDomPromptRef.current = next;
+      onPromptChange(next);
+      if (el) {
+        renderPromptIntoEditor(el, next);
+      }
+    }
+    onRemoveAttachment(attId);
+  };
 
   // Close popovers on outside click
   useEffect(() => {
-    if (!plusOpen && !permOpen && !modelOpen && !contextOpen) return;
+    if (!plusOpen && !permOpen && !contextOpen) return;
     const onMouseDown = (e: MouseEvent) => {
       const target = e.target as Node;
       if (plusOpen && plusRef.current && !plusRef.current.contains(target)) {
@@ -217,23 +462,13 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
       if (permOpen && permRef.current && !permRef.current.contains(target)) {
         setPermOpen(false);
       }
-      if (modelOpen && modelRef.current && !modelRef.current.contains(target)) {
-        setModelOpen(false);
-        setAddingCustom(false);
-      }
       if (contextOpen && contextRef.current && !contextRef.current.contains(target)) {
         setContextOpen(false);
       }
     };
     document.addEventListener('mousedown', onMouseDown);
     return () => document.removeEventListener('mousedown', onMouseDown);
-  }, [plusOpen, permOpen, modelOpen, contextOpen]);
-
-  useEffect(() => {
-    if (addingCustom) {
-      setTimeout(() => customInputRef.current?.focus(), 20);
-    }
-  }, [addingCustom]);
+  }, [plusOpen, permOpen, contextOpen]);
 
   // Fetch workspace files whenever @mention query changes
   useEffect(() => {
@@ -281,20 +516,13 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
       if (mention) {
         const before = prompt.slice(0, mention.start);
         const after = prompt.slice(mention.end);
-        const nextText = (before + after).replace(/\s{2,}/g, ' ');
-        onPromptChange(nextText);
+        const nextText = (before + after).replace(/ {2,}/g, ' ');
         const nextCursor = Math.min(before.length, nextText.length);
-        setTimeout(() => {
-          const el = textareaRef.current;
-          if (el) {
-            el.focus();
-            el.setSelectionRange(nextCursor, nextCursor);
-          }
-        }, 10);
+        applyPromptWithCaret(nextText, nextCursor);
       }
       setMention(null);
     },
-    [mention, onAddFileRef, onPromptChange, prompt, textareaRef],
+    [mention, onAddFileRef, prompt, applyPromptWithCaret],
   );
 
   // Compute live context footprint, breakdown, and effective context window
@@ -337,16 +565,16 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
         ? session.contextTokens
         : latestFootprint;
 
-    const modelName = session.model || activeAdapter?.defaultModel || '';
-    const isDeepSeek =
-      modelName.toLowerCase().includes('deepseek') || activeAdapter?.kind === 'claude-deepseek';
-    const modelDefaultWindow = defaultContextWindowForModel(modelName, activeAdapter?.kind);
-    // Claude Code's DeepSeek compatibility mode often emits a synthetic 1M contextWindow;
-    // prefer the model's real default (64K/128K) for DeepSeek unless the user explicitly overrides it.
-    const autoWindow =
-      !isDeepSeek && reportedWindow > 0 ? reportedWindow : modelDefaultWindow;
+    const modelName = session.model || getAdapterDisplayDefault(activeAdapter);
+    const catalogInfo = getAdapterModelInfos(activeAdapter).find(
+      (m) => m.id === modelName || (modelName && modelName.startsWith(m.id + '[')),
+    );
+    const catalogWindow = catalogInfo?.contextWindow || 0;
+    const modelDefaultWindow =
+      catalogWindow > 0 ? catalogWindow : defaultContextWindowForModel(modelName, activeAdapter?.kind);
+    const autoWindow = reportedWindow > 0 ? reportedWindow : modelDefaultWindow;
 
-    const selectedWindow = session.contextWindow || 0;
+    const selectedWindow = session.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
     const effectiveWindow = selectedWindow > 0 ? selectedWindow : autoWindow;
     const pct =
       effectiveWindow > 0 ? Math.min(100, Math.round((activeTokens / effectiveWindow) * 100)) : 0;
@@ -364,14 +592,6 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
       pct,
     };
   }, [messages, session.contextTokens, session.contextWindow, session.model, activeAdapter]);
-
-  const allModels = useMemo(() => {
-    const list = [...(activeAdapter?.models || [])];
-    if (session.model && !list.includes(session.model)) {
-      list.push(session.model);
-    }
-    return list;
-  }, [activeAdapter, session.model]);
 
   const handleCaptureScreenshot = async () => {
     setPlusOpen(false);
@@ -432,24 +652,19 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   const handleTriggerFileMention = () => {
     setPlusOpen(false);
     const el = textareaRef.current;
-    const cursor = el?.selectionStart ?? prompt.length;
-    const before = prompt.slice(0, cursor);
-    const after = prompt.slice(cursor);
+    const curText = el ? serializeEditor(el) : prompt;
+    const cursor = el && document.activeElement === el ? getEditorCaretOffset(el) : curText.length;
+    const before = curText.slice(0, cursor);
+    const after = curText.slice(cursor);
     const needsSpace = before.length > 0 && !/\s$/.test(before);
-    const insert = (needsSpace ? ' @' : '@');
+    const insert = needsSpace ? ' @' : '@';
     const nextText = before + insert + after;
     const nextCursor = before.length + insert.length;
-    onPromptChange(nextText);
+    applyPromptWithCaret(nextText, nextCursor);
     setMention({ start: nextCursor - 1, end: nextCursor, query: '' });
-    setTimeout(() => {
-      if (el) {
-        el.focus();
-        el.setSelectionRange(nextCursor, nextCursor);
-      }
-    }, 10);
   };
 
-  const handlePaste = async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+  const handlePaste = async (e: React.ClipboardEvent<HTMLDivElement>) => {
     const items = e.clipboardData?.items;
     if (!items) return;
     const files: File[] = [];
@@ -474,6 +689,18 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
     if (files.length > 0) {
       e.preventDefault();
       await onUploadFiles(files);
+      return;
+    }
+    // Always paste as clean plain text so external HTML styles never leak into contentEditable
+    const plain = e.clipboardData.getData('text/plain');
+    if (plain) {
+      e.preventDefault();
+      const el = textareaRef.current;
+      const curText = el ? serializeEditor(el) : prompt;
+      const cursor = el ? getEditorCaretOffset(el) : curText.length;
+      const before = curText.slice(0, cursor);
+      const after = curText.slice(cursor);
+      applyPromptWithCaret(before + plain + after, before.length + plain.length);
     }
   };
 
@@ -486,16 +713,6 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
     }
   };
 
-  const commitCustomModel = () => {
-    const trimmed = customModel.trim();
-    if (trimmed) {
-      onModelChange(trimmed);
-    }
-    setCustomModel('');
-    setAddingCustom(false);
-    setModelOpen(false);
-  };
-
   const currentPermMeta = PERMISSION_OPTIONS.find((p) => p.value === permMode) ?? PERMISSION_OPTIONS[2];
   const canSend = (prompt.trim().length > 0 || attachments.length > 0) && !sending && !uploading && !capturing;
 
@@ -504,11 +721,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   const ringCircumference = 2 * Math.PI * ringRadius;
   const ringOffset = ringCircumference * (1 - Math.min(1, usageStats.pct / 100));
   const ringStroke =
-    usageStats.pct >= 85 ? '#dc2626' : usageStats.pct >= 60 ? '#d97706' : 'var(--accent)';
-
-  const displayModel = session.model || activeAdapter?.defaultModel || activeAdapter?.name || '默认模型';
-  const fileRefAttachments = attachments.filter((a) => a.type === 'file_ref');
-  const mediaAttachments = attachments.filter((a) => a.type !== 'file_ref');
+    usageStats.pct >= 85 ? 'var(--status-err, #b91c1c)' : usageStats.pct >= 60 ? 'var(--status-warn, #a16207)' : 'var(--accent)';
 
   return (
     <div
@@ -522,14 +735,14 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
         }
       }}
       onDrop={handleDrop}
-      className="cove-composer-card max-w-[820px] mx-auto rounded-2xl border transition-all relative"
-      style={{
-        background: 'var(--bg-elevated)',
-        borderColor: dragOver ? 'var(--accent)' : 'var(--border-strong)',
-        boxShadow: dragOver
-          ? '0 0 0 3px var(--accent-soft), 0 4px 16px rgba(15, 23, 42, 0.06)'
-          : '0 2px 12px rgba(15, 23, 42, 0.045)',
-      }}
+      className="cove-composer-card max-w-[760px] mx-auto rounded-2xl relative"
+      style={
+        dragOver
+          ? {
+              boxShadow: '0 0 0 3px var(--accent-ring), 0 0 0 1px var(--accent)',
+            }
+          : undefined
+      }
     >
       {/* Hidden file picker */}
       <input
@@ -550,36 +763,63 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
       {/* Floating @ Workspace File Autocomplete Popover */}
       {mention && (
         <div
-          className="absolute bottom-[calc(100%+8px)] left-0 right-0 z-40 rounded-xl border overflow-hidden"
+          className="cove-pop absolute bottom-[calc(100%+8px)] left-0 right-0 z-40 rounded-2xl overflow-hidden"
           style={{
             background: 'var(--bg-elevated)',
-            borderColor: 'var(--border-strong)',
-            boxShadow: 'var(--shadow-modal)',
+            boxShadow: 'var(--shadow-popover)',
           }}
         >
           <div
-            className="px-3 py-1.5 border-b flex items-center justify-between text-[11.5px]"
+            className="px-3.5 py-2 border-b flex flex-wrap items-center justify-between gap-2 text-[11.5px]"
             style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
           >
-            <span className="inline-flex items-center gap-1.5 font-medium">
-              <AtSign size={12} style={{ color: 'var(--accent)' }} />
-              <span>引用工作区文件 {mention.query ? `“${mention.query}”` : ''}</span>
+            <span className="inline-flex items-center gap-1.5 font-semibold" style={{ color: 'var(--accent)' }}>
+              <AtSign size={12.5} />
+              <span>搜索项目文件 {mention.query ? `“${mention.query}”` : ''}</span>
             </span>
-            <span className="font-mono text-[10.5px]">↑↓ 选择 · Enter 确认 · Esc 关闭</span>
+            <div className="flex items-center gap-1">
+              {(
+                [
+                  { id: 'all', label: '全部' },
+                  { id: 'code', label: '代码' },
+                  { id: 'doc', label: '配置/文档' },
+                ] as { id: MentionCategory; label: string }[]
+              ).map((cat) => {
+                const active = mentionCategory === cat.id;
+                return (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      setMentionCategory(cat.id);
+                      setMentionIdx(0);
+                    }}
+                    className="px-2 py-0.5 rounded-md text-[11px] font-medium cursor-pointer transition-colors"
+                    style={{
+                      background: active ? 'var(--accent)' : 'transparent',
+                      color: active ? '#ffffff' : 'var(--text-muted)',
+                    }}
+                  >
+                    {cat.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
-          <div className="max-h-[220px] overflow-y-auto p-1">
+          <div className="max-h-[240px] overflow-y-auto p-1.5 space-y-0.5">
             {mentionLoading ? (
-              <div className="px-3 py-4 text-center text-[12px] flex items-center justify-center gap-1.5" style={{ color: 'var(--text-muted)' }}>
+              <div className="px-3 py-5 text-center text-[12px] flex items-center justify-center gap-1.5" style={{ color: 'var(--text-muted)' }}>
                 <Loader2 size={13} className="animate-spin" />
-                <span>搜索文件中...</span>
+                <span>实时检索文件中...</span>
               </div>
-            ) : mentionFiles.length === 0 ? (
-              <div className="px-3 py-4 text-center text-[12px]" style={{ color: 'var(--text-muted)' }}>
+            ) : filteredMentionFiles.length === 0 ? (
+              <div className="px-3 py-5 text-center text-[12px]" style={{ color: 'var(--text-muted)' }}>
                 没有匹配的工作区文件
               </div>
             ) : (
-              mentionFiles.map((f, idx) => {
+              filteredMentionFiles.map((f, idx) => {
                 const active = idx === mentionIdx;
                 const dir = f.path.includes('/') ? f.path.slice(0, f.path.lastIndexOf('/')) : '';
                 return (
@@ -591,7 +831,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                       selectMentionFile(f);
                     }}
                     onMouseEnter={() => setMentionIdx(idx)}
-                    className="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left cursor-pointer transition-colors"
+                    className="w-full px-2.5 py-1.5 rounded-xl flex items-center gap-2 text-left cursor-pointer transition-colors"
                     style={{
                       background: active ? 'var(--bg-active)' : 'transparent',
                     }}
@@ -601,18 +841,26 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                       className="shrink-0"
                       style={{ color: active ? 'var(--accent)' : 'var(--text-muted)' }}
                     />
-                    <span className="text-[12.5px] font-medium truncate" style={{ color: 'var(--text-primary)' }}>
-                      {f.name}
+                    <span className="text-[12.5px] font-medium shrink-0" style={{ color: 'var(--text-primary)' }}>
+                      {renderHighlightedMatch(f.name, mention.query)}
                     </span>
                     {dir && (
                       <span className="text-[11.5px] font-mono truncate flex-1" style={{ color: 'var(--text-muted)' }}>
-                        {dir}
+                        {renderHighlightedMatch(dir, mention.query)}
                       </span>
                     )}
                   </button>
                 );
               })
             )}
+          </div>
+
+          <div
+            className="px-3.5 py-1.5 border-t flex items-center justify-between text-[11px]"
+            style={{ borderColor: 'var(--border)', background: 'var(--bg-surface)', color: 'var(--text-muted)' }}
+          >
+            <span>输入关键词即时筛选文件（支持中文后直接键入 @）</span>
+            <span className="font-mono">↑↓ · Enter · Esc</span>
           </div>
         </div>
       )}
@@ -666,45 +914,57 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
           )}
 
           {(mediaAttachments.length > 0 || uploading || capturing) && (
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2.5 pt-0.5">
               {mediaAttachments.map((att, idx) => {
                 const isImg = (att.mimeType || '').startsWith('image/');
+                const num = idx + 1;
                 return (
-                  <div
-                    key={att.id}
-                    className="relative group rounded-xl border overflow-hidden shrink-0"
-                    style={{
-                      borderColor: 'var(--border-strong)',
-                      background: 'var(--bg-surface)',
-                    }}
-                    title={att.name}
-                  >
-                    {isImg && att.url ? (
-                      <img src={att.url} alt={att.name} className="w-14 h-14 object-cover block" />
-                    ) : (
-                      <div className="h-14 px-2.5 flex items-center gap-1.5 max-w-[150px]">
-                        <FileText size={16} className="shrink-0" style={{ color: 'var(--accent)' }} />
-                        <span className="text-[11.5px] truncate" style={{ color: 'var(--text-primary)' }}>
-                          {att.name}
-                        </span>
-                      </div>
-                    )}
-
-                    <span
-                      className="absolute bottom-1 left-1 px-1 py-0.2 rounded text-[10px] font-mono font-semibold leading-tight"
-                      style={{ background: 'rgba(15, 23, 42, 0.72)', color: '#ffffff' }}
+                  <div key={att.id} className="relative group shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => insertAttachmentToken(isImg ? '图片' : '文件', num)}
+                      className="relative rounded-xl border overflow-hidden block cursor-pointer hover:border-[var(--accent)] transition-colors"
+                      style={{
+                        borderColor: 'var(--border-strong)',
+                        background: 'var(--bg-surface)',
+                      }}
+                      title={`${att.name} — 点击在光标处插入 [${isImg ? '图片' : '文件'} #${num}] 引用`}
                     >
-                      #{idx + 1}
-                    </span>
+                      {isImg && att.url ? (
+                        <img src={att.url} alt={att.name} className="w-14 h-14 object-cover block" />
+                      ) : (
+                        <div className="h-14 px-2.5 flex items-center gap-1.5 max-w-[150px]">
+                          <FileText size={16} className="shrink-0" style={{ color: 'var(--accent)' }} />
+                          <span className="text-[11.5px] truncate" style={{ color: 'var(--text-primary)' }}>
+                            {att.name}
+                          </span>
+                        </div>
+                      )}
+
+                      <span
+                        className="absolute bottom-1 left-1 px-1.5 py-[1px] rounded-md text-[10px] font-mono font-semibold leading-tight"
+                        style={{ background: 'rgba(15, 23, 42, 0.72)', color: '#ffffff' }}
+                      >
+                        #{num}
+                      </span>
+                    </button>
 
                     <button
                       type="button"
-                      onClick={() => onRemoveAttachment(att.id)}
-                      className="absolute top-1 right-1 w-4 h-4 rounded-full flex items-center justify-center cursor-pointer transition-opacity opacity-85 hover:opacity-100"
-                      style={{ background: 'rgba(15, 23, 42, 0.76)', color: '#ffffff' }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleRemoveMediaAttachment(att.id, num);
+                      }}
+                      className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full border flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+                      style={{
+                        background: 'var(--bg-elevated)',
+                        borderColor: 'var(--border-strong)',
+                        color: 'var(--text-secondary)',
+                        boxShadow: '0 1px 3px rgba(15, 23, 42, 0.14)',
+                      }}
                       title="移除附件"
                     >
-                      <X size={10} />
+                      <X size={11} />
                     </button>
                   </div>
                 );
@@ -723,42 +983,96 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
         </div>
       )}
 
-      {/* Middle: Clean borderless auto-growing textarea */}
-      <textarea
+      {/* Subtle high-context warning bar when >=75% full */}
+      {usageStats.pct >= 75 && onCompactContext && !isRunning && (
+        <div
+          className="px-3.5 py-2 border-b flex flex-wrap items-center justify-between gap-2 text-[12px] rounded-t-2xl"
+          style={{
+            background: usageStats.pct >= 88 ? 'rgba(220, 38, 38, 0.08)' : 'rgba(217, 119, 6, 0.08)',
+            borderColor: 'var(--border)',
+            color: usageStats.pct >= 88 ? 'var(--status-err, #b91c1c)' : 'var(--status-warn, #a16207)',
+          }}
+        >
+          <span>
+            当前上下文占用已达 <b>{usageStats.pct}%</b>
+            {isLead ? '，建议压缩上下文并沉淀交接记忆以保持主控响应速度' : '，可一键压缩重置上下文'}
+          </span>
+          <button
+            type="button"
+            disabled={compacting}
+            onClick={onCompactContext}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11.5px] font-medium cursor-pointer hover:opacity-85 disabled:opacity-50"
+            style={{
+              background: 'var(--bg-elevated)',
+              borderColor: 'var(--border-strong)',
+              color: 'var(--text-primary)',
+            }}
+          >
+            {compacting ? <Loader2 size={12} className="animate-spin" /> : <Minimize2 size={12} />}
+            <span>{compacting ? '压缩中...' : '一键压缩上下文'}</span>
+          </button>
+        </div>
+      )}
+
+      {/* Middle: Rich contentEditable input supporting inline [图片 #N] chips + @file mentions */}
+      <div
         ref={textareaRef}
-        rows={1}
-        value={prompt}
-        onChange={(e) => {
-          const val = e.target.value;
+        contentEditable
+        suppressContentEditableWarning
+        role="textbox"
+        aria-multiline="true"
+        data-placeholder={
+          isLead
+            ? `向 ${leadDisplayName} 下达任务，输入 @ 引用项目文件，或 Ctrl+V 粘贴截图...`
+            : `输入指令、输入 @ 引用工作区文件，或 Ctrl+V 粘贴截图给 ${session.title}...`
+        }
+        onCompositionStart={() => {
+          isComposingRef.current = true;
+        }}
+        onCompositionEnd={(e) => {
+          isComposingRef.current = false;
+          const el = e.currentTarget;
+          const val = serializeEditor(el);
+          lastDomPromptRef.current = val;
           onPromptChange(val);
-          const cursor = e.target.selectionStart ?? val.length;
-          setMention(detectMentionAtCursor(val, cursor));
+          setMention(detectMentionAtCursor(val, getEditorCaretOffset(el)));
+        }}
+        onInput={(e) => {
+          if (isComposingRef.current) return;
+          const el = e.currentTarget;
+          const val = serializeEditor(el);
+          lastDomPromptRef.current = val;
+          onPromptChange(val);
+          setMention(detectMentionAtCursor(val, getEditorCaretOffset(el)));
         }}
         onClick={(e) => {
           const el = e.currentTarget;
-          setMention(detectMentionAtCursor(el.value, el.selectionStart ?? el.value.length));
+          const val = serializeEditor(el);
+          setMention(detectMentionAtCursor(val, getEditorCaretOffset(el)));
         }}
         onKeyUp={(e) => {
+          if (isComposingRef.current) return;
           if (['ArrowUp', 'ArrowDown', 'Enter', 'Escape', 'Tab'].includes(e.key)) return;
           const el = e.currentTarget;
-          setMention(detectMentionAtCursor(el.value, el.selectionStart ?? el.value.length));
+          const val = serializeEditor(el);
+          setMention(detectMentionAtCursor(val, getEditorCaretOffset(el)));
         }}
         onPaste={handlePaste}
         onKeyDown={(e) => {
-          if (mention && mentionFiles.length > 0) {
+          if (mention && filteredMentionFiles.length > 0) {
             if (e.key === 'ArrowDown') {
               e.preventDefault();
-              setMentionIdx((i) => (i + 1) % mentionFiles.length);
+              setMentionIdx((i) => (i + 1) % filteredMentionFiles.length);
               return;
             }
             if (e.key === 'ArrowUp') {
               e.preventDefault();
-              setMentionIdx((i) => (i - 1 + mentionFiles.length) % mentionFiles.length);
+              setMentionIdx((i) => (i - 1 + filteredMentionFiles.length) % filteredMentionFiles.length);
               return;
             }
-            if ((e.key === 'Enter' || e.key === 'Tab') && !e.nativeEvent.isComposing) {
+            if ((e.key === 'Enter' || e.key === 'Tab') && !e.nativeEvent.isComposing && !isComposingRef.current) {
               e.preventDefault();
-              selectMentionFile(mentionFiles[mentionIdx] || mentionFiles[0]);
+              selectMentionFile(filteredMentionFiles[mentionIdx] || filteredMentionFiles[0]);
               return;
             }
             if (e.key === 'Escape') {
@@ -772,18 +1086,22 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
             return;
           }
 
-          if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+          if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && !isComposingRef.current) {
             e.preventDefault();
             if (canSend) onSend();
+            return;
+          }
+          if (e.key === 'Enter' && e.shiftKey && !e.nativeEvent.isComposing && !isComposingRef.current) {
+            e.preventDefault();
+            const el = e.currentTarget;
+            const curText = serializeEditor(el);
+            const cursor = getEditorCaretOffset(el);
+            const nextText = curText.slice(0, cursor) + '\n' + curText.slice(cursor);
+            applyPromptWithCaret(nextText, cursor + 1);
           }
         }}
-        placeholder={
-          isLead
-            ? '向主控 Agent 下达任务，输入 @ 引用项目文件，或 Ctrl+V 粘贴截图...'
-            : `输入指令、输入 @ 引用工作区文件，或 Ctrl+V 粘贴截图给 ${session.title}...`
-        }
-        className="w-full px-4 pt-3 pb-1.5 bg-transparent outline-none resize-none text-[14px] leading-[1.6]"
-        style={{ color: 'var(--text-primary)', minHeight: '44px', maxHeight: '184px' }}
+        className="cove-rich-input w-full px-4 pt-3.5 pb-2 bg-transparent outline-none text-[14px] leading-[1.65] overflow-y-auto"
+        style={{ color: 'var(--text-primary)', minHeight: '78px', maxHeight: '240px' }}
       />
 
       {/* Bottom minimalist toolbar */}
@@ -812,11 +1130,10 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
 
             {plusOpen && (
               <div
-                className="absolute bottom-[calc(100%+8px)] left-0 z-40 w-[224px] rounded-xl border p-1.5 space-y-0.5"
+                className="cove-pop absolute bottom-[calc(100%+8px)] left-0 z-40 w-[224px] rounded-xl p-1.5 space-y-0.5"
                 style={{
                   background: 'var(--bg-elevated)',
-                  borderColor: 'var(--border-strong)',
-                  boxShadow: 'var(--shadow-modal)',
+                  boxShadow: 'var(--shadow-popover)',
                 }}
               >
                 <button
@@ -827,7 +1144,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                 >
                   <Camera size={14.5} style={{ color: 'var(--accent)' }} />
                   <div className="min-w-0">
-                    <div className="font-medium">📷 屏幕截图</div>
+                    <div className="font-medium">屏幕截图</div>
                     <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
                       捕获窗口或屏幕直接附带
                     </div>
@@ -858,9 +1175,9 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                   className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 text-left text-[12.5px] hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
                   style={{ color: 'var(--text-primary)' }}
                 >
-                  <FileCode2 size={14.5} style={{ color: '#059669' }} />
+                  <FileCode2 size={14.5} style={{ color: 'var(--status-ok)' }} />
                   <div className="min-w-0">
-                    <div className="font-medium">📄 引用工作区文件</div>
+                    <div className="font-medium">引用工作区文件</div>
                     <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
                       输入 @ 快速搜索并引用
                     </div>
@@ -880,42 +1197,45 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                 setModelOpen(false);
                 setContextOpen(false);
               }}
-              className="h-8 px-2 rounded-lg inline-flex items-center gap-1.5 text-[12px] font-medium transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
+              className="h-7 px-2 rounded-md inline-flex items-center gap-1.5 text-[12px] font-medium transition-colors cursor-pointer hover:opacity-90"
               style={{
                 background:
                   permMode === 'bypassPermissions'
-                    ? 'rgba(217, 119, 6, 0.12)'
+                    ? 'var(--status-warn-bg)'
                     : permMode === 'plan'
                       ? 'var(--accent-soft)'
-                      : 'transparent',
+                      : permMode === 'acceptEdits'
+                        ? 'var(--status-ok-bg)'
+                        : 'transparent',
                 color:
                   permMode === 'bypassPermissions'
-                    ? '#d97706'
+                    ? 'var(--status-warn)'
                     : permMode === 'plan'
                       ? 'var(--accent)'
-                      : 'var(--text-secondary)',
+                      : permMode === 'acceptEdits'
+                        ? 'var(--status-ok)'
+                        : 'var(--text-secondary)',
               }}
               title={`当前权限模式：${currentPermMeta.label} (${currentPermMeta.tag})`}
             >
               {permMode === 'bypassPermissions' ? (
-                <ShieldAlert size={15} />
+                <ShieldAlert size={13.5} />
               ) : permMode === 'acceptEdits' ? (
-                <ShieldCheck size={15} style={{ color: '#059669' }} />
+                <ShieldCheck size={13.5} />
               ) : (
-                <Shield size={15} />
+                <Shield size={13.5} />
               )}
-              {(permMode === 'bypassPermissions' || permMode === 'plan') && (
+              {(permMode === 'bypassPermissions' || permMode === 'plan' || permMode === 'acceptEdits') && (
                 <span className="hidden sm:inline text-[11.5px]">{currentPermMeta.label}</span>
               )}
             </button>
 
             {permOpen && (
               <div
-                className="absolute bottom-[calc(100%+8px)] left-0 z-40 w-[270px] rounded-xl border p-1.5"
+                className="cove-pop absolute bottom-[calc(100%+8px)] left-0 z-40 w-[264px] rounded-xl p-1.5"
                 style={{
                   background: 'var(--bg-elevated)',
-                  borderColor: 'var(--border-strong)',
-                  boxShadow: 'var(--shadow-modal)',
+                  boxShadow: 'var(--shadow-popover)',
                 }}
               >
                 <div
@@ -965,196 +1285,30 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
           </div>
         </div>
 
-        {/* Right side: Borderless Model + Effort selector, Clickable Circular Context Ring, Circular Send/Stop */}
+        {/* Right side: Unified Model + Context Window + Effort selector, Circular Context Ring, Send/Stop */}
         <div className="flex items-center gap-1.5 shrink-0">
-          {/* Borderless inline Model + Effort selector */}
-          <div ref={modelRef} className="relative">
-            <button
-              type="button"
-              onClick={() => {
-                setModelOpen((v) => !v);
-                setPlusOpen(false);
-                setPermOpen(false);
-                setContextOpen(false);
-              }}
-              className="h-8 px-2.5 rounded-lg inline-flex items-center gap-1.5 text-[12px] transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
-              style={{ color: 'var(--text-secondary)' }}
-              title="切换模型、推理强度或 CLI 预设"
-            >
-              <span className="font-medium max-w-[165px] truncate" style={{ color: 'var(--text-primary)' }}>
-                {displayModel}
-              </span>
-              <span className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-                {effortLabel}
-              </span>
-              <ChevronDown size={13} style={{ color: 'var(--text-muted)' }} />
-            </button>
-
-            {modelOpen && (
-              <div
-                className="absolute bottom-[calc(100%+8px)] right-0 z-40 w-[280px] rounded-xl border p-2 space-y-2"
-                style={{
-                  background: 'var(--bg-elevated)',
-                  borderColor: 'var(--border-strong)',
-                  boxShadow: 'var(--shadow-modal)',
-                }}
-              >
-                {/* Effort segmented picker */}
-                <div>
-                  <div
-                    className="px-1.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wide"
-                    style={{ color: 'var(--text-muted)' }}
-                  >
-                    推理强度 (Effort)
-                  </div>
-                  <div
-                    className="grid grid-cols-3 gap-1 p-0.5 rounded-lg border"
-                    style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
-                  >
-                    {EFFORT_OPTIONS.map((opt) => {
-                      const active = opt.value === effort;
-                      return (
-                        <button
-                          key={opt.value}
-                          type="button"
-                          onClick={() => onEffortChange(opt.value)}
-                          className="py-1 rounded-md text-[11.5px] font-medium cursor-pointer transition-colors"
-                          style={{
-                            background: active ? 'var(--bg-elevated)' : 'transparent',
-                            color: active ? 'var(--text-primary)' : 'var(--text-muted)',
-                            boxShadow: active ? '0 1px 2px rgba(15, 23, 42, 0.08)' : 'none',
-                          }}
-                        >
-                          {opt.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* Models for active adapter */}
-                <div className="border-t pt-1.5" style={{ borderColor: 'var(--border)' }}>
-                  <div
-                    className="px-1.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wide"
-                    style={{ color: 'var(--text-muted)' }}
-                  >
-                    模型 ({activeAdapter?.name || session.adapterId})
-                  </div>
-                  <div className="max-h-[150px] overflow-y-auto space-y-0.5">
-                    {allModels.length === 0 && (
-                      <div className="px-2 py-1 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-                        无预设模型
-                      </div>
-                    )}
-                    {allModels.map((m) => {
-                      const active = m === session.model;
-                      return (
-                        <button
-                          key={m}
-                          type="button"
-                          onClick={() => {
-                            onModelChange(m);
-                            setModelOpen(false);
-                          }}
-                          className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-left text-[12px] font-mono cursor-pointer hover:bg-[var(--bg-hover)]"
-                          style={{
-                            background: active ? 'var(--accent-soft)' : 'transparent',
-                            color: active ? 'var(--accent)' : 'var(--text-primary)',
-                          }}
-                        >
-                          <span className="truncate">{m}</span>
-                          {active && <Check size={13} className="shrink-0" />}
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  {/* Custom model inline input */}
-                  <div className="mt-1">
-                    {!addingCustom ? (
-                      <button
-                        type="button"
-                        onClick={() => setAddingCustom(true)}
-                        className="w-full flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-[11.5px] cursor-pointer hover:bg-[var(--bg-hover)]"
-                        style={{ color: 'var(--accent)' }}
-                      >
-                        <Plus size={12} />
-                        <span>输入自定义模型 ID...</span>
-                      </button>
-                    ) : (
-                      <div className="flex items-center gap-1 px-1 py-1">
-                        <input
-                          ref={customInputRef}
-                          type="text"
-                          value={customModel}
-                          onChange={(e) => setCustomModel(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') {
-                              e.preventDefault();
-                              commitCustomModel();
-                            } else if (e.key === 'Escape') {
-                              setAddingCustom(false);
-                            }
-                          }}
-                          placeholder="如 deepseek-chat / claude-opus-4-6"
-                          className="flex-1 min-w-0 px-2 py-1 rounded-md text-[11.5px] font-mono border outline-none"
-                          style={{
-                            background: 'var(--bg-canvas)',
-                            borderColor: 'var(--border-strong)',
-                            color: 'var(--text-primary)',
-                          }}
-                        />
-                        <button
-                          type="button"
-                          onClick={commitCustomModel}
-                          className="px-2 py-1 rounded-md text-[11px] font-medium text-white cursor-pointer"
-                          style={{ background: 'var(--accent)' }}
-                        >
-                          确定
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                </div>
-
-                {/* Switch Adapter profile */}
-                <div className="border-t pt-1.5" style={{ borderColor: 'var(--border)' }}>
-                  <div
-                    className="px-1.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wide"
-                    style={{ color: 'var(--text-muted)' }}
-                  >
-                    切换 CLI 预设
-                  </div>
-                  <div className="max-h-[120px] overflow-y-auto space-y-0.5">
-                    {adapters.map((ad) => {
-                      const active = ad.id === session.adapterId;
-                      return (
-                        <button
-                          key={ad.id}
-                          type="button"
-                          onClick={() => {
-                            if (!active) onAdapterChange(ad.id);
-                            setModelOpen(false);
-                          }}
-                          className="w-full flex items-center justify-between gap-2 px-2 py-1 rounded-lg text-left text-[12px] cursor-pointer hover:bg-[var(--bg-hover)]"
-                          style={{
-                            background: active ? 'var(--accent-soft)' : 'transparent',
-                            color: active ? 'var(--accent)' : 'var(--text-secondary)',
-                          }}
-                        >
-                          <span className="inline-flex items-center gap-1.5 truncate">
-                            <Bot size={12} className="shrink-0" />
-                            <span className="truncate">{ad.name}</span>
-                          </span>
-                          {active && <Check size={12} className="shrink-0" />}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              </div>
-            )}
-          </div>
+          <ModelPickerPopover
+            adapters={adapters}
+            activeAdapter={activeAdapter}
+            selectedAdapterId={session.adapterId}
+            selectedModel={session.model}
+            effort={effort}
+            contextWindow={usageStats.selectedWindow}
+            open={modelOpen}
+            onToggleOpen={() => {
+              setModelOpen((v) => !v);
+              setPlusOpen(false);
+              setPermOpen(false);
+              setContextOpen(false);
+            }}
+            onClose={() => setModelOpen(false)}
+            onAdapterChange={onAdapterChange}
+            onModelChange={onModelChange}
+            onEffortChange={onEffortChange}
+            onContextWindowChange={onContextWindowChange}
+            onRefreshModels={onRefreshModels ? () => onRefreshModels() : undefined}
+            onNotify={onNotify}
+          />
 
           {/* Clickable Circular Context Usage Ring + Popover */}
           <div ref={contextRef} className="relative">
@@ -1203,11 +1357,10 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
 
             {contextOpen && (
               <div
-                className="absolute bottom-[calc(100%+8px)] right-0 z-40 w-[290px] rounded-xl border p-3 space-y-3"
+                className="cove-pop absolute bottom-[calc(100%+8px)] right-0 z-40 w-[286px] rounded-2xl p-3 space-y-3"
                 style={{
                   background: 'var(--bg-elevated)',
-                  borderColor: 'var(--border-strong)',
-                  boxShadow: 'var(--shadow-modal)',
+                  boxShadow: 'var(--shadow-popover)',
                 }}
               >
                 <div className="space-y-1.5">
@@ -1292,37 +1445,86 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                     })}
                   </div>
                 </div>
+
+                {/* Context Compact & Lead Memory Actions */}
+                {(onCompactContext || (isLead && onOpenLeadMemory)) && (
+                  <div className="border-t pt-2.5 space-y-1.5" style={{ borderColor: 'var(--border)' }}>
+                    {onCompactContext && (
+                      <button
+                        type="button"
+                        disabled={isRunning || compacting}
+                        onClick={() => {
+                          setContextOpen(false);
+                          onCompactContext();
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-lg border text-[12px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer hover:bg-[var(--bg-hover)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                        style={{
+                          background: 'var(--bg-surface)',
+                          borderColor: 'var(--border-strong)',
+                          color: 'var(--text-primary)',
+                        }}
+                      >
+                        {compacting ? <Loader2 size={13} className="animate-spin" /> : <Minimize2 size={13} />}
+                        <span>
+                          {compacting
+                            ? '正在生成交接记忆...'
+                            : isLead
+                              ? '一键压缩上下文（保留交接记忆）'
+                              : '重置底层会话上下文'}
+                        </span>
+                      </button>
+                    )}
+                    {isLead && onOpenLeadMemory && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setContextOpen(false);
+                          onOpenLeadMemory();
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-lg border text-[12px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer hover:bg-[var(--bg-hover)] transition-colors"
+                        style={{
+                          background: 'transparent',
+                          borderColor: 'var(--border)',
+                          color: 'var(--text-secondary)',
+                        }}
+                      >
+                        <BookOpen size={13} />
+                        <span>查看 / 编辑项目记忆 (MEMORY.md)</span>
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             )}
           </div>
 
-          {/* Circular dark Send / Stop button */}
+          {/* Circular Monochrome Ink Send / Stop button */}
           {isRunning ? (
             <button
               type="button"
               onClick={onStop}
-              className="w-8 h-8 rounded-full flex items-center justify-center transition-transform active:scale-95 cursor-pointer"
+              className="w-8 h-8 rounded-full flex items-center justify-center transition-transform active:scale-95 cursor-pointer hover:opacity-90"
               style={{
-                background: 'var(--text-primary)',
-                color: 'var(--bg-canvas)',
+                background: 'var(--ink-bg)',
+                color: 'var(--ink-fg)',
               }}
               title="停止当前执行"
             >
-              <Square size={11} fill="currentColor" />
+              <Square size={10.5} fill="currentColor" />
             </button>
           ) : (
             <button
               type="button"
               disabled={!canSend}
               onClick={onSend}
-              className="w-8 h-8 rounded-full flex items-center justify-center transition-all active:scale-95 cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+              className="w-8 h-8 rounded-full flex items-center justify-center transition-all active:scale-95 cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed hover:opacity-90"
               style={{
-                background: 'var(--text-primary)',
-                color: 'var(--bg-canvas)',
+                background: 'var(--ink-bg)',
+                color: 'var(--ink-fg)',
               }}
               title="发送 (Enter)"
             >
-              <ArrowUp size={16} strokeWidth={2.4} />
+              <ArrowUp size={15} strokeWidth={2.4} />
             </button>
           )}
         </div>

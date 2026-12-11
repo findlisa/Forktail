@@ -316,8 +316,8 @@ func TestLeadBuildTurnSpecOrchestrationGuardrailsAndEnv(t *testing.T) {
 		t.Fatal("powershell not found")
 	}
 
-	claudeDS := config.DefaultAdapters()["claude-deepseek"]
-	claudeDS.Command = shellExe
+	claudeAd := config.DefaultAdapters()["claude"]
+	claudeAd.Command = shellExe
 
 	fakeExeDir := filepath.Join(tmp, "bin")
 	fakeExe := filepath.Join(fakeExeDir, "cove.exe")
@@ -334,14 +334,15 @@ func TestLeadBuildTurnSpecOrchestrationGuardrailsAndEnv(t *testing.T) {
 	leadSess := store.Session{
 		ID:             "sess_lead_1",
 		WorktreeID:     wt.ID,
-		AdapterID:      "claude-deepseek",
+		AdapterID:      "claude",
 		Role:           "lead",
-		Model:          "deepseek-chat",
+		Model:          "claude-sonnet-4-6",
 		PermissionMode: "acceptEdits", // legacy session should upgrade under strict Lead mode
 		CLISession:     "cli-resume-42",
+		ContextWindow:  200000,
 	}
 
-	prep, err := runner.BuildTurnSpec(leadSess, wt, claudeDS, SendOptions{Prompt: "重构登录模块"})
+	prep, err := runner.BuildTurnSpec(leadSess, wt, claudeAd, SendOptions{Prompt: "重构登录模块"})
 	if err != nil {
 		t.Fatalf("BuildTurnSpec: %v", err)
 	}
@@ -366,16 +367,36 @@ func TestLeadBuildTurnSpecOrchestrationGuardrailsAndEnv(t *testing.T) {
 		t.Fatalf("expected isolated Lead home dir %q to be created, err=%v", wantLeadHome, statErr)
 	}
 
-	// Must pass --append-system-prompt even on --resume turns, with Orca coordinator rules.
+	// Must pass --append-system-prompt even on --resume turns, with Cove coordinator rules & Chinese enforcement & --autocompact.
 	assertArgPair(prep.Spec.Args, "--resume")
+	assertArgPair(prep.Spec.Args, "--autocompact")
 	sysPrompt := assertArgPair(prep.Spec.Args, "--append-system-prompt")
-	if !strings.Contains(sysPrompt, "worker start") || !strings.Contains(sysPrompt, "NEVER poll") || !strings.Contains(sysPrompt, "[worker_done]") {
+	if !strings.Contains(sysPrompt, "worker start") || !strings.Contains(sysPrompt, "严禁轮询") || !strings.Contains(sysPrompt, "[worker_done]") || !strings.Contains(sysPrompt, "简体中文") {
 		t.Fatalf("unexpected Lead system prompt: %s", sysPrompt)
 	}
 
-	// Must physically disallow Edit,Write,NotebookEdit,Agent,Skill and allow Bash via bypassPermissions.
-	if got := assertArgPair(prep.Spec.Args, "--disallowedTools"); got != "Edit,Write,NotebookEdit,Agent,Skill" {
-		t.Fatalf("--disallowedTools = %q, want Edit,Write,NotebookEdit,Agent,Skill", got)
+	// Must physically restrict built-in tools (--tools + --disallowedTools) and allow Bash via bypassPermissions.
+	if got := assertArgPair(prep.Spec.Args, "--tools"); got != "Bash,PowerShell,Read,Glob,Grep" {
+		t.Fatalf("--tools = %q, want Bash,PowerShell,Read,Glob,Grep", got)
+	}
+	if got := assertArgPair(prep.Spec.Args, "--disallowedTools"); got != "Edit,Write,NotebookEdit,Agent,Task,Skill,EnterWorktree,Workflow,TeamCreate" {
+		t.Fatalf("--disallowedTools = %q, want Edit,Write,NotebookEdit,Agent,Task,Skill,EnterWorktree,Workflow,TeamCreate", got)
+	}
+	// On resumed Lead sessions, a concise coordinator reminder must be prepended to CLIPrompt
+	// (while DisplayPrompt remains untouched) so legacy snapshotted sessions still dispatch sub-workers.
+	if prep.DisplayPrompt != "重构登录模块" {
+		t.Fatalf("DisplayPrompt = %q, want raw user prompt", prep.DisplayPrompt)
+	}
+	if !strings.Contains(prep.CLIPrompt, "worker start") || !strings.Contains(prep.CLIPrompt, "重构登录模块") {
+		t.Fatalf("expected resumed Lead CLIPrompt to include coordinator reminder + user request, got %q", prep.CLIPrompt)
+	}
+	// Wakeup [worker_done] prompts must NOT get the user-request reminder prepended.
+	wakeupPrep, err := runner.BuildTurnSpec(leadSess, wt, claudeAd, SendOptions{Prompt: "[worker_done]\n子 Worker: fix-auth"})
+	if err != nil {
+		t.Fatalf("BuildTurnSpec wakeup: %v", err)
+	}
+	if strings.Contains(wakeupPrep.CLIPrompt, "[Cove 主控提醒]") || strings.Contains(wakeupPrep.CLIPrompt, "[Cove Lead]") {
+		t.Fatalf("wakeup prompt should not include resume reminder: %q", wakeupPrep.CLIPrompt)
 	}
 	if got := assertArgPair(prep.Spec.Args, "--permission-mode"); got != "bypassPermissions" {
 		t.Fatalf("--permission-mode = %q, want bypassPermissions", got)
@@ -409,23 +430,31 @@ func TestLeadBuildTurnSpecOrchestrationGuardrailsAndEnv(t *testing.T) {
 	workerSess := store.Session{
 		ID:              "sess_worker_1",
 		WorktreeID:      workerWt.ID,
-		AdapterID:       "claude-deepseek",
+		AdapterID:       "claude",
 		Role:            "worker",
 		ParentSessionID: leadSess.ID,
-		Model:           "deepseek-chat",
+		Model:           "claude-sonnet-4-6",
 	}
-	workerPrep, err := runner.BuildTurnSpec(workerSess, workerWt, claudeDS, SendOptions{Prompt: "run code review and fix auth"})
+	workerPrep, err := runner.BuildTurnSpec(workerSess, workerWt, claudeAd, SendOptions{Prompt: "run code review and fix auth"})
 	if err != nil {
 		t.Fatalf("BuildTurnSpec worker: %v", err)
 	}
 	if workerPrep.Spec.Cwd != workerWtPath {
 		t.Fatalf("Worker Spec.Cwd = %q, want %q", workerPrep.Spec.Cwd, workerWtPath)
 	}
+	if slices.Contains(workerPrep.Spec.Args, "--tools") {
+		t.Fatalf("sub-worker must NOT restrict --tools: %v", workerPrep.Spec.Args)
+	}
 	if slices.Contains(workerPrep.Spec.Args, "--disallowedTools") {
 		t.Fatalf("sub-worker must NOT disable tools: %v", workerPrep.Spec.Args)
 	}
-	if slices.Contains(workerPrep.Spec.Args, "--append-system-prompt") {
-		t.Fatalf("sub-worker must NOT inherit Lead coordinator system prompt: %v", workerPrep.Spec.Args)
+	// Worker gets its own lightweight worker guardrail (language + no nested git worktree add), NOT Lead coordinator prompt.
+	workerSysPrompt := assertArgPair(workerPrep.Spec.Args, "--append-system-prompt")
+	if strings.Contains(workerSysPrompt, "worker start") {
+		t.Fatalf("sub-worker must NOT inherit Lead coordinator system prompt: %s", workerSysPrompt)
+	}
+	if !strings.Contains(workerSysPrompt, "git worktree add") || !strings.Contains(workerSysPrompt, "简体中文") {
+		t.Fatalf("expected worker isolation & language prompt, got: %s", workerSysPrompt)
 	}
 	if got := assertArgPair(workerPrep.Spec.Args, "--permission-mode"); got != "bypassPermissions" {
 		t.Fatalf("worker --permission-mode = %q, want bypassPermissions", got)
@@ -433,7 +462,7 @@ func TestLeadBuildTurnSpecOrchestrationGuardrailsAndEnv(t *testing.T) {
 
 	// When leadStrictOrchestration is disabled, --disallowedTools should not be passed and Cwd is repoRoot.
 	cfg.LeadStrictOrchestration = false
-	prepRelaxed, err := runner.BuildTurnSpec(leadSess, wt, claudeDS, SendOptions{Prompt: "quick check"})
+	prepRelaxed, err := runner.BuildTurnSpec(leadSess, wt, claudeAd, SendOptions{Prompt: "quick check"})
 	if err != nil {
 		t.Fatalf("BuildTurnSpec relaxed: %v", err)
 	}
@@ -678,7 +707,7 @@ func TestStreamParserToolProgressAndUnknownJSONEventNoLeak(t *testing.T) {
 	}
 
 	// 5. Any unrecognized JSON object with a "type" field from Claude/Codex/Gemini must NEVER leak into TextDelta.
-	for _, kind := range []string{"claude", "claude-deepseek", "codex", "gemini"} {
+	for _, kind := range []string{"claude", "claude-deepseek", "codebuddy", "codex", "gemini"} {
 		sp := NewStreamParser(kind)
 		unknown := sp.ParseLine(`{"type":"rate_limit_event","retry_after_ms":1000,"heartbeat":true}`)
 		if unknown.TextDelta != "" {
@@ -1037,5 +1066,128 @@ Write-Output '{"type":"result","session_id":"cli-hb-1"}'
 	}
 	if persistedSteps[0].ID != "call_hb99" || persistedSteps[0].Status != "done" || persistedSteps[0].ElapsedSeconds != 240 {
 		t.Fatalf("unexpected persisted step: %+v", persistedSteps[0])
+	}
+}
+
+func TestCodeBuddyStreamJSONParsing(t *testing.T) {
+	p := NewStreamParser("codebuddy")
+
+	// init extracts session_id
+	r1 := p.ParseLine(`{"type":"system","subtype":"init","session_id":"01a25fb3-070f-74ab-96b2-3dcf2affee65","tools":["Bash","Read"]}`)
+	if r1.CLISessionID != "01a25fb3-070f-74ab-96b2-3dcf2affee65" || r1.TextDelta != "" {
+		t.Fatalf("unexpected init parse: %+v", r1)
+	}
+
+	// usage_update must be suppressed without leaking raw JSON
+	r2 := p.ParseLine(`{"type":"system","subtype":"usage_update","session_id":"01a25fb3-070f-74ab-96b2-3dcf2affee65"}`)
+	if r2.TextDelta != "" || r2.StepUpsert != nil {
+		t.Fatalf("expected usage_update suppressed, got %+v", r2)
+	}
+
+	// CodeBuddy user tool_result with array-shaped text content blocks should extract clean text
+	r3 := p.ParseLine(`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_cb_1","content":[{"type":"text","text":"Started worker sess_123 (fix-bug)"}],"is_error":false}]}}`)
+	if r3.StepUpsert == nil || r3.StepUpsert.ID != "call_cb_1" || r3.StepUpsert.Output != "Started worker sess_123 (fix-bug)" {
+		t.Fatalf("unexpected CodeBuddy tool_result parse: %+v", r3.StepUpsert)
+	}
+
+	// Result extracts final text and context window from modelUsage
+	r4 := p.ParseLine(`{"type":"result","subtype":"success","is_error":false,"result":"Done!","session_id":"01a25fb3-070f-74ab-96b2-3dcf2affee65","modelUsage":{"hy4flash-free":{"inputTokens":26302,"outputTokens":27,"contextWindow":960000}}}`)
+	if r4.ReplaceText != "Done!" || r4.Usage == nil || r4.Usage.ContextWindow != 960000 {
+		t.Fatalf("unexpected CodeBuddy result parse: %+v", r4)
+	}
+}
+
+func TestDetectQuestionPrompt(t *testing.T) {
+	positives := []string{
+		"准备修改认证逻辑，请确认是否继续？",
+		"有两套方案，你更倾向哪种方案？",
+		"Should I proceed with dropping the legacy column?",
+		"Which approach do you prefer?\n\n1. Option A\n2. Option B",
+		"需要先备份数据库，请告诉我你的决定。",
+	}
+	for _, s := range positives {
+		if !DetectQuestionPrompt(s) {
+			t.Errorf("expected DetectQuestionPrompt(%q) = true", s)
+		}
+	}
+
+	negatives := []string{
+		"",
+		"已完成全部修改，测试全部通过。",
+		"Fixed the bug in `internal/api/server.go` and ran `go test ./...`.",
+		"Here is the URL: https://example.com/api?foo=bar&baz=1",
+		"```go\n// Is this ready?\nfunc ok() bool { return true }\n```\nAll done.",
+	}
+	for _, s := range negatives {
+		if DetectQuestionPrompt(s) {
+			t.Errorf("expected DetectQuestionPrompt(%q) = false", s)
+		}
+	}
+}
+
+func TestOpenCode2StreamJSONParsing(t *testing.T) {
+	p := NewStreamParser("opencode")
+
+	// 1. step_start extracts camelCase sessionID without leaking text
+	r0 := p.ParseLine(`{"type":"step_start","timestamp":1767036060000,"sessionID":"ses_oc_42","part":{"type":"step-start"}}`)
+	if r0.CLISessionID != "ses_oc_42" || r0.TextDelta != "" {
+		t.Fatalf("unexpected step_start parse: %+v", r0)
+	}
+
+	// 2. tool_use creates clean Step
+	r1 := p.ParseLine(`{"type":"tool_use","timestamp":1767036061199,"sessionID":"ses_oc_42","part":{"callID":"call_1","tool":"bash","state":{"status":"completed","input":{"command":"go test ./..."},"output":"ok\n"}}}`)
+	if r1.StepUpsert == nil || r1.StepUpsert.ID != "call_1" || r1.StepUpsert.Kind != "command" || r1.StepUpsert.Status != "done" {
+		t.Fatalf("unexpected OpenCode tool_use parse: %+v", r1.StepUpsert)
+	}
+
+	// 3. text event extracts part.text
+	r2 := p.ParseLine(`{"type":"text","timestamp":1767036062000,"sessionID":"ses_oc_42","part":{"type":"text","text":"All tests passed."}}`)
+	if r2.TextDelta != "All tests passed." {
+		t.Fatalf("unexpected OpenCode text parse: %+v", r2)
+	}
+
+	// 4. step_finish extracts token usage including cache read/write
+	r3 := p.ParseLine(`{"type":"step_finish","timestamp":1767036065000,"sessionID":"ses_oc_42","part":{"type":"step-finish","reason":"stop","tokens":{"input":12000,"output":340,"reasoning":60,"cache":{"read":4000,"write":200}}}}`)
+	if r3.Usage == nil || r3.Usage.InputTokens != 12000 || r3.Usage.OutputTokens != 400 || r3.Usage.CacheReadTokens != 4000 || r3.Usage.CacheCreationTokens != 200 {
+		t.Fatalf("unexpected OpenCode step_finish usage: %+v", r3.Usage)
+	}
+}
+
+func TestClaudeStreamEventPartialStreaming(t *testing.T) {
+	p := NewStreamParser("claude")
+
+	// 1. message_start resets per-message block state
+	r0 := p.ParseLine(`{"type":"stream_event","session_id":"s_1","event":{"type":"message_start","message":{"id":"msg_1"}}}`)
+	if r0.CLISessionID != "s_1" {
+		t.Fatalf("expected session_id s_1, got %+v", r0)
+	}
+
+	// 2. thinking_delta streams smoothly into a single thinking step (no duplicate step when full assistant message arrives)
+	_ = p.ParseLine(`{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}}`)
+	rt1 := p.ParseLine(`{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"分析问题"}}}`)
+	rt2 := p.ParseLine(`{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"并制定方案"}}}`)
+	_ = p.ParseLine(`{"type":"stream_event","event":{"type":"content_block_stop","index":0}}`)
+	if rt1.StepUpsert == nil || rt2.StepUpsert == nil || rt1.StepUpsert.ID != rt2.StepUpsert.ID {
+		t.Fatalf("expected thinking deltas to reuse same step id: %+v vs %+v", rt1.StepUpsert, rt2.StepUpsert)
+	}
+	if rt2.StepUpsert.Output != "分析问题并制定方案" {
+		t.Fatalf("expected accumulated thinking output, got %q", rt2.StepUpsert.Output)
+	}
+
+	// 3. text_delta streams incrementally
+	_ = p.ParseLine(`{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}}`)
+	rd1 := p.ParseLine(`{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"你好，"}}}`)
+	rd2 := p.ParseLine(`{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"已完成分析。"}}}`)
+	if rd1.TextDelta != "你好，" || rd2.TextDelta != "已完成分析。" {
+		t.Fatalf("unexpected text deltas: %q / %q", rd1.TextDelta, rd2.TextDelta)
+	}
+
+	// 4. Subsequent full assistant snapshot must NOT duplicate already-streamed text or thinking
+	rFull := p.ParseLine(`{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"分析问题并制定方案"},{"type":"text","text":"你好，已完成分析。"}]}}`)
+	if rFull.TextDelta != "" {
+		t.Fatalf("expected no duplicate text delta after stream_event, got %q", rFull.TextDelta)
+	}
+	if len(rFull.StepsUpsert) != 0 || rFull.StepUpsert != nil {
+		t.Fatalf("expected no duplicate thinking step after stream_event, got step=%+v steps=%+v", rFull.StepUpsert, rFull.StepsUpsert)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -15,11 +16,11 @@ import (
 type AdapterConfig struct {
 	ID           string            `json:"id"`
 	Name         string            `json:"name"`
-	Kind         string            `json:"kind"` // trae | claude | claude-deepseek | codex | gemini | shell | custom
+	Kind         string            `json:"kind"` // trae | claude | claude-deepseek | codex | gemini | codebuddy | shell | custom
 	Command      string            `json:"command"`
 	DefaultArgs  []string          `json:"defaultArgs"`
-	Models       []string          `json:"models"`
-	DefaultModel string            `json:"defaultModel,omitempty"`
+	Models       []string          `json:"models"` // optional user-added extra models; real list is discovered at runtime
+	DefaultModel string            `json:"defaultModel,omitempty"` // empty = let the CLI use its own configured default
 	Env          map[string]string `json:"env"`
 	Builtin      bool              `json:"builtin,omitempty"`
 }
@@ -34,31 +35,93 @@ type Config struct {
 	DefaultPermissionMode   string                   `json:"defaultPermissionMode"` // plan | default | acceptEdits | bypassPermissions
 	LeadStrictOrchestration bool                     `json:"leadStrictOrchestration"`
 	LeadAutoReport          bool                     `json:"leadAutoReport"`
+	ResponseLanguage            string                   `json:"responseLanguage"`            // zh-CN | auto | en
+	WorkerModelStrategy         string                   `json:"workerModelStrategy"`         // inherit | fixed | smart
+	WorkerDefaultAdapterID      string                   `json:"workerDefaultAdapterId"`      // used when workerModelStrategy == "fixed" (empty = inherit Lead)
+	WorkerDefaultModel          string                   `json:"workerDefaultModel"`          // used when workerModelStrategy == "fixed" (empty = CLI/Lead default)
+	WorkerDefaultEffort         string                   `json:"workerDefaultEffort"`         // "" (inherit Lead) | low | medium | high
+	WorkerDefaultContextWindow  int                      `json:"workerDefaultContextWindow"`  // 0 = inherit Lead, -1 = CLI auto, >0 = explicit window tokens
+	WorkerDefaultPermissionMode string                   `json:"workerDefaultPermissionMode"` // "" (inherit Lead) | plan | default | acceptEdits | bypassPermissions
+	DisabledSkills              []string                 `json:"disabledSkills"`              // skill IDs explicitly disabled by user
+	OnboardingCompleted     bool                     `json:"onboardingCompleted"`    // whether first-run storage directory setup completed
+	LeadDisplayName         string                   `json:"leadDisplayName"`
+	LeadAvatar              string                   `json:"leadAvatar"`
+	UserAvatar              string                   `json:"userAvatar"`
+	WorkerAvatar            string                   `json:"workerAvatar"`
+	FontPreset              string                   `json:"fontPreset"`   // modern | clean | serif | system
+	AccentPreset            string                   `json:"accentPreset"` // indigo | teal | clay
+	NotifyDesktop           bool                     `json:"notifyDesktop"`
+	NotifySound             bool                     `json:"notifySound"`
+	NotifyWorkerDone        bool                     `json:"notifyWorkerDone"`
 	Theme                   string                   `json:"theme"` // light | dark
 	Adapters                map[string]AdapterConfig `json:"adapters"`
 }
 
 // BuiltinOrder defines the preferred display order of built-in adapters.
 var BuiltinOrder = []string{
-	"trae",
 	"claude",
-	"claude-deepseek",
+	"codebuddy",
 	"codex",
 	"gemini",
+	"trae",
+	"opencode",
 	"shell",
 }
 
-// DefaultAdapters returns a fresh copy of the 6 built-in adapter profiles.
+// legacyPresetModels lists model presets shipped by older Cove builds. They are stripped on load
+// because model lists are now discovered from each CLI's real configuration/API at runtime.
+var legacyPresetModels = map[string]struct {
+	Models       []string
+	DefaultModel string
+}{
+	"trae":            {[]string{"doubao-seed-code", "deepseek-v3", "claude-sonnet-4"}, "doubao-seed-code"},
+	"claude":          {[]string{"claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"}, "claude-sonnet-4-6"},
+	"claude-deepseek": {[]string{"deepseek-chat", "deepseek-reasoner"}, "deepseek-chat"},
+	"codex":           {[]string{"gpt-5.3-codex", "o4-mini"}, "gpt-5.3-codex"},
+	"gemini":          {[]string{"gemini-2.5-pro", "gemini-2.5-flash"}, "gemini-2.5-pro"},
+}
+
+// IsLegacyPresetModel reports whether model was an old hard-coded default for adapterID.
+func IsLegacyPresetModel(adapterID, model string) bool {
+	p, ok := legacyPresetModels[adapterID]
+	if !ok || strings.TrimSpace(model) == "" {
+		return false
+	}
+	return slices.Contains(p.Models, strings.TrimSpace(model))
+}
+
+func stripLegacyPresets(id string, ad AdapterConfig) AdapterConfig {
+	p, ok := legacyPresetModels[id]
+	if !ok {
+		return ad
+	}
+	if slices.Equal(ad.Models, p.Models) {
+		ad.Models = []string{}
+	}
+	if ad.DefaultModel == p.DefaultModel {
+		ad.DefaultModel = ""
+	}
+	if id == "claude-deepseek" && ad.Env != nil {
+		for _, k := range []string{"ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"} {
+			if v, ok := ad.Env[k]; ok && slices.Contains(p.Models, v) {
+				delete(ad.Env, k)
+			}
+		}
+	}
+	return ad
+}
+
+// DefaultAdapters returns a fresh copy of the built-in adapter profiles.
+// Model lists are intentionally empty: they are discovered from each CLI at runtime.
 func DefaultAdapters() map[string]AdapterConfig {
 	return map[string]AdapterConfig{
 		"trae": {
-			ID:           "trae",
-			Name:         "Trae 2.0 CLI",
-			Kind:         "trae",
-			Command:      "trae-cli",
-			DefaultArgs:  []string{"interactive"},
-			Models:       []string{"doubao-seed-code", "deepseek-v3", "claude-sonnet-4"},
-			DefaultModel: "doubao-seed-code",
+			ID:          "trae",
+			Name:        "Trae 2.0 CLI",
+			Kind:        "trae",
+			Command:     "trae-cli",
+			DefaultArgs: []string{"interactive"},
+			Models:      []string{},
 			Env: map[string]string{
 				"HTTP_PROXY": "",
 				"NO_PROXY":   "localhost,127.0.0.1",
@@ -66,55 +129,54 @@ func DefaultAdapters() map[string]AdapterConfig {
 			Builtin: true,
 		},
 		"claude": {
-			ID:           "claude",
-			Name:         "Claude Code",
-			Kind:         "claude",
-			Command:      "claude",
-			DefaultArgs:  []string{},
-			Models:       []string{"claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"},
-			DefaultModel: "claude-sonnet-4-6",
-			Env:          map[string]string{},
-			Builtin:      true,
-		},
-		"claude-deepseek": {
-			ID:           "claude-deepseek",
-			Name:         "Claude Code (DeepSeek)",
-			Kind:         "claude-deepseek",
-			Command:      "claude",
-			DefaultArgs:  []string{},
-			Models:       []string{"deepseek-chat", "deepseek-reasoner"},
-			DefaultModel: "deepseek-chat",
-			Env: map[string]string{
-				"ANTHROPIC_BASE_URL":                       "https://api.deepseek.com/anthropic",
-				"ANTHROPIC_AUTH_TOKEN":                     "",
-				"ANTHROPIC_MODEL":                          "deepseek-chat",
-				"ANTHROPIC_SMALL_FAST_MODEL":               "deepseek-chat",
-				"API_TIMEOUT_MS":                           "600000",
-				"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-			},
-			Builtin: true,
+			ID:          "claude",
+			Name:        "Claude Code",
+			Kind:        "claude",
+			Command:     "claude",
+			DefaultArgs: []string{},
+			Models:      []string{},
+			Env:         map[string]string{},
+			Builtin:     true,
 		},
 		"codex": {
-			ID:           "codex",
-			Name:         "Codex CLI",
-			Kind:         "codex",
-			Command:      "codex",
-			DefaultArgs:  []string{},
-			Models:       []string{"gpt-5.3-codex", "o4-mini"},
-			DefaultModel: "gpt-5.3-codex",
-			Env:          map[string]string{},
-			Builtin:      true,
+			ID:          "codex",
+			Name:        "Codex CLI",
+			Kind:        "codex",
+			Command:     "codex",
+			DefaultArgs: []string{},
+			Models:      []string{},
+			Env:         map[string]string{},
+			Builtin:     true,
 		},
 		"gemini": {
-			ID:           "gemini",
-			Name:         "Gemini CLI",
-			Kind:         "gemini",
-			Command:      "gemini",
-			DefaultArgs:  []string{},
-			Models:       []string{"gemini-2.5-pro", "gemini-2.5-flash"},
-			DefaultModel: "gemini-2.5-pro",
-			Env:          map[string]string{},
-			Builtin:      true,
+			ID:          "gemini",
+			Name:        "Gemini CLI",
+			Kind:        "gemini",
+			Command:     "gemini",
+			DefaultArgs: []string{},
+			Models:      []string{},
+			Env:         map[string]string{},
+			Builtin:     true,
+		},
+		"codebuddy": {
+			ID:          "codebuddy",
+			Name:        "CodeBuddy Code",
+			Kind:        "codebuddy",
+			Command:     "codebuddy",
+			DefaultArgs: []string{},
+			Models:      []string{},
+			Env:         map[string]string{},
+			Builtin:     true,
+		},
+		"opencode": {
+			ID:          "opencode",
+			Name:        "OpenCode 2",
+			Kind:        "opencode",
+			Command:     "opencode",
+			DefaultArgs: []string{},
+			Models:      []string{},
+			Env:         map[string]string{},
+			Builtin:     true,
 		},
 		"shell": {
 			ID:           "shell",
@@ -136,17 +198,101 @@ func DefaultConfig() Config {
 		Port:                    0,
 		AutoOpenBrowser:         true,
 		GitPath:                 "",
-		WorkspacesDir:           "./data/workspaces",
+		WorkspacesDir:           "./workspaces",
 		DefaultViewMode:         "chat",
 		DefaultPermissionMode:   "bypassPermissions",
 		LeadStrictOrchestration: true,
 		LeadAutoReport:          true,
+		ResponseLanguage:        "zh-CN",
+		WorkerModelStrategy:     "inherit",
+		WorkerDefaultAdapterID:  "",
+		WorkerDefaultModel:      "",
+		DisabledSkills:          []string{},
+		OnboardingCompleted:     false,
+		LeadDisplayName:         "Lead",
+		LeadAvatar:              "preset:commander",
+		UserAvatar:              "preset:developer",
+		WorkerAvatar:            "preset:bot",
+		FontPreset:              "modern",
+		AccentPreset:            "indigo",
+		NotifyDesktop:           true,
+		NotifySound:             false,
+		NotifyWorkerDone:        false,
 		Theme:                   "light",
 		Adapters:                DefaultAdapters(),
 	}
 }
 
+// HomePointerPath returns the portable pointer file next to the executable (cove-home.json).
+// It allows remembering a custom data directory without touching Windows Registry or AppData.
+func HomePointerPath() string {
+	exe, err := os.Executable()
+	if err != nil || strings.TrimSpace(exe) == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(exe), "cove-home.json")
+}
+
+// ReadHomePointer reads the portable data directory path saved in cove-home.json next to cove.exe.
+func ReadHomePointer() string {
+	p := HomePointerPath()
+	if p == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return ""
+	}
+	var doc struct {
+		DataDir string `json:"dataDir"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(doc.DataDir)
+}
+
+// WriteHomePointer persists the user's chosen portable data directory into cove-home.json next to cove.exe.
+func WriteHomePointer(targetDir string) error {
+	p := HomePointerPath()
+	if p == "" {
+		return errors.New("cannot resolve executable directory for cove-home.json")
+	}
+	abs, err := filepath.Abs(strings.TrimSpace(targetDir))
+	if err != nil {
+		return err
+	}
+	payload, err := json.MarshalIndent(map[string]string{"dataDir": abs}, "", "  ")
+	if err != nil {
+		return err
+	}
+	payload = append(payload, '\n')
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, payload, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, p)
+}
+
+// DefaultPortableDataDir returns the default storage directory for Cove (D:\cove on Windows when D:\ exists).
+func DefaultPortableDataDir() string {
+	if runtime.GOOS == "windows" {
+		if info, err := os.Stat(`D:\`); err == nil && info.IsDir() {
+			return `D:\cove`
+		}
+	}
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		return filepath.Join(filepath.Dir(exe), "data")
+	}
+	abs, err := filepath.Abs("./data")
+	if err == nil {
+		return abs
+	}
+	return "./data"
+}
+
 // ResolveDataDir determines the portable data directory without touching Registry or AppData.
+// Priority: --data-dir flag > COVE_DATA_DIR env > cove-home.json next to exe > D:\cove (or ./data fallback).
 func ResolveDataDir(flagDataDir string) (string, error) {
 	if d := strings.TrimSpace(flagDataDir); d != "" {
 		return filepath.Abs(d)
@@ -154,11 +300,10 @@ func ResolveDataDir(flagDataDir string) (string, error) {
 	if d := strings.TrimSpace(os.Getenv("COVE_DATA_DIR")); d != "" {
 		return filepath.Abs(d)
 	}
-	exe, err := os.Executable()
-	if err == nil && exe != "" {
-		return filepath.Join(filepath.Dir(exe), "data"), nil
+	if d := ReadHomePointer(); d != "" {
+		return filepath.Abs(d)
 	}
-	return filepath.Abs("./data")
+	return filepath.Abs(DefaultPortableDataDir())
 }
 
 // Manager manages reading and writing config.json and portable directories.
@@ -232,6 +377,66 @@ func normalizeConfig(in Config) Config {
 	if in.Theme != "light" && in.Theme != "dark" {
 		in.Theme = "light"
 	}
+	switch strings.ToLower(strings.TrimSpace(in.FontPreset)) {
+	case "modern", "clean", "serif", "system":
+		in.FontPreset = strings.ToLower(strings.TrimSpace(in.FontPreset))
+	default:
+		in.FontPreset = def.FontPreset
+	}
+	switch strings.ToLower(strings.TrimSpace(in.AccentPreset)) {
+	case "indigo", "teal", "clay":
+		in.AccentPreset = strings.ToLower(strings.TrimSpace(in.AccentPreset))
+	default:
+		in.AccentPreset = def.AccentPreset
+	}
+	switch strings.TrimSpace(in.ResponseLanguage) {
+	case "zh-CN", "auto", "en":
+		in.ResponseLanguage = strings.TrimSpace(in.ResponseLanguage)
+	default:
+		in.ResponseLanguage = def.ResponseLanguage
+	}
+	switch strings.ToLower(strings.TrimSpace(in.WorkerModelStrategy)) {
+	case "inherit", "fixed", "smart":
+		in.WorkerModelStrategy = strings.ToLower(strings.TrimSpace(in.WorkerModelStrategy))
+	default:
+		in.WorkerModelStrategy = def.WorkerModelStrategy
+	}
+	in.WorkerDefaultAdapterID = strings.TrimSpace(in.WorkerDefaultAdapterID)
+	in.WorkerDefaultModel = strings.TrimSpace(in.WorkerDefaultModel)
+	switch strings.ToLower(strings.TrimSpace(in.WorkerDefaultEffort)) {
+	case "low", "medium", "high":
+		in.WorkerDefaultEffort = strings.ToLower(strings.TrimSpace(in.WorkerDefaultEffort))
+	default:
+		in.WorkerDefaultEffort = ""
+	}
+	if in.WorkerDefaultContextWindow < -1 {
+		in.WorkerDefaultContextWindow = 0
+	}
+	switch strings.TrimSpace(in.WorkerDefaultPermissionMode) {
+	case "plan", "default", "acceptEdits", "bypassPermissions":
+		in.WorkerDefaultPermissionMode = strings.TrimSpace(in.WorkerDefaultPermissionMode)
+	default:
+		in.WorkerDefaultPermissionMode = ""
+	}
+	if in.DisabledSkills == nil {
+		in.DisabledSkills = []string{}
+	}
+	in.LeadDisplayName = strings.TrimSpace(in.LeadDisplayName)
+	if in.LeadDisplayName == "" {
+		in.LeadDisplayName = def.LeadDisplayName
+	}
+	if len([]rune(in.LeadDisplayName)) > 24 {
+		in.LeadDisplayName = string([]rune(in.LeadDisplayName)[:24])
+	}
+	if strings.TrimSpace(in.LeadAvatar) == "" {
+		in.LeadAvatar = def.LeadAvatar
+	}
+	if strings.TrimSpace(in.UserAvatar) == "" {
+		in.UserAvatar = def.UserAvatar
+	}
+	if strings.TrimSpace(in.WorkerAvatar) == "" {
+		in.WorkerAvatar = def.WorkerAvatar
+	}
 	if in.Adapters == nil {
 		in.Adapters = map[string]AdapterConfig{}
 	}
@@ -260,7 +465,21 @@ func normalizeConfig(in Config) Config {
 				existing.Env = map[string]string{}
 			}
 			existing.Builtin = true
-			in.Adapters[id] = existing
+			in.Adapters[id] = stripLegacyPresets(id, existing)
+		}
+	}
+	// Migrate legacy claude-deepseek adapter: no longer locked as builtin.
+	// If it was never configured with a token or custom model, drop it automatically to avoid
+	// duplicate "Claude Code" entries; otherwise keep it as a user-deletable custom profile.
+	if ds, hasDS := in.Adapters["claude-deepseek"]; hasDS {
+		ds = stripLegacyPresets("claude-deepseek", ds)
+		ds.Builtin = false
+		token := strings.TrimSpace(ds.Env["ANTHROPIC_AUTH_TOKEN"])
+		apiKey := strings.TrimSpace(ds.Env["ANTHROPIC_API_KEY"])
+		if token == "" && apiKey == "" && strings.TrimSpace(ds.DefaultModel) == "" && len(ds.Models) == 0 {
+			delete(in.Adapters, "claude-deepseek")
+		} else {
+			in.Adapters["claude-deepseek"] = ds
 		}
 	}
 	for id, ad := range in.Adapters {
@@ -276,6 +495,9 @@ func normalizeConfig(in Config) Config {
 		}
 		if ad.Env == nil {
 			ad.Env = map[string]string{}
+		}
+		if _, isBuiltin := def.Adapters[id]; !isBuiltin {
+			ad.Builtin = false
 		}
 		in.Adapters[id] = ad
 	}
@@ -301,6 +523,10 @@ func cloneAdapter(a AdapterConfig) AdapterConfig {
 
 func cloneConfig(c Config) Config {
 	out := c
+	out.DisabledSkills = slices.Clone(c.DisabledSkills)
+	if out.DisabledSkills == nil {
+		out.DisabledSkills = []string{}
+	}
 	out.Adapters = make(map[string]AdapterConfig, len(c.Adapters))
 	for k, v := range c.Adapters {
 		out.Adapters[k] = cloneAdapter(v)
@@ -310,47 +536,91 @@ func cloneConfig(c Config) Config {
 
 // DataDir returns the absolute path to the portable data directory.
 func (m *Manager) DataDir() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	return m.dataDir
 }
 
 // LogsDir returns the absolute path to the logs directory.
 func (m *Manager) LogsDir() string {
-	return filepath.Join(m.dataDir, "logs")
+	return filepath.Join(m.DataDir(), "logs")
 }
 
 // LeadsDir returns the absolute path to the isolated Lead coordinator homes directory.
 func (m *Manager) LeadsDir() string {
-	return filepath.Join(m.dataDir, "leads")
+	return filepath.Join(m.DataDir(), "leads")
+}
+
+// SkillsDir returns the absolute path to the portable skills directory.
+func (m *Manager) SkillsDir() string {
+	return filepath.Join(m.DataDir(), "skills")
+}
+
+// AppProfileDir returns the portable browser app profile directory (used by cove-app.exe).
+func (m *Manager) AppProfileDir() string {
+	return filepath.Join(m.DataDir(), "app-profile")
 }
 
 // AttachmentsDir returns the absolute path to the portable attachments directory.
 func (m *Manager) AttachmentsDir() string {
-	return filepath.Join(m.dataDir, "attachments")
+	return filepath.Join(m.DataDir(), "attachments")
+}
+
+// AvatarsDir returns the absolute path to the portable custom avatars directory.
+func (m *Manager) AvatarsDir() string {
+	return filepath.Join(m.DataDir(), "avatars")
 }
 
 // DBPath returns the absolute path to cove.db.
 func (m *Manager) DBPath() string {
-	return filepath.Join(m.dataDir, "cove.db")
+	return filepath.Join(m.DataDir(), "cove.db")
 }
 
 // ConfigPath returns the absolute path to config.json.
 func (m *Manager) ConfigPath() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	return m.cfgPath
 }
 
 // WorkspacesDir resolves the effective workspaces root directory.
 func (m *Manager) WorkspacesDir() string {
 	m.mu.RLock()
-	ws := strings.TrimSpace(m.cfg.WorkspacesDir)
-	m.mu.RUnlock()
+	defer m.mu.RUnlock()
+	return m.workspacesDirLocked()
+}
 
-	if ws == "" || ws == "./data/workspaces" || ws == `.\data\workspaces` || ws == "data/workspaces" {
-		return filepath.Join(m.dataDir, "workspaces")
+// Relocate switches the active portable data directory to newDataDir, creates its subdirectories,
+// and saves the current config.json inside newDataDir.
+func (m *Manager) Relocate(newDataDir string, markOnboarded bool) (string, error) {
+	absNew, err := filepath.Abs(strings.TrimSpace(newDataDir))
+	if err != nil {
+		return "", fmt.Errorf("resolve new data dir: %w", err)
 	}
-	if filepath.IsAbs(ws) {
-		return filepath.Clean(ws)
+	for _, sub := range []string{"", "logs", "leads", "skills", "attachments", "avatars"} {
+		dir := absNew
+		if sub != "" {
+			dir = filepath.Join(absNew, sub)
+		}
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return "", fmt.Errorf("create %s: %w", dir, err)
+		}
 	}
-	return filepath.Clean(filepath.Join(filepath.Dir(m.dataDir), ws))
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.dataDir = absNew
+	m.cfgPath = filepath.Join(absNew, "config.json")
+	if markOnboarded {
+		m.cfg.OnboardingCompleted = true
+	}
+	if err := os.MkdirAll(m.workspacesDirLocked(), 0o755); err != nil {
+		return "", fmt.Errorf("create workspaces dir: %w", err)
+	}
+	if err := m.saveLocked(); err != nil {
+		return "", fmt.Errorf("save relocated config: %w", err)
+	}
+	return absNew, nil
 }
 
 // Get returns a deep copy of the current configuration.
@@ -469,13 +739,15 @@ func (m *Manager) DeleteAdapter(id string) error {
 
 func (m *Manager) workspacesDirLocked() string {
 	ws := strings.TrimSpace(m.cfg.WorkspacesDir)
-	if ws == "" || ws == "./data/workspaces" || ws == `.\data\workspaces` || ws == "data/workspaces" {
+	if ws == "" ||
+		ws == "./workspaces" || ws == `.\workspaces` || ws == "workspaces" ||
+		ws == "./data/workspaces" || ws == `.\data\workspaces` || ws == "data/workspaces" {
 		return filepath.Join(m.dataDir, "workspaces")
 	}
 	if filepath.IsAbs(ws) {
 		return filepath.Clean(ws)
 	}
-	return filepath.Clean(filepath.Join(filepath.Dir(m.dataDir), ws))
+	return filepath.Clean(filepath.Join(m.dataDir, ws))
 }
 
 func (m *Manager) saveLocked() error {

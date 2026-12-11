@@ -8,12 +8,20 @@ import type {
   DiffResult,
   EffortLevel,
   FileChange,
+  FSListResult,
   HealthInfo,
+  LiveTurnSnapshot,
+  ModelCatalog,
+  ModelInfo,
+  NotificationItem,
   PermissionMode,
+  PromptTemplateItem,
   Repo,
   Session,
+  SkillItem,
   ViewMode,
   WorkerSummary,
+  WorkspaceCleanupItem,
   WorkspaceFileContent,
   WorkspaceFileEntry,
   Worktree,
@@ -76,8 +84,43 @@ export function wsURL(path: string): string {
   return `${proto}//${window.location.host}${path}`;
 }
 
+export function getAdapterModelInfos(ad?: AdapterStatus | null): ModelInfo[] {
+  if (!ad) return [];
+  const seen = new Set<string>();
+  const out: ModelInfo[] = [];
+  for (const m of ad.discoveredModels || []) {
+    const id = (m.id || '').trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(m);
+  }
+  for (const raw of ad.models || []) {
+    const id = (raw || '').trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({ id, source: 'custom' });
+  }
+  return out;
+}
+
+export function getAdapterDisplayDefault(ad?: AdapterStatus | null): string {
+  if (!ad) return '';
+  return ad.defaultModel || ad.detectedDefault || '';
+}
+
 export const api = {
   health: () => request<HealthInfo>('/api/health'),
+
+  listNotifications: async () =>
+    (await request<{ notifications?: NotificationItem[] }>('/api/notifications')).notifications ?? [],
+  readNotification: (id: string) =>
+    request<{ notification?: NotificationItem; ok?: boolean }>(`/api/notifications/${encodeURIComponent(id)}/read`, {
+      method: 'POST',
+    }),
+  readAllNotifications: () =>
+    request<{ ok: boolean }>('/api/notifications/read-all', {
+      method: 'POST',
+    }),
 
   getConfig: () => request<ConfigResponse>('/api/config'),
   updateConfig: (cfg: CoveConfig) =>
@@ -85,6 +128,54 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(cfg),
     }),
+  setDataDir: (dataDir: string, markOnboarded = true) =>
+    request<ConfigResponse & { relocated: boolean }>('/api/system/data-dir', {
+      method: 'POST',
+      body: JSON.stringify({ dataDir, markOnboarded }),
+    }),
+  shutdownServer: () =>
+    request<{ shuttingDown: boolean }>('/api/system/shutdown', {
+      method: 'POST',
+    }),
+  listSkills: () =>
+    request<{ skills: SkillItem[]; templates: PromptTemplateItem[]; skillsDir: string }>('/api/skills'),
+  createSkill: (id: string, content: string) =>
+    request<{ skill: SkillItem }>('/api/skills', {
+      method: 'POST',
+      body: JSON.stringify({ id, content }),
+    }),
+  updateSkill: (id: string, patch: { enabled?: boolean; content?: string }) =>
+    request<{ skill?: SkillItem; config?: CoveConfig }>(`/api/skills/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+  deleteSkill: (id: string) =>
+    request<{ reset?: boolean; deleted?: boolean }>(`/api/skills/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  getLeadMemory: (repoId: string) =>
+    request<{ repoId: string; memory: string; path: string }>(
+      `/api/repos/${encodeURIComponent(repoId)}/lead/memory`,
+    ),
+  putLeadMemory: (repoId: string, memory: string) =>
+    request<{ repoId: string; memory: string }>(
+      `/api/repos/${encodeURIComponent(repoId)}/lead/memory`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ memory }),
+      },
+    ),
+  uploadAvatar: async (role: 'lead' | 'user' | 'worker', file: File) => {
+    const form = new FormData();
+    form.append('file', file, file.name || `${role}-avatar.png`);
+    return request<{ role: string; url: string; config: CoveConfig }>(
+      `/api/avatars/${encodeURIComponent(role)}`,
+      {
+        method: 'POST',
+        body: form,
+      },
+    );
+  },
 
   listRepos: async () => (await request<{ repos?: Repo[] }>('/api/repos')).repos ?? [],
   addRepo: async (rootPath: string, name?: string) =>
@@ -125,10 +216,30 @@ export const api = {
         `/api/repos/${encodeURIComponent(repoId)}/files?q=${encodeURIComponent(q)}`,
       )
     ).files ?? [],
-  readRepoFile: (repoId: string, path: string) =>
-    request<WorkspaceFileContent>(
-      `/api/repos/${encodeURIComponent(repoId)}/file?path=${encodeURIComponent(path)}`,
+  readRepoFile: (repoId: string, path: string, worktreeId?: string) => {
+    const qs = new URLSearchParams({ path });
+    if (worktreeId) qs.set('worktreeId', worktreeId);
+    return request<WorkspaceFileContent>(`/api/repos/${encodeURIComponent(repoId)}/file?${qs.toString()}`);
+  },
+  listRepoWorkspaces: async (repoId: string) =>
+    (await request<{ worktrees?: WorkspaceCleanupItem[] }>(`/api/repos/${encodeURIComponent(repoId)}/workspaces`))
+      .worktrees ?? [],
+  cleanupRepoWorkspaces: (repoId: string, payload: { worktreeIds?: string[]; force?: boolean; pruneOnly?: boolean }) =>
+    request<{ deletedIds: string[]; failed: { id: string; name: string; error: string }[]; pruned: boolean }>(
+      `/api/repos/${encodeURIComponent(repoId)}/cleanup`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
     ),
+
+  listFS: (path = '') =>
+    request<FSListResult>(`/api/fs/list${path ? `?path=${encodeURIComponent(path)}` : ''}`),
+  pickFolder: (initialPath?: string) =>
+    request<{ path: string; cancelled: boolean }>('/api/fs/pick-folder', {
+      method: 'POST',
+      body: JSON.stringify({ initialPath: initialPath || '' }),
+    }),
 
   listWorktrees: async (repoId?: string) => {
     const q = repoId ? `?repoId=${encodeURIComponent(repoId)}` : '';
@@ -145,10 +256,17 @@ export const api = {
     request<{ deleted: boolean }>(`/api/worktrees/${encodeURIComponent(id)}?force=${force ? 'true' : 'false'}`, {
       method: 'DELETE',
     }),
-  listChanges: async (worktreeId: string) =>
-    (await request<{ files?: FileChange[] }>(`/api/worktrees/${encodeURIComponent(worktreeId)}/diff`)).files ?? [],
-  getFileDiff: (worktreeId: string, file: string) =>
-    request<DiffResult>(`/api/worktrees/${encodeURIComponent(worktreeId)}/diff?file=${encodeURIComponent(file)}`),
+  listChanges: async (worktreeId: string, scope: 'working' | 'branch' = 'working') =>
+    (
+      await request<{ files?: FileChange[] }>(
+        `/api/worktrees/${encodeURIComponent(worktreeId)}/diff${scope === 'branch' ? '?scope=branch' : ''}`,
+      )
+    ).files ?? [],
+  getFileDiff: (worktreeId: string, file: string, scope: 'working' | 'branch' = 'working') => {
+    const qs = new URLSearchParams({ file });
+    if (scope === 'branch') qs.set('scope', 'branch');
+    return request<DiffResult>(`/api/worktrees/${encodeURIComponent(worktreeId)}/diff?${qs.toString()}`);
+  },
   searchWorktreeFiles: async (worktreeId: string, q = '') =>
     (
       await request<{ files?: WorkspaceFileEntry[] }>(
@@ -187,7 +305,13 @@ export const api = {
       body: JSON.stringify({ prompt }),
     }),
 
-  listAdapters: async () => (await request<{ adapters?: AdapterStatus[] }>('/api/adapters')).adapters ?? [],
+  listAdapters: async (refresh = false) =>
+    (await request<{ adapters?: AdapterStatus[] }>(`/api/adapters${refresh ? '?refresh=1' : ''}`)).adapters ?? [],
+  refreshAdapterModels: async (id: string) =>
+    request<{ catalog: ModelCatalog; adapters: AdapterStatus[] }>(
+      `/api/adapters/${encodeURIComponent(id)}/models/refresh`,
+      { method: 'POST' },
+    ),
   saveAdapter: async (adapter: AdapterConfig) =>
     (
       await request<{ adapter: AdapterConfig; adapters: AdapterStatus[] }>(
@@ -224,6 +348,7 @@ export const api = {
     model?: string;
     permissionMode?: PermissionMode;
     effort?: EffortLevel;
+    contextWindow?: number;
     cols?: number;
     rows?: number;
   }) =>
@@ -255,9 +380,19 @@ export const api = {
     request<{ stopped: boolean; session: Session }>(`/api/sessions/${encodeURIComponent(id)}/stop`, {
       method: 'POST',
     }),
+  compactSession: (id: string) =>
+    request<{ session: Session; memory: string; message: ChatMessage }>(
+      `/api/sessions/${encodeURIComponent(id)}/compact`,
+      { method: 'POST' },
+    ),
   deleteSession: (id: string) =>
     request<{ deleted: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, {
       method: 'DELETE',
+    }),
+  summarizeSessionTitle: (id: string, prompt: string, updateWorktree = false) =>
+    request<{ scheduled: boolean }>(`/api/sessions/${encodeURIComponent(id)}/summarize-title`, {
+      method: 'POST',
+      body: JSON.stringify({ prompt, updateWorktree }),
     }),
 
   uploadAttachment: async (sessionId: string, file: File): Promise<AttachmentItem> => {
@@ -275,6 +410,15 @@ export const api = {
 
   listMessages: async (sessionId: string) =>
     (await request<{ messages?: ChatMessage[] }>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`)).messages ?? [],
+  listMessagesWithState: async (sessionId: string) => {
+    const res = await request<{ messages?: ChatMessage[]; activeTurn?: LiveTurnSnapshot }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/messages`,
+    );
+    return {
+      messages: res.messages ?? [],
+      activeTurn: res.activeTurn ?? null,
+    };
+  },
   sendMessage: (
     sessionId: string,
     prompt: string,

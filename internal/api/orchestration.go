@@ -1,11 +1,14 @@
 package api
 
 import (
+	"bufio"
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -13,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"cove/internal/adapter"
 	"cove/internal/chat"
 	"cove/internal/config"
 	"cove/internal/git"
@@ -37,7 +41,7 @@ func (s *Server) resolveAdapterForLead(preferredID string) (config.AdapterConfig
 			return ad, true
 		}
 	}
-	for _, fallback := range []string{"claude-deepseek", "claude", "trae", "codex", "gemini", "shell"} {
+	for _, fallback := range []string{"claude", "codebuddy", "codex", "gemini", "trae", "opencode", "claude-deepseek", "shell"} {
 		if ad, ok := s.cfgMgr.GetAdapter(fallback); ok {
 			return ad, true
 		}
@@ -144,12 +148,16 @@ func (s *Server) handleEnsureRepoLead(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Ensure internal lead worktree anchored to repo.RootPath exists.
+	leadName := s.cfgMgr.Get().LeadDisplayName
+	if leadName == "" {
+		leadName = "Lead"
+	}
 	leadWt, err := s.store.FindLeadWorktree(r.Context(), repo.ID)
 	if errors.Is(err, sql.ErrNoRows) {
 		leadWt = store.Worktree{
 			ID:        "wt_lead_" + repo.ID,
 			RepoID:    repo.ID,
-			Name:      "主控 Agent",
+			Name:      leadName,
 			Branch:    repo.DefaultBranch,
 			Path:      repo.RootPath,
 			IsLead:    true,
@@ -250,12 +258,13 @@ func (s *Server) handleEnsureRepoLead(w http.ResponseWriter, r *http.Request) {
 		ID:             sessID,
 		WorktreeID:     leadWt.ID,
 		AdapterID:      ad.ID,
-		Title:          "主控 Agent",
+		Title:          leadName,
 		Status:         "idle",
 		Mode:           "chat",
 		Model:          model,
 		PermissionMode: permMode,
 		Effort:         "medium",
+		ContextWindow:  128000,
 		TodosJSON:      "[]",
 		Role:           "lead",
 		LogPath:        filepath.Join(s.cfgMgr.LogsDir(), sessID+".log"),
@@ -285,6 +294,7 @@ func (s *Server) handleCreateWorker(w http.ResponseWriter, r *http.Request) {
 		Model           string `json:"model"`
 		PermissionMode  string `json:"permissionMode"`
 		Effort          string `json:"effort"`
+		ContextWindow   *int   `json:"contextWindow"`
 		Prompt          string `json:"prompt"`
 	}
 	if err := decodeJSON(w, r, &body); err != nil {
@@ -387,9 +397,37 @@ func (s *Server) handleCreateWorker(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Resolve inheritance source: explicit parentSess first, otherwise the repo's Lead session.
+	inheritSess := parentSess
+	if inheritSess == nil {
+		if leadWt, lErr := s.store.FindLeadWorktree(r.Context(), repo.ID); lErr == nil {
+			if ls, sErr := s.store.FindLeadSession(r.Context(), leadWt.ID); sErr == nil {
+				inheritSess = &ls
+				if parentSessionID == "" {
+					parentSessionID = ls.ID
+				}
+			}
+		}
+	}
+
+	cfg := s.cfgMgr.Get()
+	isFixed := cfg.WorkerModelStrategy == "fixed"
 	adapterID := strings.TrimSpace(body.AdapterID)
-	if adapterID == "" && parentSess != nil {
-		adapterID = parentSess.AdapterID
+	model := strings.TrimSpace(body.Model)
+	explicitAgent := adapterID != ""
+	explicitModel := model != ""
+
+	// Apply configured Worker model strategy when caller did not explicitly specify --agent / --model.
+	if !explicitAgent && isFixed && strings.TrimSpace(cfg.WorkerDefaultAdapterID) != "" {
+		if _, ok := s.cfgMgr.GetAdapter(cfg.WorkerDefaultAdapterID); ok {
+			adapterID = strings.TrimSpace(cfg.WorkerDefaultAdapterID)
+			if !explicitModel {
+				model = strings.TrimSpace(cfg.WorkerDefaultModel)
+			}
+		}
+	}
+	if adapterID == "" && inheritSess != nil {
+		adapterID = inheritSess.AdapterID
 	}
 	if adapterID == "" {
 		adapterID = repo.LeadAdapterID
@@ -402,28 +440,60 @@ func (s *Server) handleCreateWorker(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	model := strings.TrimSpace(body.Model)
-	if model == "" && parentSess != nil && parentSess.AdapterID == ad.ID {
-		model = parentSess.Model
+	if model == "" && !explicitAgent && isFixed && strings.TrimSpace(cfg.WorkerDefaultModel) != "" {
+		if cfg.WorkerDefaultAdapterID == "" || ad.ID == strings.TrimSpace(cfg.WorkerDefaultAdapterID) {
+			model = strings.TrimSpace(cfg.WorkerDefaultModel)
+		}
+	}
+	if model == "" && inheritSess != nil && inheritSess.AdapterID == ad.ID {
+		model = inheritSess.Model
 	}
 	if model == "" {
 		model = ad.DefaultModel
 	}
 
+	// Permission mode: explicit body > fixed worker default > Lead session > global default > bypassPermissions
 	permMode := strings.TrimSpace(body.PermissionMode)
 	if !store.IsValidPermissionMode(permMode) {
-		cfgPerm := s.cfgMgr.Get().DefaultPermissionMode
-		if store.IsValidPermissionMode(cfgPerm) {
-			permMode = cfgPerm
-		} else if parentSess != nil && store.IsValidPermissionMode(parentSess.PermissionMode) {
-			permMode = parentSess.PermissionMode
+		if isFixed && store.IsValidPermissionMode(cfg.WorkerDefaultPermissionMode) {
+			permMode = cfg.WorkerDefaultPermissionMode
+		} else if inheritSess != nil && store.IsValidPermissionMode(inheritSess.PermissionMode) {
+			permMode = inheritSess.PermissionMode
+		} else if store.IsValidPermissionMode(cfg.DefaultPermissionMode) {
+			permMode = cfg.DefaultPermissionMode
 		} else {
 			permMode = "bypassPermissions"
 		}
 	}
+
+	// Effort: explicit body > fixed worker default > Lead session > medium
 	effort := strings.TrimSpace(body.Effort)
 	if !store.IsValidEffort(effort) {
-		effort = "medium"
+		if isFixed && store.IsValidEffort(cfg.WorkerDefaultEffort) {
+			effort = cfg.WorkerDefaultEffort
+		} else if inheritSess != nil && store.IsValidEffort(inheritSess.Effort) {
+			effort = inheritSess.Effort
+		} else {
+			effort = "medium"
+		}
+	}
+
+	// ContextWindow: explicit body > fixed worker default (-1 => 0 auto, >0 => tokens) > Lead session > 128000
+	contextWindow := 128000
+	if body.ContextWindow != nil {
+		if *body.ContextWindow >= 0 {
+			contextWindow = *body.ContextWindow
+		} else {
+			contextWindow = 0
+		}
+	} else if isFixed && cfg.WorkerDefaultContextWindow != 0 {
+		if cfg.WorkerDefaultContextWindow < 0 {
+			contextWindow = 0
+		} else {
+			contextWindow = cfg.WorkerDefaultContextWindow
+		}
+	} else if inheritSess != nil {
+		contextWindow = inheritSess.ContextWindow
 	}
 
 	sessID := "sess_" + uuid.NewString()[:12]
@@ -438,6 +508,7 @@ func (s *Server) handleCreateWorker(w http.ResponseWriter, r *http.Request) {
 		Model:           model,
 		PermissionMode:  permMode,
 		Effort:          effort,
+		ContextWindow:   contextWindow,
 		TodosJSON:       "[]",
 		Role:            "worker",
 		ParentSessionID: parentSessionID,
@@ -574,6 +645,21 @@ func (s *Server) handleGetWorker(w http.ResponseWriter, r *http.Request) {
 	if msgs == nil {
 		msgs = []store.Message{}
 	}
+	if s.chatRun != nil {
+		if snap, ok := s.chatRun.ActiveTurnSnapshot(sess.ID); ok {
+			for i := range msgs {
+				if msgs[i].ID == snap.MessageID {
+					if len(snap.Content) >= len(msgs[i].Content) {
+						msgs[i].Content = snap.Content
+					}
+					if snap.StepsJSON != "" && snap.StepsJSON != "[]" && len(snap.StepsJSON) >= len(msgs[i].StepsJSON) {
+						msgs[i].StepsJSON = snap.StepsJSON
+					}
+					break
+				}
+			}
+		}
+	}
 
 	changes, _ := s.gitMgr.ListChanges(r.Context(), wt.Path)
 	if changes == nil {
@@ -675,4 +761,244 @@ func truncateSummary(s string, maxRunes int) string {
 		return joined
 	}
 	return string(runes[:maxRunes]) + "…"
+}
+
+// handleCompactSession summarizes recent conversation context into a concise handoff memory
+// (persisted to <dataDir>/leads/<repoId>/MEMORY.md for Lead sessions), clears cli_session and
+// context_tokens so the next turn starts cleanly with low token usage, and appends a system card.
+func (s *Server) handleCompactSession(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	sess, err := s.store.GetSession(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "session not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	wt, err := s.store.GetWorktree(r.Context(), sess.WorktreeID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "worktree not found")
+		return
+	}
+
+	// Stop any active run before compacting.
+	if s.chatRun != nil {
+		s.chatRun.Stop(sess.ID)
+	}
+
+	msgs, _ := s.store.ListMessages(r.Context(), sess.ID)
+	prevMemory := ""
+	if sess.Role == "lead" && s.chatRun != nil {
+		prevMemory = s.chatRun.ReadLeadMemory(wt.RepoID)
+	}
+
+	// Collect active/recent sub-workers snapshot when compacting Lead.
+	var workerLines []string
+	if sess.Role == "lead" {
+		if wSessions, wErr := s.store.ListWorkerSessions(r.Context(), wt.RepoID, ""); wErr == nil {
+			for i, ws := range wSessions {
+				if i >= 8 {
+					break
+				}
+				wBranch := ""
+				if wwt, err := s.store.GetWorktree(r.Context(), ws.WorktreeID); err == nil {
+					wBranch = wwt.Branch
+				}
+				workerLines = append(workerLines, fmt.Sprintf("- %s [%s] 分支=%s", ws.Title, ws.Status, wBranch))
+			}
+		}
+	}
+
+	summary := s.generateContextHandoff(r.Context(), sess, prevMemory, msgs, workerLines)
+	if sess.Role == "lead" && s.chatRun != nil && summary != "" {
+		_ = s.chatRun.WriteLeadMemory(wt.RepoID, summary)
+	}
+
+	emptyCLI := ""
+	zeroTok := 0
+	updated, err := s.store.UpdateSession(r.Context(), sess.ID, store.SessionPatch{
+		CLISession:    &emptyCLI,
+		ContextTokens: &zeroTok,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	noticeContent := "已压缩上下文并开启新轮次（底层 CLI 会话已重置，保留以下交接记忆）：\n\n" + summary
+	if sess.Role != "lead" {
+		noticeContent = "已重置底层会话上下文，后续对话将从干净上下文继续（历史记录已保留）。"
+	}
+	sysMsg := store.Message{
+		ID:              "msg_" + uuid.NewString()[:12],
+		SessionID:       sess.ID,
+		Role:            "system",
+		Content:         noticeContent,
+		StepsJSON:       "[]",
+		ActionsJSON:     "[]",
+		AttachmentsJSON: "[]",
+		UsageJSON:       "{}",
+		Model:           "context-compact",
+		CreatedAt:       time.Now().UnixMilli(),
+	}
+	_ = s.store.CreateMessage(r.Context(), sysMsg)
+
+	s.events.Publish("session.updated", updated)
+	s.events.Publish("chat.message", sysMsg)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session": updated,
+		"memory":  summary,
+		"message": sysMsg,
+	})
+}
+
+func (s *Server) generateContextHandoff(ctx context.Context, sess store.Session, prevMemory string, msgs []store.Message, workerLines []string) string {
+	// Build a compact transcript excerpt (last 16 messages, bounded chars).
+	start := 0
+	if len(msgs) > 16 {
+		start = len(msgs) - 16
+	}
+	var transcript strings.Builder
+	for _, m := range msgs[start:] {
+		c := strings.TrimSpace(m.Content)
+		if c == "" {
+			continue
+		}
+		transcript.WriteString(fmt.Sprintf("[%s] %s\n", m.Role, truncateSummary(c, 360)))
+	}
+
+	// Attempt LLM-backed concise summary when there is actual conversation/memory history and adapter is not raw shell.
+	if (transcript.Len() > 0 || prevMemory != "" || len(workerLines) > 0) {
+		if ad, ok := s.cfgMgr.GetAdapter(sess.AdapterID); ok && adapter.EffectiveKind(ad) != "shell" {
+		sumCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+		defer cancel()
+
+		var prompt strings.Builder
+		prompt.WriteString("请将以下项目主控对话记录压缩提炼为一份不超过 500 字的简体中文交接记忆（Markdown 列表格式），包含四部分：\n")
+		prompt.WriteString("1. 项目目标与当前阶段\n2. 已拍板的关键决策与文件路径\n3. 近期子 Worker / 分支状态\n4. 下一步待办\n")
+		prompt.WriteString("严格要求：不要调用任何工具，直接输出提炼后的 Markdown 内容。\n\n")
+		if prevMemory != "" {
+			prompt.WriteString("【既有交接记忆】\n" + truncateSummary(prevMemory, 800) + "\n\n")
+		}
+		if len(workerLines) > 0 {
+			prompt.WriteString("【最近子 Worker】\n" + strings.Join(workerLines, "\n") + "\n\n")
+		}
+		prompt.WriteString("【近期对话】\n" + transcript.String())
+
+		if spec, err := adapter.BuildChatSpecWithOptions(ad, os.TempDir(), adapter.ChatOptions{
+			Prompt:         prompt.String(),
+			Model:          sess.Model,
+			PermissionMode: "plan",
+			Effort:         "low",
+			DisallowedTools: []string{
+				"Bash", "PowerShell", "Read", "Edit", "Write", "NotebookEdit",
+				"Glob", "Grep", "Agent", "Task", "Skill", "WebFetch", "WebSearch",
+			},
+		}); err == nil {
+			cmd := exec.CommandContext(sumCtx, spec.Executable, spec.Args...)
+			cmd.Dir = spec.Cwd
+			cmd.Env = spec.Env
+			hideCmdWindow(cmd)
+			if outBytes, runErr := cmd.Output(); runErr == nil || len(outBytes) > 0 {
+				parser := chat.NewStreamParser(spec.Kind)
+				var sb strings.Builder
+				sc := bufio.NewScanner(strings.NewReader(string(outBytes)))
+				sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
+				for sc.Scan() {
+					parsed := parser.ParseLine(sc.Text())
+					if parsed.ReplaceText != "" {
+						sb.Reset()
+						sb.WriteString(parsed.ReplaceText)
+					} else if parsed.TextDelta != "" {
+						sb.WriteString(parsed.TextDelta)
+					}
+				}
+					if trimmed := strings.TrimSpace(sb.String()); len([]rune(trimmed)) >= 16 {
+						return trimmed
+					}
+				}
+			}
+		}
+	}
+
+	// Deterministic local fallback summary (instant, zero failure).
+	var fb strings.Builder
+	fb.WriteString("### 项目交接摘要（自动提取）\n")
+	if prevMemory != "" {
+		fb.WriteString("- 既有记忆：" + truncateSummary(prevMemory, 260) + "\n")
+	}
+	if len(workerLines) > 0 {
+		fb.WriteString("- 近期子 Worker：\n")
+		for _, wl := range workerLines {
+			fb.WriteString("  " + wl + "\n")
+		}
+	}
+	recentAdded := 0
+	for i := len(msgs) - 1; i >= 0 && recentAdded < 4; i-- {
+		if msgs[i].Role == "system" {
+			continue
+		}
+		txt := truncateSummary(msgs[i].Content, 160)
+		if txt == "" {
+			continue
+		}
+		fb.WriteString(fmt.Sprintf("- [%s] %s\n", msgs[i].Role, txt))
+		recentAdded++
+	}
+	return strings.TrimSpace(fb.String())
+}
+
+func (s *Server) handleGetLeadMemory(w http.ResponseWriter, r *http.Request) {
+	repoID := r.PathValue("id")
+	if _, err := s.store.GetRepo(r.Context(), repoID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "repo not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	mem := ""
+	memPath := ""
+	if s.chatRun != nil {
+		mem = s.chatRun.ReadLeadMemory(repoID)
+		memPath = s.chatRun.LeadMemoryPath(repoID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"repoId": repoID,
+		"memory": mem,
+		"path":   memPath,
+	})
+}
+
+func (s *Server) handlePutLeadMemory(w http.ResponseWriter, r *http.Request) {
+	repoID := r.PathValue("id")
+	if _, err := s.store.GetRepo(r.Context(), repoID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "repo not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	var body struct {
+		Memory string `json:"memory"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if s.chatRun != nil {
+		if err := s.chatRun.WriteLeadMemory(repoID, body.Memory); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"repoId": repoID,
+		"memory": strings.TrimSpace(body.Memory),
+	})
 }

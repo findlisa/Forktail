@@ -4,12 +4,12 @@ import {
   FileDiff,
   GitBranch,
   Moon,
+  PlusCircle,
   Search,
   Settings,
   Sun,
-  Terminal,
 } from 'lucide-react';
-import type { Repo, ThemeMode, ViewMode, Worktree } from '../types';
+import type { Repo, ThemeMode, Worktree } from '../types';
 
 interface CommandItem {
   id: string;
@@ -24,13 +24,13 @@ interface CommandPaletteProps {
   repos: Repo[];
   worktrees: Worktree[];
   theme: ThemeMode;
-  viewMode: ViewMode;
   diffOpen: boolean;
+  leadDisplayName?: string;
+  onOpenNewTask: () => void;
   onSelectWorktree: (wtId: string) => void;
   onSelectLead: (repo: Repo) => void;
   onToggleDiff: () => void;
   onToggleTheme: () => void;
-  onToggleViewMode: () => void;
   onOpenSettings: () => void;
   onClose: () => void;
 }
@@ -39,13 +39,13 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   repos,
   worktrees,
   theme,
-  viewMode,
   diffOpen,
+  leadDisplayName = 'Lead',
+  onOpenNewTask,
   onSelectWorktree,
   onSelectLead,
   onToggleDiff,
   onToggleTheme,
-  onToggleViewMode,
   onOpenSettings,
   onClose,
 }) => {
@@ -62,16 +62,16 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const items = useMemo<CommandItem[]>(() => {
     const list: CommandItem[] = [
       {
-        id: 'action-view-mode',
-        label: viewMode === 'chat' ? '切换到原始终端视图 (xterm.js)' : '切换到 Chat 对话视图',
-        subtitle: `当前: ${viewMode === 'chat' ? 'Chat 视图' : '原始终端'}`,
+        id: 'action-new-task',
+        label: '新建任务 (Ctrl+N)',
+        subtitle: '打开任务首屏，选择项目与分支快速启动',
         group: '工作台操作',
-        icon: <Terminal size={14} />,
-        action: onToggleViewMode,
+        icon: <PlusCircle size={14} />,
+        action: onOpenNewTask,
       },
       {
         id: 'action-diff',
-        label: diffOpen ? '收起 Git Diff 抽屉 (Ctrl+D)' : '展开 Git Diff 抽屉 (Ctrl+D)',
+        label: diffOpen ? '关闭 Git Diff 审查 (Ctrl+D)' : '打开 Git Diff 审查 (Ctrl+D)',
         group: '工作台操作',
         icon: <FileDiff size={14} />,
         action: onToggleDiff,
@@ -85,7 +85,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       },
       {
         id: 'action-settings',
-        label: '打开设置（常规 / CLI & 模型预设）',
+        label: '打开设置（外观 / 字体 / CLI / 通知）',
         group: '工作台操作',
         icon: <Settings size={14} />,
         action: onOpenSettings,
@@ -95,9 +95,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     for (const repo of repos) {
       list.push({
         id: `lead-${repo.id}`,
-        label: `${repo.name} · 主控 Agent`,
-        subtitle: repo.leadModel || repo.leadAdapterId || 'claude-deepseek',
-        group: '项目主控',
+        label: `${repo.name} · ${leadDisplayName}`,
+        subtitle: repo.leadModel || repo.leadAdapterId || 'claude',
+        group: leadDisplayName,
         icon: <Crown size={14} />,
         action: () => onSelectLead(repo),
       });
@@ -119,16 +119,16 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     return list;
   }, [
     diffOpen,
+    leadDisplayName,
+    onOpenNewTask,
     onOpenSettings,
     onSelectLead,
     onSelectWorktree,
     onToggleDiff,
     onToggleTheme,
-    onToggleViewMode,
     repoMap,
     repos,
     theme,
-    viewMode,
     worktrees,
   ]);
 
@@ -154,24 +154,23 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center pt-[12vh] px-4"
-      style={{ background: 'rgba(15, 23, 42, 0.36)' }}
+      className="fixed inset-0 z-50 flex items-start justify-center pt-[12vh] px-4 backdrop-blur-[2px]"
+      style={{ background: 'var(--backdrop)' }}
       onMouseDown={onClose}
     >
       <div
-        className="w-full max-w-xl rounded-2xl border overflow-hidden"
+        className="cove-pop w-full max-w-[540px] rounded-2xl overflow-hidden"
         style={{
           background: 'var(--bg-elevated)',
-          borderColor: 'var(--border-strong)',
           boxShadow: 'var(--shadow-modal)',
         }}
         onMouseDown={(e) => e.stopPropagation()}
       >
         <div
-          className="px-3.5 py-2.5 flex items-center gap-2.5 border-b"
+          className="px-4 py-3 flex items-center gap-3 border-b"
           style={{ borderColor: 'var(--border)' }}
         >
-          <Search size={15} style={{ color: 'var(--text-muted)' }} />
+          <Search size={15.5} style={{ color: 'var(--text-muted)' }} />
           <input
             ref={inputRef}
             type="text"
@@ -191,19 +190,14 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                 onClose();
               }
             }}
-            placeholder="搜索 Worktree、启动 Agent、切换 Chat/原始终端 或 主题..."
-            className="flex-1 bg-transparent outline-none text-[13.5px]"
+            placeholder="搜索 Worktree、新建任务、切换主题或打开设置..."
+            className="flex-1 bg-transparent outline-none text-[14px]"
             style={{ color: 'var(--text-primary)' }}
           />
-          <kbd
-            className="text-[10.5px] font-mono px-1.5 py-0.5 rounded border"
-            style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
-          >
-            ESC
-          </kbd>
+          <span className="cove-kbd">ESC</span>
         </div>
 
-        <div className="max-h-[55vh] overflow-y-auto p-1.5">
+        <div className="max-h-[55vh] overflow-y-auto p-2 space-y-0.5">
           {filtered.length === 0 ? (
             <div className="py-8 text-center text-[12.5px]" style={{ color: 'var(--text-muted)' }}>
               没有匹配的命令
@@ -215,15 +209,19 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                 type="button"
                 onClick={() => runItem(item)}
                 onMouseEnter={() => setSelectedIdx(idx)}
-                className="w-full flex items-center justify-between gap-3 px-3 py-2 rounded-lg text-left cursor-pointer"
+                className="w-full flex items-center justify-between gap-3 px-2.5 py-2 rounded-lg text-left cursor-pointer transition-colors"
                 style={{
-                  background: idx === selectedIdx ? 'var(--bg-active)' : 'transparent',
+                  background: idx === selectedIdx ? 'var(--bg-hover)' : 'transparent',
                 }}
               >
                 <div className="flex items-center gap-2.5 min-w-0">
-                  <span style={{ color: 'var(--accent)' }}>{item.icon}</span>
+                  <span style={{ color: idx === selectedIdx ? 'var(--accent)' : 'var(--text-muted)' }}>
+                    {item.icon}
+                  </span>
                   <div className="min-w-0">
-                    <div className="text-[13px] font-medium truncate">{item.label}</div>
+                    <div className="text-[13px] font-medium truncate" style={{ color: 'var(--text-primary)' }}>
+                      {item.label}
+                    </div>
                     {item.subtitle && (
                       <div className="text-[11px] font-mono truncate" style={{ color: 'var(--text-muted)' }}>
                         {item.subtitle}
@@ -232,7 +230,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                   </div>
                 </div>
                 <span
-                  className="text-[10.5px] px-1.5 py-0.5 rounded shrink-0"
+                  className="text-[10.5px] px-1.5 py-0.5 rounded-md shrink-0"
                   style={{ background: 'var(--bg-surface)', color: 'var(--text-muted)' }}
                 >
                   {item.group}

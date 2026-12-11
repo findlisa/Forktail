@@ -1,23 +1,22 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
+  ArrowLeft,
+  ArrowUpRight,
   Bot,
-  Command,
-  Crown,
   FileDiff,
-  FolderGit2,
   GitBranch,
   ListChecks,
   Moon,
-  PanelLeftClose,
   PanelLeftOpen,
-  Plus,
+  Search,
   Settings,
   Sun,
   X,
 } from 'lucide-react';
 import { api, bootstrapAuth, wsURL } from './api';
 import type {
+  AccentPreset,
   AdapterConfig,
   AdapterStatus,
   AttachmentItem,
@@ -26,30 +25,37 @@ import type {
   CoveConfig,
   EffortLevel,
   FileChange,
+  FontPreset,
   LiveProgress,
   MessageAction,
+  NotificationItem,
   PermissionMode,
   Repo,
   ServerEvent,
   Session,
   ThemeMode,
   TodoItem,
-  ViewMode,
   WorkerSummary,
   WorkspaceFileEntry,
   Worktree,
 } from './types';
 import { Sidebar } from './components/Sidebar';
+import { CoveLogo } from './components/CoveLogo';
 import { ChatPane } from './components/ChatPane';
 import { ChatComposer } from './components/ChatComposer';
 import { TaskChecklist } from './components/TaskChecklist';
-import { TerminalPane } from './components/TerminalPane';
-import { DiffDrawer } from './components/DiffDrawer';
 import { FilePreviewDrawer } from './components/FilePreviewDrawer';
-import { LeadWorkersStrip } from './components/LeadWorkersStrip';
+import { DiffModal } from './components/DiffModal';
+import { NewTaskHome, type LaunchTaskPayload } from './components/NewTaskHome';
+import { DEFAULT_CONTEXT_WINDOW } from './components/ModelPickerPopover';
+import { ConfirmModal, type ConfirmDialogState } from './components/ConfirmModal';
+import { NotificationBell } from './components/NotificationBell';
 import { SettingsModal } from './components/SettingsModal';
+import { FirstRunModal } from './components/FirstRunModal';
+import { LeadMemoryModal } from './components/LeadMemoryModal';
 import { CommandPalette } from './components/CommandPalette';
-import { AddRepoModal, NewWorktreeModal } from './components/RepoModals';
+import { AddRepoModal, WorkspaceCleanupModal } from './components/RepoModals';
+import { playGentleChime } from './sound';
 
 export const App: React.FC = () => {
   const [booting, setBooting] = useState(true);
@@ -67,12 +73,28 @@ export const App: React.FC = () => {
 
   // UI state
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    try {
+      const saved = Number.parseInt(window.localStorage.getItem('cove.sidebarWidth') || '', 10);
+      if (saved >= 200 && saved <= 420) return saved;
+    } catch {
+      // ignore
+    }
+    return 244;
+  });
+  const [resizingSidebar, setResizingSidebar] = useState(false);
+  const [newTaskOpen, setNewTaskOpen] = useState(false);
+  const [newTaskRepoId, setNewTaskRepoId] = useState<string | null>(null);
   const [diffOpen, setDiffOpen] = useState(false);
+  const [diffInitialFile, setDiffInitialFile] = useState<string | null>(null);
   const [todosOpen, setTodosOpen] = useState(true);
   const [chatScrolledUp, setChatScrolledUp] = useState(false);
   const [scrollToBottomSignal, setScrollToBottomSignal] = useState(0);
   const [previewFilePath, setPreviewFilePath] = useState<string | null>(null);
-  const [selectedRepoFilter, setSelectedRepoFilter] = useState<string | 'all'>('all');
+  const [previewFileRepoId, setPreviewFileRepoId] = useState<string | null>(null);
+  const [previewFileWorktreeId, setPreviewFileWorktreeId] = useState<string | null>(null);
+  const [compactingSessionId, setCompactingSessionId] = useState<string | null>(null);
+  const [leadMemoryRepoId, setLeadMemoryRepoId] = useState<string | null>(null);
   const [activeWorktreeId, setActiveWorktreeId] = useState<string | null>(null);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
 
@@ -81,37 +103,61 @@ export const App: React.FC = () => {
   const [diffLoading, setDiffLoading] = useState(false);
   const [changeCounts, setChangeCounts] = useState<Record<string, number>>({});
   const [leadWorkers, setLeadWorkers] = useState<WorkerSummary[]>([]);
-  const [leadWorkersLoading, setLeadWorkersLoading] = useState(false);
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
 
   // Modals
   const [showSettings, setShowSettings] = useState(false);
   const [showPalette, setShowPalette] = useState(false);
   const [showAddRepo, setShowAddRepo] = useState(false);
-  const [newWorktreeRepo, setNewWorktreeRepo] = useState<Repo | null>(null);
+  const [cleanupRepo, setCleanupRepo] = useState<Repo | null>(null);
+  const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
 
   // Composer
   const [prompt, setPrompt] = useState('');
   const [sending, setSending] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [attachmentsBySession, setAttachmentsBySession] = useState<Record<string, AttachmentItem[]>>({});
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ message: string; actionLabel?: string; onAction?: () => void } | null>(null);
 
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const textareaRef = useRef<HTMLDivElement>(null);
   const activeRepoIdRef = useRef<string | null>(null);
+  const activeSessionIdRef = useRef<string | null>(null);
   const activeSessionRoleRef = useRef<string | undefined>(undefined);
+  const configRef = useRef<CoveConfig | null>(null);
+  const leadDisplayNameRef = useRef<string>('Lead');
   const refreshLeadWorkersRef = useRef<(repoId?: string | null) => Promise<void>>(async () => {});
-  const showToastRef = useRef<(msg: string) => void>(() => {});
+  const showToastRef = useRef<(msg: string, action?: { label: string; onClick: () => void }) => void>(() => {});
+  const jumpToNotificationRef = useRef<(item: NotificationItem) => void>(() => {});
+  const toastTimerRef = useRef<number | null>(null);
 
   const theme: ThemeMode = configRes?.config.theme ?? 'light';
-  const viewMode: ViewMode = configRes?.config.defaultViewMode ?? 'chat';
+  const fontPreset: FontPreset = configRes?.config.fontPreset ?? 'modern';
+  const accentPreset: AccentPreset = configRes?.config.accentPreset ?? 'indigo';
+  const leadDisplayName: string = (configRes?.config.leadDisplayName || 'Lead').trim() || 'Lead';
+  const leadAvatar = configRes?.config.leadAvatar;
+  const userAvatar = configRes?.config.userAvatar;
+  const workerAvatar = configRes?.config.workerAvatar;
+  const notifyWorkerDone = configRes?.config.notifyWorkerDone ?? false;
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3400);
+  configRef.current = configRes?.config ?? null;
+  leadDisplayNameRef.current = leadDisplayName;
+  activeSessionIdRef.current = activeSessionId;
+
+  const openDiffModal = useCallback((initialFile?: string) => {
+    setDiffInitialFile(initialFile || null);
+    setDiffOpen(true);
+  }, []);
+
+  const showToast = useCallback((msg: string, action?: { label: string; onClick: () => void }) => {
+    setToast({ message: msg, actionLabel: action?.label, onAction: action?.onClick });
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast((cur) => (cur?.message === msg ? null : cur));
+    }, action ? 6500 : 3400);
   }, []);
   showToastRef.current = showToast;
 
-  // Apply light/dark class on <html>
+  // Apply light/dark class, font preset, and accent preset on <html>
   useEffect(() => {
     const root = document.documentElement;
     if (theme === 'dark') {
@@ -119,25 +165,48 @@ export const App: React.FC = () => {
     } else {
       root.classList.remove('dark');
     }
-  }, [theme]);
+    root.dataset.font = fontPreset;
+    root.dataset.accent = accentPreset;
+  }, [theme, fontPreset, accentPreset]);
+
+  // Browser tab title unread badge
+  const unreadAttentionCount = useMemo(
+    () =>
+      notifications.filter(
+        (n) =>
+          !n.read &&
+          (n.kind === 'permission' ||
+            n.kind === 'question' ||
+            n.kind === 'error' ||
+            (notifyWorkerDone && n.kind === 'worker_done')),
+      ).length,
+    [notifications, notifyWorkerDone],
+  );
+
+  useEffect(() => {
+    document.title = unreadAttentionCount > 0 ? `● (${unreadAttentionCount}) Cove` : 'Cove';
+  }, [unreadAttentionCount]);
 
   const loadAll = useCallback(async () => {
-    const [cfg, adList, repoList, wtList, sessList] = await Promise.all([
+    const [cfg, adList, repoList, wtList, sessList, notifList] = await Promise.all([
       api.getConfig(),
       api.listAdapters(),
       api.listRepos(),
       api.listWorktrees(),
       api.listSessions(),
+      api.listNotifications().catch(() => [] as NotificationItem[]),
     ]);
     const safeAdapters = Array.isArray(adList) ? adList : [];
     const safeRepos = Array.isArray(repoList) ? repoList : [];
     const safeWts = Array.isArray(wtList) ? wtList : [];
     const safeSessions = Array.isArray(sessList) ? sessList : [];
+    const safeNotifs = Array.isArray(notifList) ? notifList : [];
     setConfigRes(cfg);
     setAdapters(safeAdapters);
     setRepos(safeRepos);
     setWorktrees(safeWts);
     setSessions(safeSessions);
+    setNotifications(safeNotifs);
     setActiveWorktreeId((prev) => {
       if (prev && safeWts.some((w) => w.id === prev)) return prev;
       return safeWts[0]?.id ?? null;
@@ -237,14 +306,11 @@ export const App: React.FC = () => {
       setLeadWorkers([]);
       return;
     }
-    setLeadWorkersLoading(true);
     try {
       const list = await api.listWorkers({ repoId });
       setLeadWorkers(list);
     } catch {
       // ignore transient errors
-    } finally {
-      setLeadWorkersLoading(false);
     }
   }, []);
 
@@ -254,12 +320,12 @@ export const App: React.FC = () => {
 
   // Load sub-workers when viewing a Lead Agent session
   useEffect(() => {
-    if (activeSession?.role === 'lead' && activeRepo?.id) {
+    if (activeRepo?.id) {
       refreshLeadWorkers(activeRepo.id);
     } else {
       setLeadWorkers([]);
     }
-  }, [activeSession?.role, activeRepo?.id, refreshLeadWorkers]);
+  }, [activeRepo?.id, refreshLeadWorkers]);
 
   // Global /ws/events subscription
   useEffect(() => {
@@ -297,6 +363,9 @@ export const App: React.FC = () => {
       switch (ev.type) {
         case 'session.created':
           setSessions((prev) => (prev.some((s) => s.id === p.id) ? prev : [...prev, p]));
+          if (p.role === 'worker' && activeRepoIdRef.current) {
+            refreshLeadWorkersRef.current(activeRepoIdRef.current);
+          }
           break;
         case 'session.updated':
           setSessions((prev) => prev.map((s) => (s.id === p.id ? p : s)));
@@ -408,8 +477,25 @@ export const App: React.FC = () => {
             );
           }
           setMessagesBySession((prev) => {
-            const list = prev[p.sessionId];
-            if (!list) return prev;
+            const list = prev[p.sessionId] || [];
+            const exists = list.some((m) => m.id === p.messageId);
+            if (!exists) {
+              return {
+                ...prev,
+                [p.sessionId]: [
+                  ...list,
+                  {
+                    id: p.messageId,
+                    sessionId: p.sessionId,
+                    role: 'assistant',
+                    content: p.delta || '',
+                    stepsJson: '[]',
+                    model: '',
+                    createdAt: Date.now(),
+                  },
+                ],
+              };
+            }
             return {
               ...prev,
               [p.sessionId]: list.map((m) =>
@@ -425,9 +511,26 @@ export const App: React.FC = () => {
             );
           }
           setMessagesBySession((prev) => {
-            const list = prev[p.sessionId];
-            if (!list) return prev;
+            const list = prev[p.sessionId] || [];
             const stepsJson = JSON.stringify(p.steps || []);
+            const exists = list.some((m) => m.id === p.messageId);
+            if (!exists) {
+              return {
+                ...prev,
+                [p.sessionId]: [
+                  ...list,
+                  {
+                    id: p.messageId,
+                    sessionId: p.sessionId,
+                    role: 'assistant',
+                    content: '',
+                    stepsJson,
+                    model: '',
+                    createdAt: Date.now(),
+                  },
+                ],
+              };
+            }
             return {
               ...prev,
               [p.sessionId]: list.map((m) => (m.id === p.messageId ? { ...m, stepsJson } : m)),
@@ -464,8 +567,24 @@ export const App: React.FC = () => {
           break;
         case 'worker.completed': {
           const targetRepoId = p.repoId || activeRepoIdRef.current;
-          if (activeSessionRoleRef.current === 'lead' && targetRepoId && targetRepoId === activeRepoIdRef.current) {
+          if (targetRepoId && targetRepoId === activeRepoIdRef.current) {
             refreshLeadWorkersRef.current(targetRepoId);
+          }
+          if (p.sessionId) {
+            const wdItem: NotificationItem = {
+              id: `notif_wd_${p.sessionId}_${Date.now()}`,
+              kind: p.outcome === 'failed' ? 'error' : 'worker_done',
+              sessionId: p.sessionId,
+              worktreeId: p.worktreeId || '',
+              repoId: p.repoId,
+              branch: p.branch,
+              sessionTitle: p.title,
+              sessionRole: 'worker',
+              summary: p.latestSummary || (p.outcome === 'failed' ? '执行失败' : '子 Worker 已完成'),
+              read: false,
+              createdAt: Date.now(),
+            };
+            setNotifications((prev) => [wdItem, ...prev.filter((n) => !(n.sessionId === wdItem.sessionId && !n.read && n.kind === wdItem.kind))].slice(0, 60));
           }
           if (p.title) {
             const statusText = p.outcome === 'failed' ? '执行失败' : p.outcome === 'stopped' ? '已停止' : '已完成';
@@ -473,6 +592,62 @@ export const App: React.FC = () => {
           }
           break;
         }
+        case 'notification.created': {
+          const item = p as NotificationItem;
+          if (!item?.id) break;
+          setNotifications((prev) => [
+            item,
+            ...prev.filter((n) => n.id !== item.id && !(n.sessionId === item.sessionId && !n.read && n.kind === item.kind)),
+          ].slice(0, 60));
+
+          const isAttention = item.kind === 'permission' || item.kind === 'question' || item.kind === 'error';
+          const isBackground = document.hidden || item.sessionId !== activeSessionIdRef.current;
+          if (isAttention && isBackground) {
+            const cfg = configRef.current;
+            const kindLabel = item.kind === 'permission' ? '需要权限审批' : item.kind === 'error' ? '执行出错' : '等你确认';
+            const who = item.sessionRole === 'lead' ? leadDisplayNameRef.current : item.sessionTitle || item.branch || '子 Worker';
+            const titleText = `${item.repoName ? `${item.repoName} · ` : ''}${who} ${kindLabel}`;
+
+            if (cfg?.notifySound) {
+              playGentleChime();
+            }
+            if (cfg?.notifyDesktop && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+              try {
+                const dn = new Notification(titleText, {
+                  body: item.summary || '请点击查看并确认',
+                  tag: `cove-${item.sessionId}`,
+                });
+                dn.onclick = () => {
+                  window.focus();
+                  jumpToNotificationRef.current(item);
+                  dn.close();
+                };
+              } catch {
+                // ignore browser notification failures
+              }
+            }
+            showToastRef.current(titleText, {
+              label: '去确认 →',
+              onClick: () => jumpToNotificationRef.current(item),
+            });
+          }
+          break;
+        }
+        case 'notification.resolved':
+          if (p?.sessionId) {
+            setNotifications((prev) =>
+              prev.map((n) => (n.sessionId === p.sessionId && !n.read ? { ...n, read: true } : n)),
+            );
+          }
+          break;
+        case 'notification.read':
+          if (p?.id) {
+            setNotifications((prev) => prev.map((n) => (n.id === p.id ? { ...n, read: true } : n)));
+          }
+          break;
+        case 'notification.read_all':
+          setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+          break;
         case 'adapters.updated':
           if (Array.isArray(p)) setAdapters(p);
           break;
@@ -492,6 +667,9 @@ export const App: React.FC = () => {
         case 'worktree.created':
           setWorktrees((prev) => (prev.some((w) => w.id === p.id) ? prev : [...prev, p]));
           break;
+        case 'worktree.updated':
+          setWorktrees((prev) => prev.map((w) => (w.id === p.id ? p : w)));
+          break;
         case 'worktree.deleted':
           setWorktrees((prev) => prev.filter((w) => w.id !== p.id));
           setSessions((prev) => prev.filter((s) => s.worktreeId !== p.id));
@@ -507,18 +685,77 @@ export const App: React.FC = () => {
     };
   }, [booting, authError]);
 
-  // Periodically refresh Lead workers while viewing Lead session
+  // Live running sub-workers for the active repo (shown as compact quick-jump pills above composer)
+  const runningWorkers = useMemo(
+    () =>
+      leadWorkers.filter(
+        (w) =>
+          (w.status === 'running' || w.status === 'starting' || w.status === 'waiting') &&
+          w.session.id !== activeSessionId,
+      ),
+    [leadWorkers, activeSessionId],
+  );
+
+  // Periodically refresh workers for active repo while any worker is running or viewing Lead
+  const hasRunningWorker = runningWorkers.length > 0;
   useEffect(() => {
-    if (activeSession?.role !== 'lead' || !activeRepo?.id) return;
+    if (!activeRepo?.id) return;
+    if (!hasRunningWorker && activeSession?.role !== 'lead') return;
     const t = window.setInterval(() => refreshLeadWorkers(activeRepo.id), 4500);
     return () => window.clearInterval(t);
-  }, [activeSession?.role, activeRepo?.id, refreshLeadWorkers]);
+  }, [activeRepo?.id, hasRunningWorker, activeSession?.role, refreshLeadWorkers]);
 
-  // Load persisted messages when switching to a session
+  // Load persisted messages + live activeTurn snapshot when switching to a session,
+  // carefully merging any newer in-flight WebSocket deltas/steps instead of overwriting them.
   const ensureMessagesLoaded = useCallback(async (sessionId: string) => {
     try {
-      const msgs = await api.listMessages(sessionId);
-      setMessagesBySession((prev) => ({ ...prev, [sessionId]: msgs }));
+      const { messages: fetched, activeTurn } = await api.listMessagesWithState(sessionId);
+      setMessagesBySession((prev) => {
+        const existing = prev[sessionId] || [];
+        if (existing.length === 0) {
+          return { ...prev, [sessionId]: fetched };
+        }
+        const existingById = new Map(existing.map((m) => [m.id, m]));
+        const merged = fetched.map((fm) => {
+          const em = existingById.get(fm.id);
+          if (!em) return fm;
+          // If the turn is still streaming (no durationMs yet), never let a stale DB fetch erase newer WS deltas/steps.
+          if (fm.role === 'assistant' && fm.durationMs === undefined) {
+            const content = em.content.length > fm.content.length ? em.content : fm.content;
+            const stepsJson =
+              (em.stepsJson || '[]').length > (fm.stepsJson || '[]').length ? em.stepsJson : fm.stepsJson;
+            return { ...fm, content, stepsJson };
+          }
+          return fm;
+        });
+        // Preserve any brand-new WS messages created while HTTP fetch was in flight.
+        const fetchedIds = new Set(fetched.map((m) => m.id));
+        for (const em of existing) {
+          if (!fetchedIds.has(em.id)) {
+            merged.push(em);
+          }
+        }
+        return { ...prev, [sessionId]: merged };
+      });
+      if (activeTurn && activeTurn.messageId) {
+        setStreamingMsgBySession((prev) => ({ ...prev, [sessionId]: activeTurn.messageId }));
+        setLiveProgressBySession((prev) => {
+          const cur = prev[sessionId];
+          return {
+            ...prev,
+            [sessionId]: {
+              messageId: activeTurn.messageId,
+              toolUseId: activeTurn.progress?.toolUseId || cur?.toolUseId,
+              parentToolUseId: activeTurn.progress?.parentToolUseId || cur?.parentToolUseId,
+              toolName: activeTurn.progress?.toolName || cur?.toolName,
+              elapsedSeconds: activeTurn.progress?.elapsedSeconds ?? cur?.elapsedSeconds,
+              heartbeat: activeTurn.progress?.heartbeat ?? cur?.heartbeat,
+              startedAt: activeTurn.startedAt || cur?.startedAt || Date.now(),
+              updatedAt: activeTurn.updatedAt || Date.now(),
+            },
+          };
+        });
+      }
     } catch {
       // ignore
     }
@@ -555,14 +792,42 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (activeWorktreeId) {
       refreshDiff(activeWorktreeId);
+    } else {
+      setDiffFiles([]);
     }
   }, [activeWorktreeId, refreshDiff]);
 
+  // Drag-resize sidebar width
   useEffect(() => {
-    if (!diffOpen || !activeWorktreeId) return;
-    const t = window.setInterval(() => refreshDiff(activeWorktreeId), 5000);
-    return () => window.clearInterval(t);
-  }, [diffOpen, activeWorktreeId, refreshDiff]);
+    if (!resizingSidebar) return;
+    const onMove = (e: MouseEvent) => {
+      const next = Math.max(200, Math.min(420, Math.round(e.clientX)));
+      setSidebarWidth(next);
+    };
+    const onUp = () => {
+      setResizingSidebar(false);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+    };
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+    };
+  }, [resizingSidebar]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('cove.sidebarWidth', String(sidebarWidth));
+    } catch {
+      // ignore
+    }
+  }, [sidebarWidth]);
 
   // Config & Theme helpers
   const saveConfig = useCallback(async (next: CoveConfig) => {
@@ -576,41 +841,53 @@ export const App: React.FC = () => {
     saveConfig({ ...configRes.config, theme: nextTheme }).catch((err) => showToast(err.message));
   }, [configRes, saveConfig, showToast, theme]);
 
-  const toggleViewMode = useCallback(() => {
-    if (!configRes) return;
-    const nextMode: ViewMode = viewMode === 'chat' ? 'terminal' : 'chat';
-    saveConfig({ ...configRes.config, defaultViewMode: nextMode })
-      .then(() => showToast(nextMode === 'chat' ? '已切换到 Chat 视图' : '已切换到原始终端视图'))
-      .catch((err) => showToast(err.message));
-  }, [configRes, saveConfig, showToast, viewMode]);
-
   const pickDefaultAdapter = useCallback((): AdapterStatus | undefined => {
-    const preferred = ['claude-deepseek', 'claude', 'trae', 'codex', 'gemini', 'shell'];
+    const preferred = ['claude', 'codebuddy', 'opencode', 'trae', 'codex', 'gemini', 'shell'];
     for (const id of preferred) {
       const found = adapters.find((a) => a.id === id && a.available);
       if (found) return found;
     }
-    return adapters.find((a) => a.id === 'claude-deepseek') || adapters[0];
+    return adapters.find((a) => a.id === 'claude') || adapters[0];
   }, [adapters]);
+
+  const handleRelocateDataDir = useCallback(
+    async (nextDir: string) => {
+      const res = await api.setDataDir(nextDir, true);
+      setConfigRes(res);
+      setMessagesBySession({});
+      await loadAll();
+      showToast(`Cove 存储目录已切换至 ${res.dataDir}`);
+    },
+    [loadAll, showToast],
+  );
 
   // Actions
   const handleAddRepo = async (rootPath: string, name?: string) => {
     const repo = await api.addRepo(rootPath, name);
     setRepos((prev) => (prev.some((r) => r.id === repo.id) ? prev : [...prev, repo]));
+    setNewTaskRepoId(repo.id);
     showToast(`已添加项目 ${repo.name}`);
   };
 
-  const handleDeleteRepo = async (repo: Repo) => {
-    if (!window.confirm(`确定从 Cove 移除项目「${repo.name}」吗？（不会删除本地仓库文件）`)) return;
-    try {
-      await api.deleteRepo(repo.id);
-      setRepos((prev) => prev.filter((r) => r.id !== repo.id));
-      setWorktrees((prev) => prev.filter((w) => w.repoId !== repo.id));
-      if (selectedRepoFilter === repo.id) setSelectedRepoFilter('all');
-      showToast(`已移除项目 ${repo.name}`);
-    } catch (err: any) {
-      showToast(`移除失败: ${err.message}`);
-    }
+  const handleDeleteRepo = (repo: Repo) => {
+    setConfirmDialog({
+      title: `移除项目「${repo.name}」`,
+      description: '将从 Cove 工作台移除该项目记录并停止关联会话，不会删除本地 Git 仓库文件。',
+      confirmLabel: '确认移除',
+      tone: 'danger',
+      onConfirm: async () => {
+        try {
+          await api.deleteRepo(repo.id);
+          setRepos((prev) => prev.filter((r) => r.id !== repo.id));
+          setWorktrees((prev) => prev.filter((w) => w.repoId !== repo.id));
+          setConfirmDialog(null);
+          showToast(`已移除项目 ${repo.name}`);
+        } catch (err: any) {
+          setConfirmDialog(null);
+          showToast(`移除失败: ${err.message}`);
+        }
+      },
+    });
   };
 
   const handleSelectLead = useCallback(
@@ -626,111 +903,252 @@ export const App: React.FC = () => {
         );
         setActiveWorktreeId(res.worktree.id);
         setActiveSessionId(res.session.id);
+        setNewTaskOpen(false);
         refreshLeadWorkers(repo.id);
       } catch (err: any) {
-        showToast(`打开主控 Agent 失败: ${err.message}`);
+        showToast(`打开 ${leadDisplayName} 失败: ${err.message}`);
       }
     },
-    [refreshLeadWorkers, showToast],
+    [leadDisplayName, refreshLeadWorkers, showToast],
   );
-
-  const handleConfigureLead = useCallback(
-    async (repo: Repo, adapterId: string, model: string) => {
-      try {
-        const updated = await api.patchRepo(repo.id, { leadAdapterId: adapterId, leadModel: model });
-        setRepos((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
-        showToast(`已更新 ${repo.name} 主控配置`);
-      } catch (err: any) {
-        showToast(`更新主控配置失败: ${err.message}`);
-      }
-    },
-    [showToast],
-  );
-
-  const handleDispatchWorker = async (payload: {
-    name: string;
-    adapterId: string;
-    model: string;
-    prompt: string;
-  }) => {
-    if (!activeRepo || !activeSession) return;
-    try {
-      const res = await api.createWorker({
-        repoId: activeRepo.id,
-        parentSessionId: activeSession.id,
-        name: payload.name,
-        adapterId: payload.adapterId,
-        model: payload.model,
-        prompt: payload.prompt,
-      });
-      setWorktrees((prev) => (prev.some((w) => w.id === res.worktree.id) ? prev : [...prev, res.worktree]));
-      setSessions((prev) => (prev.some((s) => s.id === res.session.id) ? prev : [...prev, res.session]));
-      showToast(`已派发子 Worker「${res.session.title}」(${res.worktree.branch})`);
-      refreshLeadWorkers(activeRepo.id);
-    } catch (err: any) {
-      showToast(`派发 Worker 失败: ${err.message}`);
-      throw err;
-    }
-  };
 
   const handleJumpToWorker = (worker: WorkerSummary) => {
     setWorktrees((prev) => (prev.some((w) => w.id === worker.worktree.id) ? prev : [...prev, worker.worktree]));
     setSessions((prev) => (prev.some((s) => s.id === worker.session.id) ? prev : [...prev, worker.session]));
     setActiveWorktreeId(worker.worktree.id);
     setActiveSessionId(worker.session.id);
+    setNewTaskOpen(false);
   };
 
-  const handleCreateWorktree = async (payload: {
-    repoId: string;
-    name: string;
-    branch?: string;
-    baseBranch?: string;
-  }) => {
-    const wt = await api.createWorktree(payload);
-    setWorktrees((prev) => (prev.some((w) => w.id === wt.id) ? prev : [...prev, wt]));
-    setActiveWorktreeId(wt.id);
-    // Automatically open a default Chat session in the new worktree so the user can type right away.
-    const defAd = pickDefaultAdapter();
-    if (defAd) {
-      try {
-        const sess = await api.createSession({
-          worktreeId: wt.id,
-          adapterId: defAd.id,
-          mode: viewMode,
-          model: defAd.defaultModel || defAd.models?.[0] || '',
-        });
-        setSessions((prev) => (prev.some((s) => s.id === sess.id) ? prev : [...prev, sess]));
-        setActiveSessionId(sess.id);
-      } catch {
-        // ignore; user can still start manually
-      }
-    }
-    showToast(`已创建 Worktree: ${wt.name}`);
-  };
-
-  const handleDeleteWorktree = async (wt: Worktree) => {
-    if (!window.confirm(`确定终止所有会话并清理 Worktree「${wt.name}」吗？`)) return;
+  const handleMarkNotificationRead = useCallback(async (id: string) => {
+    setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, read: true } : n)));
     try {
-      await api.deleteWorktree(wt.id, false);
-      setWorktrees((prev) => prev.filter((w) => w.id !== wt.id));
-      setSessions((prev) => prev.filter((s) => s.worktreeId !== wt.id));
-      if (activeWorktreeId === wt.id) {
-        const rest = worktrees.filter((w) => w.id !== wt.id);
-        setActiveWorktreeId(rest[0]?.id ?? null);
+      await api.readNotification(id);
+    } catch {
+      // ignore transient errors
+    }
+  }, []);
+
+  const handleMarkAllNotificationsRead = useCallback(async () => {
+    setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+    try {
+      await api.readAllNotifications();
+    } catch {
+      // ignore transient errors
+    }
+  }, []);
+
+  const handleJumpToNotification = useCallback(
+    async (item: NotificationItem) => {
+      if (item.worktreeId && item.sessionId) {
+        if (!worktrees.some((w) => w.id === item.worktreeId) || !sessions.some((s) => s.id === item.sessionId)) {
+          try {
+            const [wtList, sessList] = await Promise.all([api.listWorktrees(), api.listSessions()]);
+            setWorktrees(wtList);
+            setSessions(sessList);
+          } catch {
+            // ignore
+          }
+        }
+        setActiveWorktreeId(item.worktreeId);
+        setActiveSessionId(item.sessionId);
+        setNewTaskOpen(false);
       }
-      showToast(`已清理 Worktree: ${wt.name}`);
-    } catch (err: any) {
-      if (window.confirm(`清理遇到未提交变更：${err.message}\n\n是否强制删除（--force）？`)) {
+      // Pending confirmations (permission / question / error) are todos:
+      // NEVER dismiss them just from viewing; only auto-read informational worker_done notices.
+      const isPendingTodo =
+        item.kind === 'permission' || item.kind === 'question' || item.kind === 'error';
+      if (!item.read && !isPendingTodo) {
+        handleMarkNotificationRead(item.id);
+      }
+    },
+    [worktrees, sessions, handleMarkNotificationRead],
+  );
+  jumpToNotificationRef.current = handleJumpToNotification;
+
+  const openNewTaskHome = useCallback((repoId?: string) => {
+    setNewTaskRepoId(repoId || activeRepoIdRef.current || null);
+    setNewTaskOpen(true);
+  }, []);
+
+  const handleLaunchNewTask = async (payload: LaunchTaskPayload) => {
+    const repo = repos.find((r) => r.id === payload.repoId);
+    if (!repo) {
+      showToast('未找到选定项目');
+      return;
+    }
+
+    const cleanPrompt = payload.prompt.trim();
+    const rawHeadline = (payload.customName || cleanPrompt.split(/\r?\n/)[0] || '新任务').trim();
+    const taskTitle = rawHeadline.length > 26 ? rawHeadline.slice(0, 26) : rawHeadline;
+
+    let targetWorktree: Worktree;
+    let targetSession: Session;
+
+    if (payload.mode === 'managed') {
+      // 托管给总管 (Lead)
+      const res = await api.ensureRepoLead(repo.id, {
+        adapterId: payload.adapterId,
+        model: payload.model,
+        permissionMode: payload.permissionMode,
+      });
+      targetWorktree = res.worktree;
+      targetSession = res.session;
+      // Sync user-selected adapter/model/permission/effort/contextWindow onto Lead if changed
+      const needsPatch =
+        targetSession.adapterId !== payload.adapterId ||
+        targetSession.model !== payload.model ||
+        targetSession.permissionMode !== payload.permissionMode ||
+        targetSession.effort !== payload.effort ||
+        (targetSession.contextWindow ?? 0) !== payload.contextWindow;
+      if (needsPatch) {
         try {
-          await api.deleteWorktree(wt.id, true);
-          setWorktrees((prev) => prev.filter((w) => w.id !== wt.id));
-          setSessions((prev) => prev.filter((s) => s.worktreeId !== wt.id));
-          showToast(`已强制清理 Worktree: ${wt.name}`);
-        } catch (err2: any) {
-          showToast(`强制清理失败: ${err2.message}`);
+          targetSession = await api.patchSession(targetSession.id, {
+            adapterId: payload.adapterId,
+            model: payload.model,
+            permissionMode: payload.permissionMode,
+            effort: payload.effort,
+            contextWindow: payload.contextWindow,
+          });
+        } catch {
+          // keep existing session settings
         }
       }
+      setRepos((prev) => prev.map((r) => (r.id === res.repo.id ? res.repo : r)));
+      setWorktrees((prev) => (prev.some((w) => w.id === targetWorktree.id) ? prev : [...prev, targetWorktree]));
+      setSessions((prev) =>
+        prev.some((s) => s.id === targetSession.id)
+          ? prev.map((s) => (s.id === targetSession.id ? targetSession : s))
+          : [...prev, targetSession],
+      );
+    } else if (payload.mode === 'worktree') {
+      // 独立 Worktree
+      const wt = await api.createWorktree({
+        repoId: repo.id,
+        name: payload.customName || taskTitle,
+        baseBranch: payload.baseBranch,
+      });
+      targetWorktree = wt;
+      setWorktrees((prev) => (prev.some((w) => w.id === wt.id) ? prev : [...prev, wt]));
+      const sess = await api.createSession({
+        worktreeId: wt.id,
+        adapterId: payload.adapterId,
+        title: payload.customName || taskTitle,
+        mode: 'chat',
+        model: payload.model,
+        permissionMode: payload.permissionMode,
+        effort: payload.effort,
+        contextWindow: payload.contextWindow,
+      });
+      targetSession = sess;
+      setSessions((prev) => (prev.some((s) => s.id === sess.id) ? prev : [...prev, sess]));
+    } else {
+      // 主目录直连 (standalone non-lead session on repo root worktree)
+      const res = await api.ensureRepoLead(repo.id);
+      targetWorktree = res.worktree;
+      setWorktrees((prev) => (prev.some((w) => w.id === targetWorktree.id) ? prev : [...prev, targetWorktree]));
+      setSessions((prev) => (prev.some((s) => s.id === res.session.id) ? prev : [...prev, res.session]));
+      const sess = await api.createSession({
+        worktreeId: targetWorktree.id,
+        adapterId: payload.adapterId,
+        title: taskTitle,
+        mode: 'chat',
+        model: payload.model,
+        permissionMode: payload.permissionMode,
+        effort: payload.effort,
+        contextWindow: payload.contextWindow,
+      });
+      targetSession = sess;
+      setSessions((prev) => (prev.some((s) => s.id === sess.id) ? prev : [...prev, sess]));
     }
+
+    // Build attachments (file_refs + upload any staged images/files)
+    const attachments: AttachmentItem[] = payload.fileRefs.map((entry) => ({
+      id: `ref_${entry.path}`,
+      type: 'file_ref',
+      sessionId: targetSession.id,
+      name: entry.name,
+      path: entry.path,
+      size: entry.size,
+    }));
+    for (const f of payload.stagedFiles) {
+      try {
+        const uploaded = await api.uploadAttachment(targetSession.id, f);
+        attachments.push(uploaded);
+      } catch (err: any) {
+        showToast(`上传附件 ${f.name} 失败: ${err.message}`);
+      }
+    }
+
+    setActiveWorktreeId(targetWorktree.id);
+    setActiveSessionId(targetSession.id);
+    setNewTaskOpen(false);
+
+    try {
+      await api.sendMessage(targetSession.id, cleanPrompt, {
+        model: targetSession.model,
+        permissionMode: targetSession.permissionMode,
+        effort: targetSession.effort,
+        attachments: attachments.length > 0 ? attachments : undefined,
+      });
+      // For manually created tasks without an explicit custom name, ask AI to summarize a crisp title in the background.
+      if (payload.mode !== 'managed' && !payload.customName && cleanPrompt.length > 0) {
+        api.summarizeSessionTitle(targetSession.id, cleanPrompt, payload.mode === 'worktree').catch(() => {});
+      }
+      setTimeout(() => {
+        refreshDiff(targetWorktree.id);
+        refreshLeadWorkers(repo.id);
+      }, 1400);
+    } catch (err: any) {
+      showToast(`发送首条消息失败: ${err.message}`);
+    }
+  };
+
+  const handleDeleteWorktree = (wt: Worktree) => {
+    setConfirmDialog({
+      title: `清理 Worktree「${wt.name}」`,
+      description: `将终止该工作区下全部运行中的会话并移除隔离目录（分支 ${wt.branch}）。`,
+      confirmLabel: '确认清理',
+      tone: 'danger',
+      onConfirm: async () => {
+        try {
+          await api.deleteWorktree(wt.id, false);
+          setWorktrees((prev) => prev.filter((w) => w.id !== wt.id));
+          setSessions((prev) => prev.filter((s) => s.worktreeId !== wt.id));
+          if (activeWorktreeId === wt.id) {
+            const rest = worktrees.filter((w) => w.id !== wt.id);
+            setActiveWorktreeId(rest[0]?.id ?? null);
+          }
+          setConfirmDialog(null);
+          showToast(`已清理 Worktree: ${wt.name}`);
+        } catch (err: any) {
+          // Smoothly switch to force-delete confirmation inside the same custom modal
+          setConfirmDialog({
+            title: `强制清理 Worktree「${wt.name}」？`,
+            description: '检测到工作区存在未提交改动，常规清理已被安全拦截。是否使用 --force 强制删除目录？',
+            detail: err.message,
+            confirmLabel: '强制删除 (--force)',
+            tone: 'warning',
+            onConfirm: async () => {
+              try {
+                await api.deleteWorktree(wt.id, true);
+                setWorktrees((prev) => prev.filter((w) => w.id !== wt.id));
+                setSessions((prev) => prev.filter((s) => s.worktreeId !== wt.id));
+                if (activeWorktreeId === wt.id) {
+                  const rest = worktrees.filter((w) => w.id !== wt.id);
+                  setActiveWorktreeId(rest[0]?.id ?? null);
+                }
+                setConfirmDialog(null);
+                showToast(`已强制清理 Worktree: ${wt.name}`);
+              } catch (err2: any) {
+                setConfirmDialog(null);
+                showToast(`强制清理失败: ${err2.message}`);
+              }
+            },
+          });
+        }
+      },
+    });
   };
 
   const handleStartDefaultSession = async () => {
@@ -744,8 +1162,9 @@ export const App: React.FC = () => {
       const sess = await api.createSession({
         worktreeId: activeWorktreeId,
         adapterId: ad.id,
-        mode: viewMode,
-        model: ad.defaultModel || ad.models?.[0] || '',
+        mode: 'chat',
+        model: ad.defaultModel || '',
+        contextWindow: DEFAULT_CONTEXT_WINDOW,
       });
       setSessions((prev) => (prev.some((s) => s.id === sess.id) ? prev : [...prev, sess]));
       setActiveSessionId(sess.id);
@@ -762,6 +1181,15 @@ export const App: React.FC = () => {
       showToast(`关闭会话失败: ${err.message}`);
     }
   };
+
+  const handleRefreshAdapterModels = useCallback(
+    async (adapterId: string) => {
+      const res = await api.refreshAdapterModels(adapterId);
+      setAdapters(res.adapters);
+      return res;
+    },
+    [],
+  );
 
   const handleModelChange = async (sessionId: string, model: string) => {
     try {
@@ -807,6 +1235,27 @@ export const App: React.FC = () => {
       showToast(contextWindow === 0 ? '已恢复自动上下文窗口' : `已设置上下文窗口为 ${contextWindow >= 1_000_000 ? '1M' : `${contextWindow / 1000}K`}`);
     } catch (err: any) {
       showToast(`设置上下文窗口失败: ${err.message}`);
+    }
+  };
+
+  const handleCompactSession = async (sessionId: string) => {
+    if (compactingSessionId) return;
+    setCompactingSessionId(sessionId);
+    try {
+      const res = await api.compactSession(sessionId);
+      setSessions((prev) => prev.map((s) => (s.id === sessionId ? res.session : s)));
+      if (res.message) {
+        setMessagesBySession((prev) => {
+          const list = prev[sessionId] || [];
+          if (list.some((m) => m.id === res.message.id)) return prev;
+          return { ...prev, [sessionId]: [...list, res.message] };
+        });
+      }
+      showToast('上下文已压缩，底层会话已重置并保留交接记忆');
+    } catch (err: any) {
+      showToast(`压缩上下文失败: ${err.message}`);
+    } finally {
+      setCompactingSessionId(null);
     }
   };
 
@@ -883,10 +1332,7 @@ export const App: React.FC = () => {
     }
 
     if (action.kind === 'switch_terminal') {
-      if (configRes) {
-        await saveConfig({ ...configRes.config, defaultViewMode: 'terminal' });
-        showToast('已切换到原始终端视图，可手动运行命令');
-      }
+      showToast('已精简原始终端视图，请在下方调整权限或直接在 Chat 中继续');
       return;
     }
 
@@ -895,6 +1341,9 @@ export const App: React.FC = () => {
       const updated = await api.patchSession(sess.id, { permissionMode: targetPerm });
       setSessions((prev) => prev.map((s) => (s.id === sess.id ? updated : s)));
       const replyText = action.replyText || '请继续执行刚才的操作。';
+      setNotifications((prev) =>
+        prev.map((n) => (n.sessionId === sess.id && !n.read ? { ...n, read: true } : n)),
+      );
       await api.sendMessage(sess.id, replyText, {
         model: updated.model,
         permissionMode: targetPerm,
@@ -906,12 +1355,44 @@ export const App: React.FC = () => {
 
     if (action.kind === 'reply') {
       const replyText = action.replyText || action.label;
+      setNotifications((prev) =>
+        prev.map((n) => (n.sessionId === sess.id && !n.read ? { ...n, read: true } : n)),
+      );
       await api.sendMessage(sess.id, replyText, {
         model: sess.model,
         permissionMode: sess.permissionMode,
         effort: sess.effort,
       });
       setTimeout(() => refreshDiff(activeWorktreeId), 1200);
+    }
+  };
+
+  const handleNotificationQuickAction = async (item: NotificationItem, action: MessageAction) => {
+    const targetSess = sessions.find((s) => s.id === item.sessionId);
+    if (!targetSess) {
+      await handleJumpToNotification(item);
+      return;
+    }
+    try {
+      await handleActionClick(
+        targetSess,
+        {
+          id: item.messageId || '',
+          sessionId: item.sessionId,
+          role: 'assistant',
+          content: item.summary,
+          stepsJson: '[]',
+          model: targetSess.model,
+          createdAt: item.createdAt,
+        },
+        action,
+      );
+      if (!item.read) {
+        await handleMarkNotificationRead(item.id);
+      }
+      showToast(`已回复「${action.label}」`);
+    } catch (err: any) {
+      showToast(`操作失败: ${err.message}`);
     }
   };
 
@@ -937,6 +1418,10 @@ export const App: React.FC = () => {
     if (pendingAttachments.length > 0) {
       setAttachmentsBySession((prev) => ({ ...prev, [activeSession.id]: [] }));
     }
+    // Sending a user reply resolves any pending confirmation todo on this session.
+    setNotifications((prev) =>
+      prev.map((n) => (n.sessionId === activeSession.id && !n.read ? { ...n, read: true } : n)),
+    );
     try {
       await api.sendMessage(activeSession.id, text, {
         model: activeSession.model,
@@ -962,12 +1447,15 @@ export const App: React.FC = () => {
     }
   };
 
-  // Global keyboard shortcuts: Ctrl+K, Ctrl+B, Ctrl+D, Ctrl+Tab
+  // Global keyboard shortcuts: Ctrl+K, Ctrl+N, Ctrl+B, Ctrl+D, Ctrl+Tab
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setShowPalette((v) => !v);
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        openNewTaskHome();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
         e.preventDefault();
         setSidebarOpen((v) => !v);
@@ -983,7 +1471,7 @@ export const App: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [worktreeSessions, activeSessionId]);
+  }, [worktreeSessions, activeSessionId, openNewTaskHome]);
 
   // Derived floating pill stats (declared before any early return)
   const completedTodos = useMemo(
@@ -1005,27 +1493,21 @@ export const App: React.FC = () => {
       <div
         className="h-full w-full flex items-center justify-center p-6"
         style={{
-          background: 'var(--bg-sidebar, #f5f6f8)',
-          color: 'var(--text-primary, #1f2329)',
+          background: 'var(--bg-sidebar)',
+          color: 'var(--text-primary)',
         }}
       >
         <div
-          className="flex items-center gap-3 px-5 py-3.5 rounded-2xl border"
+          className="flex items-center gap-3.5 px-5 py-4 rounded-2xl"
           style={{
-            background: 'var(--bg-elevated, #ffffff)',
-            borderColor: 'var(--border-strong, #d1d5db)',
-            boxShadow: '0 8px 24px rgba(15, 23, 42, 0.08)',
+            background: 'var(--bg-elevated)',
+            boxShadow: 'var(--shadow-popover)',
           }}
         >
-          <span
-            className="w-7 h-7 rounded-lg flex items-center justify-center text-white text-[13px] font-bold shrink-0"
-            style={{ background: 'var(--accent, #2563eb)' }}
-          >
-            C
-          </span>
+          <CoveLogo size={32} variant="app" />
           <div>
-            <div className="text-[13.5px] font-semibold">正在启动 Cove 工作台...</div>
-            <div className="text-[11.5px]" style={{ color: 'var(--text-muted, #86909c)' }}>
+            <div className="text-[13.5px] font-semibold tracking-tight">正在启动 Cove 工作台...</div>
+            <div className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
               正在连接本地服务并加载 Worktree 会话
             </div>
           </div>
@@ -1039,29 +1521,23 @@ export const App: React.FC = () => {
       <div
         className="h-full w-full flex items-center justify-center p-6"
         style={{
-          background: 'var(--bg-sidebar, #f5f6f8)',
-          color: 'var(--text-primary, #1f2329)',
+          background: 'var(--bg-sidebar)',
+          color: 'var(--text-primary)',
         }}
       >
         <form
           onSubmit={handleManualTokenLogin}
-          className="w-full max-w-md rounded-2xl border p-6 space-y-4"
+          className="w-full max-w-md rounded-2xl p-6 space-y-4"
           style={{
-            background: 'var(--bg-elevated, #ffffff)',
-            borderColor: 'var(--border-strong, #d1d5db)',
-            boxShadow: 'var(--shadow-modal, 0 20px 50px rgba(15, 23, 42, 0.14))',
+            background: 'var(--bg-elevated)',
+            boxShadow: 'var(--shadow-modal)',
           }}
         >
-          <div className="flex items-center gap-2.5">
-            <span
-              className="w-7 h-7 rounded-lg flex items-center justify-center text-white text-[13px] font-bold shrink-0"
-              style={{ background: 'var(--accent, #2563eb)' }}
-            >
-              C
-            </span>
-            <div className="text-[17px] font-bold">Cove 本地会话验证</div>
+          <div className="flex items-center gap-3">
+            <CoveLogo size={30} variant="app" />
+            <div className="text-[16px] font-semibold tracking-tight">Cove 本地会话验证</div>
           </div>
-          <div className="text-[12.5px]" style={{ color: 'var(--text-secondary, #4e5969)' }}>
+          <div className="text-[12.5px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
             {authError}
           </div>
           <input
@@ -1069,17 +1545,17 @@ export const App: React.FC = () => {
             value={tokenInput}
             onChange={(e) => setTokenInput(e.target.value)}
             placeholder="粘贴启动日志中的 authToken"
-            className="w-full px-3 py-2 rounded-lg border text-[13px] font-mono outline-none"
+            className="w-full px-3 py-2 rounded-lg text-[13px] font-mono outline-none"
             style={{
-              background: 'var(--bg-canvas, #ffffff)',
-              borderColor: 'var(--border-strong, #d1d5db)',
-              color: 'var(--text-primary, #1f2329)',
+              background: 'var(--bg-canvas)',
+              boxShadow: 'inset 0 0 0 1px var(--border-strong)',
+              color: 'var(--text-primary)',
             }}
           />
           <button
             type="submit"
-            className="w-full py-2 rounded-lg text-[13px] font-medium text-white cursor-pointer"
-            style={{ background: 'var(--accent, #2563eb)' }}
+            className="w-full py-2 rounded-lg text-[13px] font-medium cursor-pointer hover:opacity-90 transition-opacity"
+            style={{ background: 'var(--ink-bg)', color: 'var(--ink-fg)' }}
           >
             验证并进入
           </button>
@@ -1090,191 +1566,262 @@ export const App: React.FC = () => {
 
   const activeAdapter = activeSession ? adapterMap.get(activeSession.adapterId) : undefined;
   const activeRunning = activeSession?.status === 'running' || activeSession?.status === 'starting';
-  const showFloatingPills = activeTodos.length > 0 || diffFiles.length > 0 || chatScrolledUp;
+  const showFloatingPills =
+    runningWorkers.length > 0 || activeTodos.length > 0 || diffFiles.length > 0 || chatScrolledUp;
 
   return (
-    <div className="h-full flex flex-col overflow-hidden" style={{ background: 'var(--bg-canvas)' }}>
-      {/* Clean Focused Top Header (no 双屏对比 clutter) */}
-      <header
-        className="h-11 px-3 flex items-center justify-between gap-3 shrink-0 border-b select-none"
-        style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border)' }}
-      >
-        <div className="flex items-center gap-2.5 min-w-0">
-          <button
-            type="button"
-            onClick={() => setSidebarOpen((v) => !v)}
-            className="p-1.5 rounded-md hover:bg-[var(--bg-hover)] cursor-pointer"
-            style={{ color: 'var(--text-secondary)' }}
-            title="折叠/展开侧边栏 (Ctrl+B)"
-          >
-            {sidebarOpen ? <PanelLeftClose size={16} /> : <PanelLeftOpen size={16} />}
-          </button>
-
-          <div className="flex items-center gap-2 shrink-0">
-            <span
-              className="w-6 h-6 rounded-md flex items-center justify-center text-white text-[12px] font-bold"
-              style={{ background: 'var(--accent)' }}
-            >
-              C
-            </span>
-            <span className="font-bold text-[14.5px] tracking-tight">Cove</span>
-          </div>
-
-          {activeRepo && activeWorktree && (
-            <div
-              className="hidden sm:flex items-center gap-1.5 pl-2.5 ml-1 border-l min-w-0 text-[12.5px]"
-              style={{ borderColor: 'var(--border)' }}
-            >
-              <span className="w-2 h-2 rounded-full shrink-0" style={{ background: activeRepo.color }} />
-              <span className="font-medium truncate max-w-[140px]">{activeRepo.name}</span>
-              <span style={{ color: 'var(--text-muted)' }}>/</span>
-              {activeWorktree.isLead ? (
-                <span
-                  className="inline-flex items-center gap-1 font-medium text-[12px]"
-                  style={{ color: '#b45309' }}
-                >
-                  <Crown size={12.5} />
-                  <span>主控 Agent</span>
-                </span>
-              ) : (
-                <>
-                  <GitBranch size={12} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
-                  <span className="font-mono text-[12px] truncate max-w-[200px]" style={{ color: 'var(--text-secondary)' }}>
-                    {activeWorktree.branch}
-                  </span>
-                </>
-              )}
-            </div>
-          )}
-        </div>
-
-        <div className="flex items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => setDiffOpen((v) => !v)}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] font-medium border transition-colors cursor-pointer"
-            style={{
-              background: diffOpen ? 'var(--accent-soft)' : 'transparent',
-              borderColor: diffOpen ? 'var(--accent)' : 'var(--border)',
-              color: diffOpen ? 'var(--accent)' : 'var(--text-secondary)',
-            }}
-            title="展开/收起 Git Diff 抽屉 (Ctrl+D)"
-          >
-            <FileDiff size={13} />
-            <span>Diff ({diffFiles.length})</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowSettings(true)}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[12px] font-medium hover:bg-[var(--bg-hover)] cursor-pointer"
-            style={{ color: 'var(--text-secondary)' }}
-            title="设置（视图模式 / CLI 预设 / 环境变量）"
-          >
-            <Settings size={13.5} />
-            <span className="hidden md:inline">设置</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowPalette(true)}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11.5px] font-mono hover:bg-[var(--bg-hover)] cursor-pointer"
-            style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
-            title="快速命令面板 (Ctrl+K)"
-          >
-            <Command size={11.5} />
-            <span>K</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={toggleTheme}
-            className="p-1.5 rounded-md hover:bg-[var(--bg-hover)] cursor-pointer"
-            style={{ color: 'var(--text-secondary)' }}
-            title={theme === 'light' ? '切换到深色主题' : '切换到浅色主题'}
-          >
-            {theme === 'light' ? <Moon size={15} /> : <Sun size={15} />}
-          </button>
-        </div>
-      </header>
-
-      {/* Main Body */}
-      <div className="flex-1 min-h-0 flex overflow-hidden">
-        {sidebarOpen && (
+    <div className="h-full flex overflow-hidden" style={{ background: 'var(--bg-canvas)' }}>
+      {/* Full-Height Sidebar + Draggable Hairline Resizer */}
+      {sidebarOpen && (
+        <>
           <Sidebar
+            width={sidebarWidth}
             repos={repos}
             worktrees={worktrees}
             sessions={sessions}
             adapters={adapters}
+            notifications={notifications}
             activeWorktreeId={activeWorktreeId}
+            activeSessionId={activeSessionId}
+            isNewTaskActive={newTaskOpen || !activeWorktree}
             changeCounts={changeCounts}
-            selectedRepoFilter={selectedRepoFilter}
-            onSelectRepoFilter={setSelectedRepoFilter}
-            onSelectWorktree={(id) => setActiveWorktreeId(id)}
+            leadDisplayName={leadDisplayName}
+            onCollapseSidebar={() => setSidebarOpen(false)}
+            onOpenNewTask={openNewTaskHome}
+            onSelectWorktree={(id) => {
+              setActiveWorktreeId(id);
+              setNewTaskOpen(false);
+            }}
+            onSelectSession={(wtId, sessId) => {
+              setActiveWorktreeId(wtId);
+              setActiveSessionId(sessId);
+              setNewTaskOpen(false);
+            }}
             onSelectLead={handleSelectLead}
-            onConfigureLead={handleConfigureLead}
             onOpenAddRepo={() => setShowAddRepo(true)}
-            onOpenNewWorktree={(repo) => setNewWorktreeRepo(repo)}
+            onOpenCleanupRepo={(repo) => setCleanupRepo(repo)}
+            onOpenSettings={() => setShowSettings(true)}
             onDeleteRepo={handleDeleteRepo}
             onDeleteWorktree={handleDeleteWorktree}
+            onDeleteSession={handleDeleteSession}
           />
-        )}
+          <div
+            onMouseDown={() => setResizingSidebar(true)}
+            onDoubleClick={() => setSidebarWidth(244)}
+            className={`cove-sidebar-resizer ${resizingSidebar ? 'is-dragging' : ''}`}
+            title="拖拽调节侧边栏宽度，双击恢复默认"
+          />
+        </>
+      )}
 
-        {/* Focused Single-Column Center Workspace */}
-        <main className="flex-1 min-w-0 min-h-0 flex flex-col">
-          {!activeWorktree ? (
-            <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
-              <div
-                className="w-14 h-14 rounded-2xl flex items-center justify-center mb-4"
-                style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
-              >
-                <FolderGit2 size={28} />
-              </div>
-              <h2 className="text-[18px] font-bold mb-1.5">欢迎使用 Cove</h2>
-              <p className="text-[13.5px] max-w-md mb-5 leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-                轻量化 Git Worktree 与多 Agent CLI 工作台。添加本地 Git 仓库后，可直接与项目主控 Agent
-                对话编排，或创建隔离 Worktree 并行运行。
-              </p>
-              <div className="flex items-center gap-2.5 flex-wrap justify-center">
+      {/* Main Workspace Column */}
+      <div className="flex-1 min-w-0 h-full flex flex-col relative" style={{ background: 'var(--bg-canvas)' }}>
+        {/* Contextual Main Header (Clean hairline, glass backdrop, zero redundant chrome) */}
+        <header
+          className="h-12 px-4 flex items-center justify-between gap-3 shrink-0 border-b select-none z-10 backdrop-blur-md"
+          style={{ background: 'var(--bg-header-glass)', borderColor: 'var(--border-subtle)' }}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            {!sidebarOpen && (
+              <>
                 <button
                   type="button"
-                  onClick={() => setShowAddRepo(true)}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-[13px] font-medium text-white cursor-pointer"
-                  style={{ background: 'var(--accent)' }}
+                  onClick={() => setSidebarOpen(true)}
+                  className="cove-btn-ghost w-7 h-7 rounded-md inline-flex items-center justify-center cursor-pointer shrink-0"
+                  style={{ color: 'var(--text-secondary)' }}
+                  title="展开侧边栏 (Ctrl+B)"
                 >
-                  <Plus size={15} />
-                  <span>添加 Git 项目</span>
+                  <PanelLeftOpen size={15} strokeWidth={1.8} />
                 </button>
-                {repos.length > 0 && (
+                <CoveLogo size={22} variant="app" />
+                <span className="h-3.5 w-px mx-0.5 shrink-0" style={{ background: 'var(--border)' }} />
+              </>
+            )}
+
+            {newTaskOpen || !activeWorktree ? (
+              <div className="flex items-center text-[13px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                <span>新建任务</span>
+              </div>
+            ) : activeRepo && activeWorktree ? (
+              <div className="flex items-center gap-2 min-w-0 text-[13px]">
+                <span
+                  className="w-4 h-4 rounded-[4px] flex items-center justify-center text-[9.5px] font-bold text-white shrink-0"
+                  style={{ background: activeRepo.color || 'var(--accent)' }}
+                >
+                  {(activeRepo.name.trim()[0] || 'P').toUpperCase()}
+                </span>
+                <span className="font-medium truncate max-w-[140px]" style={{ color: 'var(--text-secondary)' }}>
+                  {activeRepo.name}
+                </span>
+                <span style={{ color: 'var(--text-faint)' }}>/</span>
+                {activeWorktree.isLead && activeSession?.role === 'lead' ? (
                   <>
+                    <span className="font-semibold shrink-0" style={{ color: 'var(--text-primary)' }}>
+                      {leadDisplayName}
+                    </span>
+                    {runningWorkers.length > 0 && (
+                      <span
+                        className="hidden sm:inline-flex items-center gap-1.5 px-2 py-[2px] rounded-full text-[11px] font-medium shrink-0"
+                        style={{ background: 'var(--status-ok-bg)', color: 'var(--status-ok)' }}
+                      >
+                        <span
+                          className="w-1.5 h-1.5 rounded-full"
+                          style={{ background: 'var(--status-ok-dot)' }}
+                        />
+                        <span>{runningWorkers.length} 个 Worker 并行</span>
+                      </span>
+                    )}
+                  </>
+                ) : activeWorktree.isLead ? (
+                  <>
+                    <span className="font-medium truncate max-w-[180px]" style={{ color: 'var(--text-primary)' }}>
+                      {activeSession?.title || '主目录对话'}
+                    </span>
                     <button
                       type="button"
-                      onClick={() => handleSelectLead(repos[0])}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border text-[13px] font-medium cursor-pointer"
-                      style={{ borderColor: 'var(--border-strong)' }}
+                      onClick={() => handleSelectLead(activeRepo)}
+                      className="cove-btn-ghost hidden sm:inline-flex items-center gap-1 h-6 px-2 rounded-md text-[11.5px] font-medium cursor-pointer shrink-0"
+                      style={{ color: 'var(--text-muted)' }}
+                      title={`返回 ${activeRepo.name} 的 ${leadDisplayName}`}
                     >
-                      <Crown size={14} style={{ color: '#d97706' }} />
-                      <span>进入主控 Agent</span>
+                      <ArrowLeft size={11.5} />
+                      <span>返回 {leadDisplayName}</span>
                     </button>
+                  </>
+                ) : (
+                  <>
+                    <span
+                      className="inline-flex items-center gap-1.5 px-2 py-[2px] rounded-md font-mono text-[12px] font-medium truncate max-w-[200px]"
+                      style={{ background: 'var(--bg-surface)', color: 'var(--text-primary)' }}
+                    >
+                      <GitBranch size={11.5} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
+                      <span className="truncate">{activeWorktree.branch}</span>
+                    </span>
                     <button
                       type="button"
-                      onClick={() => setNewWorktreeRepo(repos[0])}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border text-[13px] font-medium cursor-pointer"
-                      style={{ borderColor: 'var(--border-strong)' }}
+                      onClick={() => handleSelectLead(activeRepo)}
+                      className="cove-btn-ghost hidden sm:inline-flex items-center gap-1 h-6 px-2 rounded-md text-[11.5px] font-medium cursor-pointer shrink-0"
+                      style={{ color: 'var(--text-muted)' }}
+                      title={`返回 ${activeRepo.name} 的 ${leadDisplayName}`}
                     >
-                      <GitBranch size={14} />
-                      <span>新建 Worktree</span>
+                      <ArrowLeft size={11.5} />
+                      <span>返回 {leadDisplayName}</span>
                     </button>
                   </>
                 )}
               </div>
-            </div>
+            ) : null}
+          </div>
+
+          {/* Right Controls: Contextual Diff | Search ⌘K | Notifications | Theme (+ Settings only when sidebar collapsed) */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            {!newTaskOpen && activeWorktree && (
+              <button
+                type="button"
+                onClick={() => openDiffModal()}
+                className="h-7 px-2.5 rounded-[7px] inline-flex items-center gap-1.5 text-[12px] font-medium transition-colors cursor-pointer hover:opacity-90"
+                style={{
+                  background: diffOpen ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                  color: diffOpen ? 'var(--accent)' : 'var(--text-primary)',
+                  boxShadow: diffOpen ? 'inset 0 0 0 1px var(--accent-border)' : 'inset 0 0 0 1px var(--border)',
+                }}
+                title="打开 Git Diff 审查窗口 (Ctrl+D)"
+              >
+                <FileDiff size={13} strokeWidth={1.9} style={{ color: diffOpen ? 'var(--accent)' : 'var(--text-secondary)' }} />
+                <span>Diff</span>
+                {diffFiles.length > 0 && (
+                  diffTotals.add > 0 || diffTotals.del > 0 ? (
+                    <span className="font-mono text-[11px] font-medium inline-flex items-center gap-1 ml-0.5">
+                      {diffTotals.add > 0 && <span style={{ color: 'var(--status-ok)' }}>+{diffTotals.add}</span>}
+                      {diffTotals.del > 0 && <span style={{ color: 'var(--status-err)' }}>-{diffTotals.del}</span>}
+                    </span>
+                  ) : (
+                    <span className="font-mono text-[11px] font-medium" style={{ color: 'var(--text-muted)' }}>
+                      {diffFiles.length}
+                    </span>
+                  )
+                )}
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setShowPalette(true)}
+              className="h-7 px-2.5 rounded-[7px] inline-flex items-center gap-2 text-[12px] hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+              style={{
+                background: 'var(--bg-surface)',
+                color: 'var(--text-muted)',
+                boxShadow: 'inset 0 0 0 1px var(--border)',
+              }}
+              title="快速命令面板 (Ctrl+K)"
+            >
+              <Search size={13} strokeWidth={2} />
+              <span className="hidden sm:inline">搜索</span>
+              <span className="font-mono text-[10.5px] opacity-75">⌘K</span>
+            </button>
+
+            <NotificationBell
+              notifications={notifications}
+              notifyWorkerDone={notifyWorkerDone}
+              leadDisplayName={leadDisplayName}
+              leadAvatar={leadAvatar}
+              workerAvatar={workerAvatar}
+              onJump={handleJumpToNotification}
+              onQuickAction={handleNotificationQuickAction}
+              onMarkRead={handleMarkNotificationRead}
+              onMarkAllRead={handleMarkAllNotificationsRead}
+            />
+
+            <button
+              type="button"
+              onClick={toggleTheme}
+              className="cove-btn-ghost h-7 w-7 rounded-[7px] inline-flex items-center justify-center cursor-pointer"
+              style={{ color: 'var(--text-secondary)' }}
+              title={theme === 'light' ? '切换到深色主题' : '切换到浅色主题'}
+            >
+              {theme === 'light' ? <Moon size={14.5} strokeWidth={1.8} /> : <Sun size={14.5} strokeWidth={1.8} />}
+            </button>
+
+            {!sidebarOpen && (
+              <button
+                type="button"
+                onClick={() => setShowSettings(true)}
+                className="cove-btn-ghost h-7 w-7 rounded-[7px] inline-flex items-center justify-center cursor-pointer"
+                style={{ color: 'var(--text-secondary)' }}
+                title="设置（外观 / 字体 / CLI / 通知）"
+              >
+                <Settings size={14.5} strokeWidth={1.8} />
+              </button>
+            )}
+          </div>
+        </header>
+
+        {/* Focused Center Workspace */}
+        <main className="flex-1 min-w-0 min-h-0 flex flex-col">
+          {newTaskOpen || !activeWorktree ? (
+            <NewTaskHome
+              repos={repos}
+              initialRepoId={newTaskRepoId || activeRepo?.id || repos[0]?.id || null}
+              adapters={adapters}
+              defaultAdapterId={pickDefaultAdapter()?.id || 'claude'}
+              defaultPermissionMode={configRes?.config.defaultPermissionMode || 'bypassPermissions'}
+              leadDisplayName={leadDisplayName}
+              onAddRepo={() => setShowAddRepo(true)}
+              onLaunch={handleLaunchNewTask}
+              onRefreshAdapterModels={handleRefreshAdapterModels}
+              onNotify={showToast}
+              onOpenFile={(repoId, relPath) => {
+                setPreviewFileRepoId(repoId);
+                setPreviewFileWorktreeId(null);
+                setPreviewFilePath(relPath);
+              }}
+            />
           ) : (
             <>
-              {/* Minimal Session Tabs (only shown when >1 session exists in a worktree; NO + New Agent button) */}
-              {worktreeSessions.length > 1 && (
+              {/* Minimal Session Tabs (only shown on non-lead worktrees with >1 session) */}
+              {!activeWorktree.isLead && worktreeSessions.length > 1 && (
                 <div
-                  className="h-9 px-3 flex items-center gap-1.5 border-b shrink-0 overflow-x-auto select-none"
+                  className="h-9 px-4 flex items-center gap-1.5 border-b shrink-0 overflow-x-auto select-none"
                   style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
                 >
                   {worktreeSessions.map((sess) => {
@@ -1283,22 +1830,28 @@ export const App: React.FC = () => {
                       <div
                         key={sess.id}
                         onClick={() => setActiveSessionId(sess.id)}
-                        className="group flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[12px] cursor-pointer shrink-0 transition-colors"
+                        className={`cove-row group flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] cursor-pointer shrink-0 ${
+                          isPrimary ? 'is-active' : ''
+                        }`}
                         style={{
-                          background: isPrimary ? 'var(--bg-canvas)' : 'transparent',
-                          borderColor: isPrimary ? 'var(--border-strong)' : 'transparent',
                           color: isPrimary ? 'var(--text-primary)' : 'var(--text-secondary)',
                         }}
                       >
                         <span
-                          className={`w-2 h-2 rounded-full shrink-0 ${sess.status === 'running' ? 'animate-pulse-dot' : ''}`}
+                          className={`w-[7px] h-[7px] rounded-full shrink-0 ${
+                            sess.status === 'running' ? 'cove-pulse-ring' : ''
+                          }`}
                           style={{
                             background:
                               sess.status === 'running'
-                                ? '#10b981'
+                                ? 'var(--status-ok-dot)'
                                 : sess.status === 'waiting'
-                                  ? '#f59e0b'
-                                  : '#94a3b8',
+                                  ? 'var(--status-warn-dot)'
+                                  : 'var(--text-faint)',
+                            color:
+                              sess.status === 'running'
+                                ? 'var(--status-ok-dot)'
+                                : 'var(--status-warn-dot)',
                           }}
                         />
                         <span className="font-medium max-w-[130px] truncate">{sess.title}</span>
@@ -1331,47 +1884,28 @@ export const App: React.FC = () => {
               {worktreeSessions.length === 0 || !activeSession ? (
                 <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
                   <div
-                    className="w-12 h-12 rounded-2xl flex items-center justify-center mb-3"
-                    style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                    className="w-12 h-12 rounded-2xl flex items-center justify-center mb-3.5"
+                    style={{ background: 'var(--bg-surface)', boxShadow: 'var(--shadow-card)', color: 'var(--text-primary)' }}
                   >
-                    <Bot size={24} />
+                    <Bot size={22} strokeWidth={1.7} />
                   </div>
-                  <div className="text-[15.5px] font-semibold mb-1">{activeWorktree.name} 已就绪</div>
-                  <div className="text-[12.5px] font-mono mb-4" style={{ color: 'var(--text-muted)' }}>
+                  <div className="text-[15.5px] font-semibold tracking-tight mb-1">{activeWorktree.name} 已就绪</div>
+                  <div className="text-[12.5px] font-mono mb-5" style={{ color: 'var(--text-muted)' }}>
                     {activeWorktree.path}
                   </div>
                   <button
                     type="button"
                     onClick={handleStartDefaultSession}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-[13px] font-medium text-white cursor-pointer"
-                    style={{ background: 'var(--accent)' }}
+                    className="inline-flex items-center gap-1.5 h-9 px-4 rounded-[9px] text-[13px] font-medium cursor-pointer hover:opacity-90 transition-opacity"
+                    style={{ background: 'var(--ink-bg)', color: 'var(--ink-fg)' }}
                   >
                     <Bot size={15} />
                     <span>开始对话</span>
                   </button>
                 </div>
-              ) : viewMode === 'terminal' ? (
-                <div className="flex-1 min-h-0 flex">
-                  <div className="flex-1 min-w-0 min-h-0 flex flex-col">
-                    <TerminalPane session={activeSession} theme={theme} />
-                  </div>
-                </div>
               ) : (
                 <>
-                  {/* Live Sub-Workers Strip inside Project Lead Agent view */}
-                  {activeSession.role === 'lead' && activeRepo && (
-                    <LeadWorkersStrip
-                      repoName={activeRepo.name}
-                      workers={leadWorkers}
-                      adapters={adapters}
-                      loading={leadWorkersLoading}
-                      onRefresh={() => refreshLeadWorkers(activeRepo.id)}
-                      onJumpToWorker={handleJumpToWorker}
-                      onDispatchWorker={handleDispatchWorker}
-                    />
-                  )}
-
-                  {/* Focused Single-Column Chat View */}
+                  {/* Focused Chat View */}
                   <div className="flex-1 min-h-0 flex">
                     <ChatPane
                       session={activeSession}
@@ -1380,33 +1914,73 @@ export const App: React.FC = () => {
                       diffFiles={diffFiles}
                       streamingMessageId={streamingMsgBySession[activeSession.id] || null}
                       liveProgress={liveProgressBySession[activeSession.id] || null}
+                      leadDisplayName={leadDisplayName}
+                      leadAvatar={leadAvatar}
+                      userAvatar={userAvatar}
+                      workerAvatar={workerAvatar}
                       onActionClick={handleActionClick}
-                      onOpenFile={(relPath) => setPreviewFilePath(relPath)}
-                      onOpenDiff={() => setDiffOpen(true)}
+                      onOpenFile={(relPath, sourceWtId) => {
+                        setPreviewFileRepoId(null);
+                        setPreviewFileWorktreeId(sourceWtId || null);
+                        setPreviewFilePath(relPath);
+                      }}
+                      onOpenDiff={(initialFile) => openDiffModal(initialFile)}
                       onScrolledUpChange={setChatScrolledUp}
                       scrollToBottomSignal={scrollToBottomSignal}
                     />
                   </div>
 
                   {/* Bottom Floating Pills + Collapsible Task Checklist + Composer */}
-                  <div className="px-4 pt-1.5 pb-3.5 shrink-0" style={{ background: 'var(--bg-canvas)' }}>
+                  <div className="px-4 sm:px-6 pt-1 pb-4 shrink-0" style={{ background: 'var(--bg-canvas)' }}>
                     {showFloatingPills && (
-                      <div className="max-w-[820px] mx-auto mb-2 flex items-center justify-between gap-2">
+                      <div className="max-w-[760px] mx-auto mb-2 flex items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5 flex-wrap">
+                          {runningWorkers.map((w) => (
+                            <button
+                              key={w.session.id}
+                              type="button"
+                              onClick={() => handleJumpToWorker(w)}
+                              className="h-7 px-2.5 rounded-full inline-flex items-center gap-1.5 text-[12px] font-medium cursor-pointer transition-all hover:opacity-90"
+                              style={{
+                                background: 'var(--bg-elevated)',
+                                color: 'var(--text-primary)',
+                                boxShadow: 'var(--shadow-card)',
+                              }}
+                              title={`点击快捷进入子 Worker「${w.session.title || w.worktree.name}」(${w.branch})`}
+                            >
+                              <span
+                                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                  w.status === 'running' || w.status === 'starting' ? 'cove-pulse-ring' : ''
+                                }`}
+                                style={{
+                                  background:
+                                    w.status === 'waiting' ? 'var(--status-warn-dot)' : 'var(--status-ok-dot)',
+                                  color:
+                                    w.status === 'waiting' ? 'var(--status-warn-dot)' : 'var(--status-ok-dot)',
+                                }}
+                              />
+                              <span className="max-w-[150px] truncate">{w.session.title || w.worktree.name}</span>
+                              <span className="text-[11px] hidden sm:inline" style={{ color: 'var(--text-muted)' }}>
+                                {w.status === 'waiting' ? '等待输入' : '运行中'}
+                              </span>
+                              <ArrowUpRight size={11.5} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
+                            </button>
+                          ))}
+
                           {activeTodos.length > 0 && (
                             <button
                               type="button"
                               onClick={() => setTodosOpen((v) => !v)}
-                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[12px] font-medium cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+                              className="h-7 px-2.5 rounded-full inline-flex items-center gap-1.5 text-[12px] font-medium cursor-pointer transition-colors"
                               style={{
                                 background: todosOpen ? 'var(--accent-soft)' : 'var(--bg-elevated)',
-                                borderColor: todosOpen ? 'var(--accent)' : 'var(--border)',
                                 color: todosOpen ? 'var(--accent)' : 'var(--text-secondary)',
+                                boxShadow: todosOpen ? 'inset 0 0 0 1px var(--accent-border)' : 'var(--shadow-card)',
                               }}
                             >
-                              <ListChecks size={13} />
+                              <ListChecks size={12.5} />
                               <span>
-                                {completedTodos === activeTodos.length ? '已完成' : '处理中'} {completedTodos}/{activeTodos.length}
+                                {completedTodos === activeTodos.length ? '已完成' : '任务进度'} {completedTodos}/{activeTodos.length}
                               </span>
                             </button>
                           )}
@@ -1414,20 +1988,19 @@ export const App: React.FC = () => {
                           {diffFiles.length > 0 && (
                             <button
                               type="button"
-                              onClick={() => setDiffOpen((v) => !v)}
-                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[12px] font-medium cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+                              onClick={() => openDiffModal()}
+                              className="h-7 px-2.5 rounded-full inline-flex items-center gap-1.5 text-[12px] font-medium cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
                               style={{
                                 background: diffOpen ? 'var(--accent-soft)' : 'var(--bg-elevated)',
-                                borderColor: diffOpen ? 'var(--accent)' : 'var(--border)',
                                 color: diffOpen ? 'var(--accent)' : 'var(--text-secondary)',
+                                boxShadow: diffOpen ? 'inset 0 0 0 1px var(--accent-border)' : 'var(--shadow-card)',
                               }}
                             >
-                              <FileDiff size={13} />
-                              <span>{diffFiles.length} 个文件变更</span>
+                              <span>{diffFiles.length} 个变更</span>
                               {(diffTotals.add > 0 || diffTotals.del > 0) && (
-                                <span className="font-mono text-[11.5px] inline-flex items-center gap-1">
-                                  {diffTotals.add > 0 && <span style={{ color: '#059669' }}>+{diffTotals.add}</span>}
-                                  {diffTotals.del > 0 && <span style={{ color: '#dc2626' }}>-{diffTotals.del}</span>}
+                                <span className="font-mono text-[11px] inline-flex items-center gap-1">
+                                  {diffTotals.add > 0 && <span style={{ color: 'var(--status-ok)' }}>+{diffTotals.add}</span>}
+                                  {diffTotals.del > 0 && <span style={{ color: 'var(--status-err)' }}>-{diffTotals.del}</span>}
                                 </span>
                               )}
                             </button>
@@ -1438,16 +2011,15 @@ export const App: React.FC = () => {
                           <button
                             type="button"
                             onClick={() => setScrollToBottomSignal((n) => n + 1)}
-                            className="w-7 h-7 rounded-full border flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--bg-hover)] shrink-0"
+                            className="w-7 h-7 rounded-full flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--bg-hover)] shrink-0"
                             style={{
                               background: 'var(--bg-elevated)',
-                              borderColor: 'var(--border-strong)',
                               color: 'var(--text-secondary)',
-                              boxShadow: '0 2px 6px rgba(15, 23, 42, 0.08)',
+                              boxShadow: 'var(--shadow-card)',
                             }}
                             title="回到底部"
                           >
-                            <ArrowDown size={14} />
+                            <ArrowDown size={13.5} />
                           </button>
                         )}
                       </div>
@@ -1465,6 +2037,7 @@ export const App: React.FC = () => {
                       repoId={activeRepo?.id ?? null}
                       adapters={adapters}
                       activeAdapter={activeAdapter}
+                      leadDisplayName={leadDisplayName}
                       messages={messagesBySession[activeSession.id] || []}
                       prompt={prompt}
                       onPromptChange={setPrompt}
@@ -1477,8 +2050,22 @@ export const App: React.FC = () => {
                       onEffortChange={(ef) => handleEffortChange(activeSession.id, ef)}
                       onModelChange={(m) => handleModelChange(activeSession.id, m)}
                       onAdapterChange={(adId) => handleAdapterChange(activeSession.id, adId)}
+                      onRefreshModels={
+                        activeAdapter ? () => handleRefreshAdapterModels(activeAdapter.id) : undefined
+                      }
                       onContextWindowChange={(cw) => handleContextWindowChange(activeSession.id, cw)}
-                      onOpenFile={(relPath) => setPreviewFilePath(relPath)}
+                      onCompactContext={() => handleCompactSession(activeSession.id)}
+                      compacting={compactingSessionId === activeSession.id}
+                      onOpenLeadMemory={
+                        activeSession.role === 'lead' && activeRepo
+                          ? () => setLeadMemoryRepoId(activeRepo.id)
+                          : undefined
+                      }
+                      onOpenFile={(relPath) => {
+                        setPreviewFileRepoId(null);
+                        setPreviewFileWorktreeId(null);
+                        setPreviewFilePath(relPath);
+                      }}
                       onNotify={showToast}
                       sending={sending}
                       isRunning={!!activeRunning}
@@ -1494,34 +2081,78 @@ export const App: React.FC = () => {
             </>
           )}
         </main>
-
-        {/* Right Collapsible Git Diff Drawer */}
-        {diffOpen && (
-          <DiffDrawer
-            worktreeId={activeWorktreeId}
-            files={diffFiles}
-            loading={diffLoading}
-            onRefresh={() => refreshDiff(activeWorktreeId)}
-            onClose={() => setDiffOpen(false)}
-          />
-        )}
       </div>
 
-      {/* File Preview Slide-Over Drawer */}
+      {/* Spacious IDE-Style Git Diff Review Modal */}
+      {diffOpen && (
+        <DiffModal
+          worktreeId={activeWorktreeId}
+          branch={activeWorktree?.branch}
+          baseBranch={activeRepo?.defaultBranch}
+          isLead={activeWorktree?.isLead}
+          repoName={activeRepo?.name}
+          files={diffFiles}
+          initialFile={diffInitialFile}
+          loading={diffLoading}
+          onRefresh={() => refreshDiff(activeWorktreeId)}
+          onOpenRawFile={(relPath) => {
+            setPreviewFileRepoId(null);
+            setPreviewFileWorktreeId(null);
+            setPreviewFilePath(relPath);
+          }}
+          onClose={() => setDiffOpen(false)}
+        />
+      )}
+
+      {/* Spacious Centered File Preview Modal */}
       <FilePreviewDrawer
-        worktreeId={activeWorktreeId}
-        repoId={activeRepo?.id ?? null}
-        isLead={activeWorktree?.isLead}
+        worktreeId={previewFileRepoId ? null : activeWorktreeId}
+        preferWorktreeId={previewFileWorktreeId}
+        repoId={previewFileRepoId ?? activeRepo?.id ?? null}
+        isLead={previewFileRepoId ? true : activeWorktree?.isLead}
         filePath={previewFilePath}
-        onClose={() => setPreviewFilePath(null)}
+        onClose={() => {
+          setPreviewFilePath(null);
+          setPreviewFileRepoId(null);
+          setPreviewFileWorktreeId(null);
+        }}
       />
 
       {/* Modals */}
+      {configRes && !configRes.config.onboardingCompleted && (
+        <FirstRunModal
+          initialDataDir={configRes.dataDir}
+          onCompleted={async (newDir) => {
+            setMessagesBySession({});
+            await loadAll();
+            showToast(`Cove 数据目录已就绪：${newDir}`);
+          }}
+        />
+      )}
+
+      {leadMemoryRepoId && (() => {
+        const memRepo = repos.find((r) => r.id === leadMemoryRepoId);
+        if (!memRepo) return null;
+        return (
+          <LeadMemoryModal
+            repoId={memRepo.id}
+            repoName={memRepo.name}
+            onNotify={showToast}
+            onClose={() => setLeadMemoryRepoId(null)}
+          />
+        );
+      })()}
+
       {showSettings && configRes && (
         <SettingsModal
           configRes={configRes}
           adapters={adapters}
           onSaveConfig={saveConfig}
+          onRelocateDataDir={handleRelocateDataDir}
+          onReloadConfig={async () => {
+            const cfg = await api.getConfig();
+            setConfigRes(cfg);
+          }}
           onSaveAdapter={async (ad: AdapterConfig) => {
             const list = await api.saveAdapter(ad);
             setAdapters(list);
@@ -1534,6 +2165,12 @@ export const App: React.FC = () => {
             const list = await api.deleteAdapter(id);
             setAdapters(list);
           }}
+          onRefreshAdapterModels={handleRefreshAdapterModels}
+          onUploadAvatar={async (role, file) => {
+            const res = await api.uploadAvatar(role, file);
+            setConfigRes((prev) => (prev ? { ...prev, config: res.config } : prev));
+            return res.url;
+          }}
           onClose={() => setShowSettings(false)}
         />
       )}
@@ -1543,13 +2180,16 @@ export const App: React.FC = () => {
           repos={repos}
           worktrees={worktrees}
           theme={theme}
-          viewMode={viewMode}
           diffOpen={diffOpen}
-          onSelectWorktree={(id) => setActiveWorktreeId(id)}
+          leadDisplayName={leadDisplayName}
+          onOpenNewTask={() => openNewTaskHome()}
+          onSelectWorktree={(id) => {
+            setActiveWorktreeId(id);
+            setNewTaskOpen(false);
+          }}
           onSelectLead={handleSelectLead}
           onToggleDiff={() => setDiffOpen((v) => !v)}
           onToggleTheme={toggleTheme}
-          onToggleViewMode={toggleViewMode}
           onOpenSettings={() => setShowSettings(true)}
           onClose={() => setShowPalette(false)}
         />
@@ -1557,26 +2197,54 @@ export const App: React.FC = () => {
 
       {showAddRepo && <AddRepoModal onAdd={handleAddRepo} onClose={() => setShowAddRepo(false)} />}
 
-      {newWorktreeRepo && (
-        <NewWorktreeModal
-          repo={newWorktreeRepo}
-          onCreate={handleCreateWorktree}
-          onClose={() => setNewWorktreeRepo(null)}
+      {cleanupRepo && (
+        <WorkspaceCleanupModal
+          repo={cleanupRepo}
+          onCleaned={(deletedIds) => {
+            if (deletedIds.length > 0) {
+              const delSet = new Set(deletedIds);
+              setWorktrees((prev) => prev.filter((w) => !delSet.has(w.id)));
+              setSessions((prev) => prev.filter((s) => !delSet.has(s.worktreeId)));
+              if (activeWorktreeId && delSet.has(activeWorktreeId)) {
+                setActiveWorktreeId(null);
+                setNewTaskOpen(true);
+              }
+              showToast(`已清理 ${deletedIds.length} 个工作区并整理 Git 索引`);
+            } else {
+              showToast(`已执行 git worktree prune 整理 ${cleanupRepo.name} 索引`);
+            }
+          }}
+          onClose={() => setCleanupRepo(null)}
         />
       )}
 
-      {/* Subtle Toast */}
+      <ConfirmModal dialog={confirmDialog} onClose={() => setConfirmDialog(null)} />
+
+      {/* Crisp Ink Toast */}
       {toast && (
         <div
-          className="fixed bottom-5 right-5 z-50 px-3.5 py-2 rounded-lg border text-[12.5px] font-medium"
+          className="cove-pop fixed bottom-5 right-5 z-50 px-3.5 py-2 rounded-xl text-[12.5px] font-medium flex items-center gap-3 max-w-[380px]"
           style={{
-            background: 'var(--bg-elevated)',
-            borderColor: 'var(--border-strong)',
-            boxShadow: 'var(--shadow-modal)',
-            color: 'var(--text-primary)',
+            background: 'var(--ink-bg)',
+            boxShadow: 'var(--shadow-popover)',
+            color: 'var(--ink-fg)',
           }}
         >
-          {toast}
+          <span className="truncate">{toast.message}</span>
+          {toast.actionLabel && toast.onAction && (
+            <button
+              type="button"
+              onClick={() => {
+                const fn = toast.onAction;
+                setToast(null);
+                fn?.();
+              }}
+              className="px-2.5 py-1 rounded-md text-[11.5px] font-semibold cursor-pointer shrink-0 hover:opacity-90"
+              style={{ background: 'var(--accent)', color: '#ffffff' }}
+            >
+              {toast.actionLabel}
+            </button>
+          )}
         </div>
       )}
     </div>

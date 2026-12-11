@@ -55,7 +55,7 @@ function renderInline(text: string): React.ReactNode[] {
       nodes.push(
         <code
           key={key++}
-          className="px-1.5 py-0.5 rounded-md text-[12.5px] font-mono align-baseline"
+          className="px-1.5 py-[1px] rounded-[5px] text-[0.875em] font-mono align-baseline"
           style={{
             background: 'var(--inline-code-bg)',
             border: '1px solid var(--inline-code-border)',
@@ -118,25 +118,25 @@ function CodeBlock({ lang, content }: { lang: string; content: string }) {
 
   return (
     <div
-      className="my-3.5 rounded-xl overflow-hidden border"
-      style={{ background: 'var(--code-bg)', borderColor: 'var(--border)' }}
+      className="my-3.5 rounded-[10px] overflow-hidden"
+      style={{ background: 'var(--code-bg)', boxShadow: 'inset 0 0 0 1px var(--border)' }}
     >
       <div
         className="flex items-center justify-between px-3.5 py-1.5 text-[11px]"
         style={{ borderBottom: '1px solid var(--border)', color: 'var(--text-muted)' }}
       >
-        <span className="font-mono uppercase tracking-wide">{lang}</span>
+        <span className="font-mono uppercase tracking-wider">{lang}</span>
         <button
           type="button"
           onClick={handleCopy}
           className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
           style={{ color: 'var(--text-secondary)' }}
         >
-          {copied ? <Check size={12} /> : <Copy size={12} />}
+          {copied ? <Check size={11.5} /> : <Copy size={11.5} />}
           <span>{copied ? '已复制' : '复制'}</span>
         </button>
       </div>
-      <pre className="px-3.5 py-3 m-0 overflow-x-auto text-[12.5px] leading-[1.6] font-mono">
+      <pre className="px-3.5 py-3 m-0 overflow-x-auto text-[12.5px] leading-[1.65] font-mono">
         <code>{content}</code>
       </pre>
     </div>
@@ -307,8 +307,8 @@ export const MarkdownView: React.FC<{ content: string }> = ({ content }) => {
             elements.push(
               <div
                 key={`${key}-table`}
-                className="my-3.5 rounded-xl border overflow-hidden"
-                style={{ borderColor: 'var(--border)' }}
+                className="my-3.5 rounded-[10px] overflow-hidden"
+                style={{ boxShadow: 'inset 0 0 0 1px var(--border)' }}
               >
                 <div className="overflow-x-auto">
                   <table className="w-full border-collapse text-[13.5px] leading-[1.55]">

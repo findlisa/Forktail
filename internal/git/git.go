@@ -35,6 +35,7 @@ type FileChange struct {
 	Status    string `json:"status"` // M | A | D | R | ? | U
 	Additions int    `json:"additions"`
 	Deletions int    `json:"deletions"`
+	Hunks     int    `json:"hunks"`
 	Untracked bool   `json:"untracked"`
 }
 
@@ -75,12 +76,26 @@ func (m *Manager) resolveGit() (string, error) {
 	return p, nil
 }
 
+// WorktreeEntry describes a Git worktree reported by `git worktree list --porcelain`.
+type WorktreeEntry struct {
+	Path   string
+	Branch string
+	Head   string
+}
+
 func (m *Manager) run(ctx context.Context, cwd string, args ...string) (string, string, error) {
 	exe, err := m.resolveGit()
 	if err != nil {
 		return "", "", err
 	}
-	cmd := exec.CommandContext(ctx, exe, args...)
+	fullArgs := args
+	if len(args) > 0 && args[0] != "--version" {
+		fullArgs = make([]string, 0, len(args)+2)
+		fullArgs = append(fullArgs, "-c", "core.quotepath=false")
+		fullArgs = append(fullArgs, args...)
+	}
+	cmd := exec.CommandContext(ctx, exe, fullArgs...)
+	hideGitWindow(cmd)
 	if cwd != "" {
 		cmd.Dir = cwd
 	}
@@ -89,6 +104,87 @@ func (m *Manager) run(ctx context.Context, cwd string, args ...string) (string, 
 	cmd.Stderr = &stderr
 	err = cmd.Run()
 	return stdout.String(), stderr.String(), err
+}
+
+// unquoteGitPath decodes Git's C-style quoted paths (including octal UTF-8 byte escapes like \345\237\272)
+// into a clean UTF-8 path before any slash normalization.
+func unquoteGitPath(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) < 2 || s[0] != '"' || s[len(s)-1] != '"' {
+		return s
+	}
+	inner := s[1 : len(s)-1]
+	buf := make([]byte, 0, len(inner))
+	for i := 0; i < len(inner); i++ {
+		if inner[i] != '\\' || i+1 >= len(inner) {
+			buf = append(buf, inner[i])
+			continue
+		}
+		i++
+		switch inner[i] {
+		case '\\':
+			buf = append(buf, '\\')
+		case '"':
+			buf = append(buf, '"')
+		case 'n':
+			buf = append(buf, '\n')
+		case 'r':
+			buf = append(buf, '\r')
+		case 't':
+			buf = append(buf, '\t')
+		case 'b':
+			buf = append(buf, '\b')
+		case 'f':
+			buf = append(buf, '\f')
+		case 'a':
+			buf = append(buf, '\a')
+		case 'v':
+			buf = append(buf, '\v')
+		case '0', '1', '2', '3', '4', '5', '6', '7':
+			if i+2 < len(inner) &&
+				inner[i+1] >= '0' && inner[i+1] <= '7' &&
+				inner[i+2] >= '0' && inner[i+2] <= '7' {
+				v := (inner[i]-'0')*64 + (inner[i+1]-'0')*8 + (inner[i+2] - '0')
+				buf = append(buf, byte(v))
+				i += 2
+			} else {
+				buf = append(buf, inner[i])
+			}
+		default:
+			buf = append(buf, inner[i])
+		}
+	}
+	return string(buf)
+}
+
+func cleanGitPath(raw string) string {
+	return filepath.ToSlash(unquoteGitPath(raw))
+}
+
+func extractGitRenamedTarget(raw string) string {
+	s := strings.TrimSpace(raw)
+	// Walk outside double quotes to find " -> " delimiter safely.
+	inQuote := false
+	escaped := false
+	for i := 0; i+4 <= len(s); i++ {
+		ch := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if ch == '\\' && inQuote {
+			escaped = true
+			continue
+		}
+		if ch == '"' {
+			inQuote = !inQuote
+			continue
+		}
+		if !inQuote && s[i:i+4] == " -> " {
+			return strings.TrimSpace(s[i+4:])
+		}
+	}
+	return s
 }
 
 // Check probes git availability and version.
@@ -211,6 +307,90 @@ func (m *Manager) RemoveWorktree(ctx context.Context, repoRoot, worktreePath str
 	return nil
 }
 
+// PruneWorktrees removes stale administrative metadata for deleted worktree directories.
+func (m *Manager) PruneWorktrees(ctx context.Context, repoRoot string) error {
+	_, stderr, err := m.run(ctx, repoRoot, "worktree", "prune")
+	if err != nil {
+		return fmt.Errorf("git worktree prune failed: %s", strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// ListGitWorktrees returns all active worktrees registered with Git for repoRoot,
+// including worktrees created directly via `git worktree add` outside Cove.
+func (m *Manager) ListGitWorktrees(ctx context.Context, repoRoot string) ([]WorktreeEntry, error) {
+	out, stderr, err := m.run(ctx, repoRoot, "worktree", "list", "--porcelain")
+	if err != nil {
+		return nil, fmt.Errorf("git worktree list failed: %s", strings.TrimSpace(stderr))
+	}
+	var entries []WorktreeEntry
+	var cur *WorktreeEntry
+	flush := func() {
+		if cur != nil && strings.TrimSpace(cur.Path) != "" {
+			entries = append(entries, *cur)
+		}
+		cur = nil
+	}
+	for _, rawLine := range strings.Split(out, "\n") {
+		line := strings.TrimRight(rawLine, "\r")
+		if strings.TrimSpace(line) == "" {
+			flush()
+			continue
+		}
+		if strings.HasPrefix(line, "worktree ") {
+			flush()
+			p := filepath.Clean(strings.TrimSpace(strings.TrimPrefix(line, "worktree ")))
+			cur = &WorktreeEntry{Path: p}
+		} else if cur != nil && strings.HasPrefix(line, "HEAD ") {
+			cur.Head = strings.TrimSpace(strings.TrimPrefix(line, "HEAD "))
+		} else if cur != nil && strings.HasPrefix(line, "branch ") {
+			b := strings.TrimSpace(strings.TrimPrefix(line, "branch "))
+			cur.Branch = strings.TrimPrefix(b, "refs/heads/")
+		}
+	}
+	flush()
+	return entries, nil
+}
+
+// ShowFileAtRef reads a file's raw bytes from a Git ref (branch/commit) via `git show <ref>:<relPath>`.
+func (m *Manager) ShowFileAtRef(ctx context.Context, repoRoot, ref, relPath string) ([]byte, error) {
+	exe, err := m.resolveGit()
+	if err != nil {
+		return nil, err
+	}
+	cleanRel := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(relPath)), "./")
+	if cleanRel == "" || strings.HasPrefix(cleanRel, "/") || strings.Contains(cleanRel, "..") {
+		return nil, errors.New("invalid relative git path")
+	}
+	cmd := exec.CommandContext(ctx, exe, "-c", "core.quotepath=false", "show", fmt.Sprintf("%s:%s", strings.TrimSpace(ref), cleanRel))
+	hideGitWindow(cmd)
+	cmd.Dir = repoRoot
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("git show failed: %s", strings.TrimSpace(stderr.String()))
+	}
+	return stdout.Bytes(), nil
+}
+
+// ListFilesAtRef lists file paths tracked in a Git ref via `git ls-tree -r --name-only <ref>`.
+func (m *Manager) ListFilesAtRef(ctx context.Context, repoRoot, ref string) ([]string, error) {
+	out, stderr, err := m.run(ctx, repoRoot, "ls-tree", "-r", "--name-only", strings.TrimSpace(ref))
+	if err != nil {
+		return nil, fmt.Errorf("git ls-tree failed: %s", strings.TrimSpace(stderr))
+	}
+	var files []string
+	for _, rawLine := range strings.Split(out, "\n") {
+		line := strings.TrimRight(rawLine, "\r")
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		files = append(files, cleanGitPath(line))
+	}
+	return files, nil
+}
+
 // ListChanges returns modified, staged, deleted, and untracked files with +/- line stats.
 func (m *Manager) ListChanges(ctx context.Context, worktreePath string) ([]FileChange, error) {
 	statusOut, stderr, err := m.run(ctx, worktreePath, "status", "--porcelain=v1", "-uall")
@@ -231,7 +411,7 @@ func (m *Manager) ListChanges(ctx context.Context, worktreePath string) ([]FileC
 			}
 			add, _ := strconv.Atoi(parts[0])
 			del, _ := strconv.Atoi(parts[1])
-			p := filepath.ToSlash(parts[2])
+			p := cleanGitPath(extractGitRenamedTarget(parts[2]))
 			cur := stats[p]
 			cur[0] += add
 			cur[1] += del
@@ -246,6 +426,23 @@ func (m *Manager) ListChanges(ctx context.Context, worktreePath string) ([]FileC
 		parseNumstat(staged)
 	}
 
+	// Count contiguous edit hunks per file via `--unified=0` in a single git invocation.
+	hunks := map[string]int{}
+	if diffAll, _, err := m.run(ctx, worktreePath, "diff", "HEAD", "--unified=0"); err == nil {
+		hunks = parseDiffHunkCounts(diffAll)
+	} else {
+		if uDiff, _, err2 := m.run(ctx, worktreePath, "diff", "--unified=0"); err2 == nil {
+			for k, v := range parseDiffHunkCounts(uDiff) {
+				hunks[k] += v
+			}
+		}
+		if sDiff, _, err3 := m.run(ctx, worktreePath, "diff", "--cached", "--unified=0"); err3 == nil {
+			for k, v := range parseDiffHunkCounts(sDiff) {
+				hunks[k] += v
+			}
+		}
+	}
+
 	changes := []FileChange{}
 	for _, rawLine := range strings.Split(statusOut, "\n") {
 		line := strings.TrimRight(rawLine, "\r")
@@ -253,22 +450,23 @@ func (m *Manager) ListChanges(ctx context.Context, worktreePath string) ([]FileC
 			continue
 		}
 		xy := line[:2]
-		filePath := strings.TrimSpace(line[3:])
-		// Handle rename format: "old -> new"
-		if idx := strings.Index(filePath, " -> "); idx >= 0 {
-			filePath = filePath[idx+4:]
-		}
-		filePath = strings.Trim(filePath, `"`)
-		filePath = filepath.ToSlash(filePath)
+		filePath := extractGitRenamedTarget(strings.TrimSpace(line[3:]))
+		filePath = cleanGitPath(filePath)
 
 		untracked := xy == "??"
 		status := classifyStatus(xy)
 		st := stats[filePath]
+		hunkCount := hunks[filePath]
 
 		if untracked {
 			if n, ok := countFileLines(filepath.Join(worktreePath, filepath.FromSlash(filePath))); ok {
 				st[0] = n
 			}
+			if hunkCount == 0 {
+				hunkCount = 1
+			}
+		} else if hunkCount == 0 && (st[0] > 0 || st[1] > 0 || status == "A" || status == "D") {
+			hunkCount = 1
 		}
 
 		changes = append(changes, FileChange{
@@ -276,10 +474,166 @@ func (m *Manager) ListChanges(ctx context.Context, worktreePath string) ([]FileC
 			Status:    status,
 			Additions: st[0],
 			Deletions: st[1],
+			Hunks:     hunkCount,
 			Untracked: untracked,
 		})
 	}
 	return changes, nil
+}
+
+// parseDiffHunkCounts parses `git diff --unified=0` output and counts `@@ ... @@` edit hunks per file.
+func parseDiffHunkCounts(diffOut string) map[string]int {
+	counts := map[string]int{}
+	curFile := ""
+	for _, rawLine := range strings.Split(diffOut, "\n") {
+		line := strings.TrimRight(rawLine, "\r")
+		if strings.HasPrefix(line, "diff --git ") {
+			curFile = ""
+			if idx := strings.LastIndex(line, " b/"); idx >= 0 {
+				curFile = cleanGitPath(strings.TrimSpace(line[idx+3:]))
+			} else if idx := strings.LastIndex(line, ` "b/`); idx >= 0 {
+				curFile = strings.TrimPrefix(cleanGitPath(strings.TrimSpace(line[idx+1:])), "b/")
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "+++ b/") {
+			curFile = cleanGitPath(strings.TrimSpace(strings.TrimPrefix(line, "+++ b/")))
+			continue
+		}
+		if strings.HasPrefix(line, `+++ "b/`) {
+			curFile = strings.TrimPrefix(cleanGitPath(strings.TrimSpace(strings.TrimPrefix(line, "+++ "))), "b/")
+			continue
+		}
+		if strings.HasPrefix(line, "--- a/") && curFile == "" {
+			curFile = cleanGitPath(strings.TrimSpace(strings.TrimPrefix(line, "--- a/")))
+			continue
+		}
+		if strings.HasPrefix(line, `--- "a/`) && curFile == "" {
+			curFile = strings.TrimPrefix(cleanGitPath(strings.TrimSpace(strings.TrimPrefix(line, "--- "))), "a/")
+			continue
+		}
+		if strings.HasPrefix(line, "@@ ") && curFile != "" {
+			counts[curFile]++
+		}
+	}
+	return counts
+}
+
+// ListBranchChanges returns committed changes on HEAD relative to baseBranch (`baseBranch...HEAD`).
+func (m *Manager) ListBranchChanges(ctx context.Context, worktreePath, baseBranch string) ([]FileChange, error) {
+	base := strings.TrimSpace(baseBranch)
+	if base == "" {
+		base = "main"
+	}
+	spec := base + "...HEAD"
+	statusOut, stderr, err := m.run(ctx, worktreePath, "diff", "--name-status", spec)
+	if err != nil {
+		// Fallback to two-dot range if merge-base is unavailable (e.g. orphan history).
+		spec = base + "..HEAD"
+		statusOut, stderr, err = m.run(ctx, worktreePath, "diff", "--name-status", spec)
+		if err != nil {
+			return nil, fmt.Errorf("git branch diff failed: %s", strings.TrimSpace(stderr))
+		}
+	}
+
+	stats := map[string][2]int{}
+	if numOut, _, err := m.run(ctx, worktreePath, "diff", "--numstat", spec); err == nil {
+		for _, line := range strings.Split(numOut, "\n") {
+			line = strings.TrimRight(line, "\r")
+			if line == "" {
+				continue
+			}
+			parts := strings.Split(line, "\t")
+			if len(parts) < 3 {
+				continue
+			}
+			add, _ := strconv.Atoi(parts[0])
+			del, _ := strconv.Atoi(parts[1])
+			p := cleanGitPath(extractGitRenamedTarget(parts[2]))
+			if len(parts) >= 4 {
+				// git diff --numstat -M outputs old\tnew in separate columns when renamed
+				p = cleanGitPath(parts[len(parts)-1])
+			}
+			stats[p] = [2]int{add, del}
+		}
+	}
+
+	hunks := map[string]int{}
+	if diffAll, _, err := m.run(ctx, worktreePath, "diff", "--unified=0", spec); err == nil {
+		hunks = parseDiffHunkCounts(diffAll)
+	}
+
+	changes := []FileChange{}
+	for _, rawLine := range strings.Split(statusOut, "\n") {
+		line := strings.TrimRight(rawLine, "\r")
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		parts := strings.Split(line, "\t")
+		if len(parts) < 2 {
+			continue
+		}
+		code := strings.TrimSpace(parts[0])
+		filePath := cleanGitPath(parts[len(parts)-1])
+		status := "M"
+		switch {
+		case strings.HasPrefix(code, "A"):
+			status = "A"
+		case strings.HasPrefix(code, "D"):
+			status = "D"
+		case strings.HasPrefix(code, "R"):
+			status = "R"
+		case strings.HasPrefix(code, "C"):
+			status = "A"
+		}
+		st := stats[filePath]
+		hunkCount := hunks[filePath]
+		if hunkCount == 0 && (st[0] > 0 || st[1] > 0 || status == "A" || status == "D") {
+			hunkCount = 1
+		}
+		changes = append(changes, FileChange{
+			Path:      filePath,
+			Status:    status,
+			Additions: st[0],
+			Deletions: st[1],
+			Hunks:     hunkCount,
+			Untracked: false,
+		})
+	}
+	return changes, nil
+}
+
+// BranchFileDiff returns a single file's committed unified diff against baseBranch (`baseBranch...HEAD`).
+func (m *Manager) BranchFileDiff(ctx context.Context, worktreePath, baseBranch, relPath string) (DiffResult, error) {
+	relPath = filepath.ToSlash(strings.TrimSpace(relPath))
+	if relPath == "" {
+		return DiffResult{}, errors.New("file path is required")
+	}
+	if strings.HasPrefix(relPath, "/") || strings.Contains(relPath, "..") {
+		return DiffResult{}, errors.New("invalid relative file path")
+	}
+	base := strings.TrimSpace(baseBranch)
+	if base == "" {
+		base = "main"
+	}
+	diffOut, _, err := m.run(ctx, worktreePath, "diff", base+"...HEAD", "--", relPath)
+	if err != nil {
+		diffOut, _, err = m.run(ctx, worktreePath, "diff", base+"..HEAD", "--", relPath)
+		if err != nil {
+			return DiffResult{}, err
+		}
+	}
+	truncated := false
+	if len(diffOut) > MaxDiffBytes {
+		diffOut = diffOut[:MaxDiffBytes] + "\n... [diff truncated at 256 KB]"
+		truncated = true
+	}
+	return DiffResult{
+		Path:      relPath,
+		Diff:      diffOut,
+		Truncated: truncated,
+		Untracked: false,
+	}, nil
 }
 
 func classifyStatus(xy string) string {

@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { CheckCircle2, ChevronDown, ChevronUp, Circle, ListChecks, Loader2 } from 'lucide-react';
+import { CheckCircle2, ChevronDown, ChevronUp, Circle, Loader2 } from 'lucide-react';
 import type { TodoItem } from '../types';
 
 interface TaskChecklistProps {
@@ -21,38 +21,39 @@ export const TaskChecklist: React.FC<TaskChecklistProps> = ({ todos, open, onTog
   if (open === false) return null;
 
   const collapsed = open === undefined ? internalCollapsed : false;
-  const allDone = completedCount === safeTodos.length;
+  const pct = safeTodos.length > 0 ? Math.round((completedCount / safeTodos.length) * 100) : 0;
 
   return (
     <div
-      className="max-w-[820px] mx-auto mb-2 rounded-2xl border overflow-hidden transition-all"
+      className="max-w-[760px] mx-auto mb-2 rounded-xl overflow-hidden transition-all"
       style={{
-        background: 'var(--bg-elevated)',
-        borderColor: 'var(--border)',
-        boxShadow: '0 1px 3px rgba(15, 23, 42, 0.04)',
+        background: 'var(--bg-surface)',
+        boxShadow: 'inset 0 0 0 1px var(--border)',
       }}
     >
       <button
         type="button"
         onClick={() => (onToggle ? onToggle() : setInternalCollapsed((v) => !v))}
-        className="w-full px-3.5 py-2 flex items-center justify-between gap-2 text-left cursor-pointer hover:bg-[var(--bg-surface)] transition-colors"
+        className="w-full px-3.5 py-2 flex items-center justify-between gap-2 text-left cursor-pointer hover:bg-[var(--bg-hover)] transition-colors"
       >
-        <div className="flex items-center gap-2 min-w-0">
-          <ListChecks
-            size={15}
-            className="shrink-0"
-            style={{ color: allDone ? '#059669' : 'var(--text-secondary)' }}
-          />
-          <span className="text-[12.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
-            任务
-          </span>
-        </div>
+        <span className="text-[12px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+          执行清单
+        </span>
 
-        <div className="flex items-center gap-1.5 shrink-0" style={{ color: 'var(--text-muted)' }}>
-          <span className="text-[12px] font-mono tabular-nums">
-            {completedCount}/{todos.length}
+        <div className="flex items-center gap-2 shrink-0" style={{ color: 'var(--text-muted)' }}>
+          <div className="w-20 h-1.5 rounded-full overflow-hidden" style={{ background: 'var(--bg-hover)' }}>
+            <div
+              className="h-full rounded-full transition-all duration-300"
+              style={{
+                width: `${pct}%`,
+                background: pct === 100 ? 'var(--status-ok-dot)' : 'var(--accent)',
+              }}
+            />
+          </div>
+          <span className="text-[11px] font-mono tabular-nums">
+            {completedCount}/{safeTodos.length}
           </span>
-          {collapsed ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+          {collapsed ? <ChevronUp size={13.5} /> : <ChevronDown size={13.5} />}
         </div>
       </button>
 
@@ -61,7 +62,7 @@ export const TaskChecklist: React.FC<TaskChecklistProps> = ({ todos, open, onTog
           className="px-3.5 pb-2.5 pt-1.5 space-y-1.5 border-t max-h-44 overflow-y-auto"
           style={{ borderColor: 'var(--border)' }}
         >
-          {todos.map((item, idx) => {
+          {safeTodos.map((item, idx) => {
             const isCompleted = item.status === 'completed';
             const isInProgress = item.status === 'in_progress';
             const label = isInProgress && item.activeForm ? item.activeForm : item.content;
@@ -73,11 +74,11 @@ export const TaskChecklist: React.FC<TaskChecklistProps> = ({ todos, open, onTog
               >
                 <span className="mt-[2px] shrink-0">
                   {isCompleted ? (
-                    <CheckCircle2 size={14} style={{ color: '#10b981' }} />
+                    <CheckCircle2 size={13.5} style={{ color: 'var(--status-ok-dot)' }} />
                   ) : isInProgress ? (
-                    <Loader2 size={14} className="animate-spin" style={{ color: 'var(--accent)' }} />
+                    <Loader2 size={13.5} className="animate-spin" style={{ color: 'var(--accent)' }} />
                   ) : (
-                    <Circle size={14} style={{ color: 'var(--border-strong)' }} />
+                    <Circle size={13.5} style={{ color: 'var(--text-faint)' }} />
                   )}
                 </span>
                 <span

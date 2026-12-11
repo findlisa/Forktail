@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -9,11 +10,14 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
+	"cove/internal/adapter"
 	"cove/internal/api"
 	"cove/internal/chat"
 	"cove/internal/config"
@@ -23,8 +27,8 @@ import (
 	"cove/internal/ui"
 )
 
-// Version is set at build time via -ldflags or defaults to 0.3.0.
-var Version = "0.3.0"
+// Version is set at build time via -ldflags or defaults to 0.5.0.
+var Version = "0.5.0"
 
 func main() {
 	// Built-in sub-worker orchestration CLI (`cove worker start|list|read|send`).
@@ -36,33 +40,73 @@ func main() {
 		portFlag    int
 		noOpenFlag  bool
 		dataDirFlag string
+		modeFlag    string
 		versionFlag bool
 	)
 
 	flag.IntVar(&portFlag, "port", -1, "HTTP listen port on 127.0.0.1 (0 = auto free port)")
-	flag.BoolVar(&noOpenFlag, "no-open", false, "Do not automatically open the browser on startup")
-	flag.StringVar(&dataDirFlag, "data-dir", "", "Portable data directory (default: ./data next to cove.exe)")
+	flag.BoolVar(&noOpenFlag, "no-open", false, "Do not automatically open the browser or desktop window on startup")
+	flag.StringVar(&dataDirFlag, "data-dir", "", "Portable data directory (default: D:\\cove on Windows)")
+	flag.StringVar(&modeFlag, "mode", defaultAppMode, "Launch mode: cli | web | app")
 	flag.BoolVar(&versionFlag, "version", false, "Print version and exit")
 	flag.Parse()
 
+	mode := strings.ToLower(strings.TrimSpace(modeFlag))
+	if mode != "cli" && mode != "web" && mode != "app" {
+		mode = defaultAppMode
+	}
+
 	if versionFlag {
-		fmt.Printf("Cove v%s\n", Version)
+		fmt.Printf("Cove v%s (%s)\n", Version, mode)
 		return
+	}
+
+	fatal := func(format string, args ...any) {
+		msg := fmt.Sprintf(format, args...)
+		log.Print(msg)
+		showFatalError(mode, msg)
+		os.Exit(1)
 	}
 
 	dataDir, err := config.ResolveDataDir(dataDirFlag)
 	if err != nil {
-		log.Fatalf("resolve data dir: %v", err)
+		fatal("解析数据目录失败: %v", err)
+	}
+
+	// Single-instance reuse for GUI modes (cove-web / cove-app): if an instance is already running
+	// on this dataDir, simply bring up its browser / standalone window instead of spawning duplicates.
+	instanceFile := filepath.Join(dataDir, "cove-instance.json")
+	if mode != "cli" && portFlag < 0 && !noOpenFlag {
+		if existingLaunch, ok := probeRunningInstance(instanceFile); ok {
+			if mode == "app" {
+				launchDesktopApp(existingLaunch, filepath.Join(dataDir, "app-profile"), nil)
+			} else {
+				openURLInDefaultBrowser(existingLaunch)
+			}
+			return
+		}
 	}
 
 	cfgMgr, err := config.NewManager(dataDir)
 	if err != nil {
-		log.Fatalf("init config: %v", err)
+		fatal("初始化配置失败: %v", err)
 	}
+
+	// In GUI modes (web / app), write server logs to portable <dataDir>/logs/cove-server.log.
+	if mode != "cli" {
+		logFile := filepath.Join(cfgMgr.LogsDir(), "cove-server.log")
+		if f, fErr := os.OpenFile(logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); fErr == nil {
+			defer f.Close()
+			log.SetOutput(f)
+		}
+	}
+
+	// Pre-warm runtime CLI model catalogs in the background so the UI gets real models immediately.
+	adapter.WarmupModels(cfgMgr.Get().Adapters)
 
 	st, err := store.Open(cfgMgr.DBPath())
 	if err != nil {
-		log.Fatalf("open database: %v", err)
+		fatal("打开数据库失败: %v", err)
 	}
 	defer st.Close()
 
@@ -88,19 +132,28 @@ func main() {
 
 	authToken, err := api.GenerateAuthToken()
 	if err != nil {
-		log.Fatalf("generate auth token: %v", err)
+		fatal("生成本地认证令牌失败: %v", err)
+	}
+
+	shutdownCh := make(chan struct{})
+	var shutdownOnce sync.Once
+	triggerShutdown := func() {
+		shutdownOnce.Do(func() {
+			close(shutdownCh)
+		})
 	}
 
 	srv := api.NewServer(api.Options{
-		Version:   Version,
-		AuthToken: authToken,
-		Config:    cfgMgr,
-		Store:     st,
-		Git:       gitMgr,
-		PTY:       ptyMgr,
-		Chat:      chatRunner,
-		Events:    events,
-		UIHandler: ui.Handler(),
+		Version:      Version,
+		AuthToken:    authToken,
+		Config:       cfgMgr,
+		Store:        st,
+		Git:          gitMgr,
+		PTY:          ptyMgr,
+		Chat:         chatRunner,
+		Events:       events,
+		UIHandler:    ui.Handler(),
+		ShutdownFunc: triggerShutdown,
 	})
 
 	cfg := cfgMgr.Get()
@@ -112,11 +165,14 @@ func main() {
 	addr := fmt.Sprintf("127.0.0.1:%d", listenPort)
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		log.Fatalf("listen %s: %v", addr, err)
+		fatal("监听端口 %s 失败: %v", addr, err)
 	}
 	tcpAddr := ln.Addr().(*net.TCPAddr)
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", tcpAddr.Port)
 	launchURL := fmt.Sprintf("%s/#token=%s", baseURL, authToken)
+
+	writeRunningInstance(instanceFile, os.Getpid(), mode, baseURL, launchURL)
+	defer removeRunningInstance(instanceFile, os.Getpid())
 
 	exePath, _ := os.Executable()
 	chatRunner.SetServerRuntime(baseURL, authToken, exePath)
@@ -126,12 +182,12 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	fmt.Printf("Cove v%s listening on %s\n", Version, baseURL)
-	fmt.Printf("Data dir: %s\n", cfgMgr.DataDir())
-	fmt.Printf("Launch URL: %s\n", launchURL)
-
-	if !noOpenFlag && cfg.AutoOpenBrowser {
-		go openBrowser(launchURL)
+	if mode == "cli" {
+		fmt.Printf("Cove v%s (%s) listening on %s\n", Version, mode, baseURL)
+		fmt.Printf("Data dir: %s\n", cfgMgr.DataDir())
+		fmt.Printf("Launch URL: %s\n", launchURL)
+	} else {
+		log.Printf("Cove v%s (%s) listening on %s (dataDir=%s)", Version, mode, baseURL, cfgMgr.DataDir())
 	}
 
 	errCh := make(chan error, 1)
@@ -142,16 +198,63 @@ func main() {
 		close(errCh)
 	}()
 
+	var tray *trayController
+	switch mode {
+	case "cli":
+		if !noOpenFlag && cfg.AutoOpenBrowser {
+			go openBrowser(launchURL)
+		}
+	case "web":
+		tray = startSystemTray(
+			fmt.Sprintf("Cove v%s · 运行中 (%s)", Version, baseURL),
+			func() { openBrowser(launchURL) },
+			func() { openFolderInExplorer(cfgMgr.DataDir()) },
+			triggerShutdown,
+		)
+		if !noOpenFlag && cfg.AutoOpenBrowser {
+			go openBrowser(launchURL)
+		}
+	case "app":
+		openAppWindow := func() {
+			launchDesktopApp(launchURL, cfgMgr.AppProfileDir(), triggerShutdown)
+		}
+		tray = startSystemTray(
+			fmt.Sprintf("Cove v%s 桌面版 · 运行中", Version),
+			openAppWindow,
+			func() { openFolderInExplorer(cfgMgr.DataDir()) },
+			triggerShutdown,
+		)
+		if !noOpenFlag {
+			go func() {
+				time.Sleep(180 * time.Millisecond)
+				openAppWindow()
+			}()
+		}
+	}
+	if tray != nil {
+		defer tray.Close()
+	}
+
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 
 	select {
 	case sig := <-sigCh:
-		fmt.Printf("\nReceived %v, shutting down cleanly...\n", sig)
+		if mode == "cli" {
+			fmt.Printf("\nReceived %v, shutting down cleanly...\n", sig)
+		}
+	case <-shutdownCh:
+		if mode == "cli" {
+			fmt.Printf("\nShutdown requested, closing cleanly...\n")
+		}
 	case serveErr := <-errCh:
 		if serveErr != nil {
 			log.Printf("server error: %v", serveErr)
 		}
+	}
+
+	if tray != nil {
+		tray.Close()
 	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -165,6 +268,57 @@ func main() {
 
 func openBrowser(rawURL string) {
 	time.Sleep(250 * time.Millisecond)
-	cmd := exec.Command("rundll32", "url.dll,FileProtocolHandler", rawURL)
-	_ = cmd.Start()
+	openURLInDefaultBrowser(rawURL)
+}
+
+type instanceRecord struct {
+	PID       int    `json:"pid"`
+	Mode      string `json:"mode"`
+	BaseURL   string `json:"baseUrl"`
+	LaunchURL string `json:"launchUrl"`
+}
+
+func probeRunningInstance(path string) (string, bool) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", false
+	}
+	var rec instanceRecord
+	if err := json.Unmarshal(raw, &rec); err != nil || rec.BaseURL == "" || rec.LaunchURL == "" {
+		return "", false
+	}
+	client := &http.Client{Timeout: 600 * time.Millisecond}
+	resp, err := client.Get(rec.BaseURL + "/api/health")
+	if err != nil {
+		return "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", false
+	}
+	return rec.LaunchURL, true
+}
+
+func writeRunningInstance(path string, pid int, mode, baseURL, launchURL string) {
+	b, err := json.MarshalIndent(instanceRecord{
+		PID:       pid,
+		Mode:      mode,
+		BaseURL:   baseURL,
+		LaunchURL: launchURL,
+	}, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(path, b, 0o600)
+}
+
+func removeRunningInstance(path string, pid int) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var rec instanceRecord
+	if json.Unmarshal(raw, &rec) == nil && rec.PID == pid {
+		_ = os.Remove(path)
+	}
 }
