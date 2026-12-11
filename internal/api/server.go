@@ -189,6 +189,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /ws/sessions/{id}", s.handleSessionWS)
 	s.mux.HandleFunc("GET /ws/events", s.handleEventsWS)
 
+	// Built-in browser proxy (in-app panel for links found in conversations)
+	s.mux.HandleFunc("GET /api/browser/proxy", s.requireAuth(s.handleBrowserProxy))
+
 	// Embedded offline frontend
 	if s.uiHandler != nil {
 		s.mux.Handle("/", s.uiHandler)

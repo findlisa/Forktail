@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Check, Copy } from 'lucide-react';
+import { SmartLink, trimBareUrl } from './LinkText';
 
 interface Block {
   type: 'code' | 'text';
@@ -41,7 +42,8 @@ function splitCodeBlocks(src: string): Block[] {
 
 function renderInline(text: string): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
-  const tokenRe = /(`[^`]+`|\[[^\]]+\]\((https?:\/\/[^)\s]+)\)|\*\*[^*]+\*\*|~~[^~]+~~|\*[^*]+\*)/g;
+  const tokenRe =
+    /(`[^`]+`|\[[^\]]+\]\((https?:\/\/[^)\s]+)\)|https?:\/\/[^\s<>"'`]+|\*\*[^*]+\*\*|~~[^~]+~~|\*[^*]+\*)/g;
   let last = 0;
   let match: RegExpExecArray | null;
   let key = 0;
@@ -68,17 +70,22 @@ function renderInline(text: string): React.ReactNode[] {
     } else if (tok.startsWith('[') && match[2]) {
       const label = tok.slice(1, tok.indexOf(']('));
       nodes.push(
-        <a
-          key={key++}
-          href={match[2]}
-          target="_blank"
-          rel="noreferrer"
-          className="underline decoration-1 underline-offset-2 hover:opacity-80"
-          style={{ color: 'var(--accent)' }}
-        >
+        <SmartLink key={key++} href={match[2]}>
           {label}
-        </a>,
+        </SmartLink>,
       );
+    } else if (/^https?:\/\//.test(tok)) {
+      const { url, trailing } = trimBareUrl(tok);
+      if (url.length > 'https://'.length) {
+        nodes.push(
+          <SmartLink key={key++} href={url}>
+            {url}
+          </SmartLink>,
+        );
+        if (trailing) nodes.push(trailing);
+      } else {
+        nodes.push(tok);
+      }
     } else if (tok.startsWith('**') && tok.endsWith('**')) {
       nodes.push(
         <strong key={key++} className="font-semibold" style={{ color: 'var(--text-primary)' }}>

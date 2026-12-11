@@ -34,6 +34,7 @@ import type {
   Step,
 } from '../types';
 import { MarkdownView } from './MarkdownView';
+import { LinkifiedText } from './LinkText';
 import { ModelIcon } from './ModelIcon';
 import { parseLeadingSlashCommand } from './slashCommands';
 
@@ -550,7 +551,7 @@ function renderUserContentWithChips(
   let k = 0;
   while ((m = re.exec(text)) !== null) {
     if (m.index > last) {
-      parts.push(text.slice(last, m.index));
+      parts.push(<LinkifiedText key={`user-text-${k++}`} text={text.slice(last, m.index)} />);
     }
     const kind = m[1];
     const num = Number.parseInt(m[2], 10);
@@ -573,7 +574,7 @@ function renderUserContentWithChips(
     last = m.index + m[0].length;
   }
   if (last < text.length) {
-    parts.push(text.slice(last));
+    parts.push(<LinkifiedText key={`user-text-${k++}`} text={text.slice(last)} />);
   }
   return parts.length > 0 ? parts : text;
 }
@@ -1168,7 +1169,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                         <Check size={12} strokeWidth={2.5} />
                         <span>Worker 回报</span>
                       </span>
-                      <span className="break-words">{msg.content}</span>
+                      <span className="break-words">
+                        <LinkifiedText text={msg.content} />
+                      </span>
                       {openWorkerAction && (
                         <button
                           type="button"
