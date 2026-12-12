@@ -120,15 +120,15 @@ type dirBucket struct {
 }
 
 type workspaceSnapshot struct {
-	RootDir     string
-	BuiltAt     time.Time
-	TechStack   []string
-	TotalFiles  int
-	Truncated   bool
-	Dirs        []dirBucket
-	Files       []indexedFile
-	RepoMapZH   string
-	RepoMapEN   string
+	RootDir    string
+	BuiltAt    time.Time
+	TechStack  []string
+	TotalFiles int
+	Truncated  bool
+	Dirs       []dirBucket
+	Files      []indexedFile
+	RepoMapZH  string
+	RepoMapEN  string
 }
 
 type workspaceIndexCache struct {
@@ -421,14 +421,14 @@ func looksBinary(b []byte) bool {
 }
 
 var (
-	symGoFuncRe      = regexp.MustCompile(`^func\s+(?:\([^)]+\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\(`)
-	symGoTypeRe      = regexp.MustCompile(`^type\s+([A-Za-z_][A-Za-z0-9_]*)\s+(?:struct|interface)`)
-	symJSExportRe    = regexp.MustCompile(`^(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function|class|interface|type)\s+([A-Za-z_][A-Za-z0-9_]*)`)
-	symJSConstRe     = regexp.MustCompile(`^export\s+const\s+([A-Za-z_][A-Za-z0-9_]*)\s*[=:]`)
-	symPyDefRe       = regexp.MustCompile(`^(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)`)
-	symJavaClassRe   = regexp.MustCompile(`(?:public|protected|private)?\s*(?:abstract\s+|final\s+)?(?:class|interface|enum|record)\s+([A-Za-z_][A-Za-z0-9_]*)`)
-	symJavaRouteRe   = regexp.MustCompile(`@(?:Request|Get|Post|Put|Delete|Patch)Mapping\s*\([^)]*"([^"]+)"`)
-	symRustFnRe      = regexp.MustCompile(`^(?:pub\s+)?(?:async\s+)?(?:fn|struct|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]*)`)
+	symGoFuncRe    = regexp.MustCompile(`^func\s+(?:\([^)]+\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\(`)
+	symGoTypeRe    = regexp.MustCompile(`^type\s+([A-Za-z_][A-Za-z0-9_]*)\s+(?:struct|interface)`)
+	symJSExportRe  = regexp.MustCompile(`^(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function|class|interface|type)\s+([A-Za-z_][A-Za-z0-9_]*)`)
+	symJSConstRe   = regexp.MustCompile(`^export\s+const\s+([A-Za-z_][A-Za-z0-9_]*)\s*[=:]`)
+	symPyDefRe     = regexp.MustCompile(`^(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)`)
+	symJavaClassRe = regexp.MustCompile(`(?:public|protected|private)?\s*(?:abstract\s+|final\s+)?(?:class|interface|enum|record)\s+([A-Za-z_][A-Za-z0-9_]*)`)
+	symJavaRouteRe = regexp.MustCompile(`@(?:Request|Get|Post|Put|Delete|Patch)Mapping\s*\([^)]*"([^"]+)"`)
+	symRustFnRe    = regexp.MustCompile(`^(?:pub\s+)?(?:async\s+)?(?:fn|struct|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]*)`)
 )
 
 func extractQuickSymbols(raw, ext string) []indexedSymbol {
@@ -494,13 +494,13 @@ func formatRepoMap(snap *workspaceSnapshot, lang string) string {
 	}
 	var sb strings.Builder
 	if lang == "en" {
-		sb.WriteString("[Cove Project Map]\n")
+		sb.WriteString("[MArc Project Map]\n")
 		if len(snap.TechStack) > 0 {
 			sb.WriteString("Stack: " + strings.Join(snap.TechStack, ", ") + "\n")
 		}
 		sb.WriteString("Key directories:\n")
 	} else {
-		sb.WriteString("[Cove 项目结构地图]\n")
+		sb.WriteString("[MArc 项目结构地图]\n")
 		if len(snap.TechStack) > 0 {
 			sb.WriteString("技术栈：" + strings.Join(snap.TechStack, "、") + "\n")
 		}
@@ -846,9 +846,9 @@ func FindPromptCodeHints(rootDir, userPrompt, lang string, skipPaths []string) s
 
 	var sb strings.Builder
 	if lang == "en" {
-		sb.WriteString("[Cove Local Code Hints — pre-matched files you can Read directly]\n")
+		sb.WriteString("[MArc Local Code Hints — pre-matched files you can Read directly]\n")
 	} else {
-		sb.WriteString("[Cove 本地代码快搜线索 — 可直接 Read 核实，减少盲目翻找]\n")
+		sb.WriteString("[MArc 本地代码快搜线索 — 可直接 Read 核实，减少盲目翻找]\n")
 	}
 	for _, c := range candidates {
 		if c.bestLine > 0 && c.bestSnippet != "" {

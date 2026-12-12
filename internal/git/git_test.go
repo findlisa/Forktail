@@ -51,7 +51,7 @@ func TestGitWorktreeAndDiffLifecycle(t *testing.T) {
 	}
 
 	wtPath := filepath.Join(tmp, "worktrees", "feat-alpha")
-	if err := mgr.CreateWorktree(ctx, info.RootPath, wtPath, "cove/feat-alpha", info.DefaultBranch); err != nil {
+	if err := mgr.CreateWorktree(ctx, info.RootPath, wtPath, "marc/feat-alpha", info.DefaultBranch); err != nil {
 		t.Fatalf("CreateWorktree failed: %v", err)
 	}
 
@@ -171,7 +171,7 @@ func TestGitChineseFilenamesAndBranchDiff(t *testing.T) {
 	}
 
 	wtPath := filepath.Join(tmp, "worktrees", "m0-flyway")
-	if err := mgr.CreateWorktree(ctx, info.RootPath, wtPath, "cove/m0-flyway", info.DefaultBranch); err != nil {
+	if err := mgr.CreateWorktree(ctx, info.RootPath, wtPath, "marc/m0-flyway", info.DefaultBranch); err != nil {
 		t.Fatalf("CreateWorktree failed: %v", err)
 	}
 
@@ -252,7 +252,7 @@ func TestGitChineseFilenamesAndBranchDiff(t *testing.T) {
 	if len(wts) < 2 {
 		t.Fatalf("expected at least 2 git worktrees, got %+v", wts)
 	}
-	rawBytes, err := mgr.ShowFileAtRef(ctx, info.RootPath, "cove/m0-flyway", planPath)
+	rawBytes, err := mgr.ShowFileAtRef(ctx, info.RootPath, "marc/m0-flyway", planPath)
 	if err != nil {
 		t.Fatalf("ShowFileAtRef failed: %v", err)
 	}

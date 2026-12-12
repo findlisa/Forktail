@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"strings"
 
-	"cove/internal/editor"
+	"marc/internal/editor"
 )
 
 // handleListEditors reports which supported external editors are installed.

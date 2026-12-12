@@ -34,7 +34,7 @@ func TestStoreLifecycleAndReconciliation(t *testing.T) {
 		ID:     "wt_1",
 		RepoID: repo.ID,
 		Name:   "feat-test",
-		Branch: "cove/feat-test",
+		Branch: "marc/feat-test",
 		Path:   `D:\data\workspaces\demo\feat-test`,
 	}
 	if err := st.CreateWorktree(ctx, wt); err != nil {
@@ -263,7 +263,7 @@ func TestStoreContextWindowAndLeadOrchestrationFields(t *testing.T) {
 	repo := Repo{
 		ID:            "repo_lead",
 		Name:          "cove",
-		RootPath:      `D:\code\cove`,
+		RootPath:      `D:\code\MArc`,
 		DefaultBranch: "main",
 	}
 	if err := st.CreateRepo(ctx, repo); err != nil {
@@ -341,7 +341,7 @@ func TestStoreContextWindowAndLeadOrchestrationFields(t *testing.T) {
 		ID:     "wt_child_1",
 		RepoID: repo.ID,
 		Name:   "fix-ui",
-		Branch: "cove/fix-ui",
+		Branch: "marc/fix-ui",
 		Path:   `D:\data\workspaces\cove\fix-ui`,
 	}
 	if err := st.CreateWorktree(ctx, wtChild); err != nil {

@@ -27,15 +27,16 @@ var RepoColorPalette = []string{
 
 // Repo represents a registered local project directory (Git repository or plain folder).
 type Repo struct {
-	ID            string `json:"id"`
-	Name          string `json:"name"`
-	RootPath      string `json:"rootPath"`
-	DefaultBranch string `json:"defaultBranch"`
-	IsGit         bool   `json:"isGit"`
-	Color         string `json:"color"`
-	LeadAdapterID string `json:"leadAdapterId"`
-	LeadModel     string `json:"leadModel"`
-	CreatedAt     int64  `json:"createdAt"`
+	ID                   string `json:"id"`
+	Name                 string `json:"name"`
+	RootPath             string `json:"rootPath"`
+	DefaultBranch        string `json:"defaultBranch"`
+	IsGit                bool   `json:"isGit"`
+	Color                string `json:"color"`
+	LeadAdapterID        string `json:"leadAdapterId"`
+	LeadModel            string `json:"leadModel"`
+	PermissionMode       string `json:"permissionMode"`
+	CreatedAt            int64  `json:"createdAt"`
 }
 
 // Worktree represents a managed Git worktree belonging to a Repo.
@@ -198,6 +199,7 @@ CREATE TABLE IF NOT EXISTS repos (
   color           TEXT NOT NULL DEFAULT '#2563eb',
   lead_adapter_id TEXT NOT NULL DEFAULT 'claude',
   lead_model      TEXT NOT NULL DEFAULT '',
+  permission_mode TEXT NOT NULL DEFAULT '',
   created_at      INTEGER NOT NULL
 );
 
@@ -264,6 +266,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id, creat
 	}{
 		{"repos", "lead_adapter_id", "TEXT NOT NULL DEFAULT 'claude'"},
 		{"repos", "lead_model", "TEXT NOT NULL DEFAULT ''"},
+		{"repos", "permission_mode", "TEXT NOT NULL DEFAULT ''"},
 		{"worktrees", "is_lead", "INTEGER NOT NULL DEFAULT 0"},
 		{"sessions", "permission_mode", "TEXT NOT NULL DEFAULT 'acceptEdits'"},
 		{"sessions", "effort", "TEXT NOT NULL DEFAULT 'medium'"},
@@ -349,9 +352,12 @@ func (s *Store) CreateRepo(ctx context.Context, repo Repo) error {
 	if repo.LeadAdapterID == "" {
 		repo.LeadAdapterID = "claude"
 	}
+	if !IsValidPermissionMode(repo.PermissionMode) {
+		repo.PermissionMode = "default"
+	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO repos (id, name, root_path, default_branch, color, lead_adapter_id, lead_model, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		repo.ID, repo.Name, repo.RootPath, repo.DefaultBranch, repo.Color, repo.LeadAdapterID, repo.LeadModel, repo.CreatedAt,
+		`INSERT INTO repos (id, name, root_path, default_branch, color, lead_adapter_id, lead_model, permission_mode, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		repo.ID, repo.Name, repo.RootPath, repo.DefaultBranch, repo.Color, repo.LeadAdapterID, repo.LeadModel, repo.PermissionMode, repo.CreatedAt,
 	)
 	return err
 }
@@ -359,7 +365,7 @@ func (s *Store) CreateRepo(ctx context.Context, repo Repo) error {
 // ListRepos returns all registered repositories ordered by creation time.
 func (s *Store) ListRepos(ctx context.Context) ([]Repo, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, name, root_path, default_branch, color, COALESCE(lead_adapter_id, 'claude'), COALESCE(lead_model, ''), created_at FROM repos ORDER BY created_at ASC`)
+		`SELECT id, name, root_path, default_branch, color, COALESCE(lead_adapter_id, 'claude'), COALESCE(lead_model, ''), COALESCE(permission_mode, ''), created_at FROM repos ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -368,7 +374,7 @@ func (s *Store) ListRepos(ctx context.Context) ([]Repo, error) {
 	out := []Repo{}
 	for rows.Next() {
 		var r Repo
-		if err := rows.Scan(&r.ID, &r.Name, &r.RootPath, &r.DefaultBranch, &r.Color, &r.LeadAdapterID, &r.LeadModel, &r.CreatedAt); err != nil {
+		if err := rows.Scan(&r.ID, &r.Name, &r.RootPath, &r.DefaultBranch, &r.Color, &r.LeadAdapterID, &r.LeadModel, &r.PermissionMode, &r.CreatedAt); err != nil {
 			return nil, err
 		}
 		if r.LeadAdapterID == "" {
@@ -383,8 +389,8 @@ func (s *Store) ListRepos(ctx context.Context) ([]Repo, error) {
 func (s *Store) GetRepo(ctx context.Context, id string) (Repo, error) {
 	var r Repo
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, name, root_path, default_branch, color, COALESCE(lead_adapter_id, 'claude'), COALESCE(lead_model, ''), created_at FROM repos WHERE id = ?`, id,
-	).Scan(&r.ID, &r.Name, &r.RootPath, &r.DefaultBranch, &r.Color, &r.LeadAdapterID, &r.LeadModel, &r.CreatedAt)
+		`SELECT id, name, root_path, default_branch, color, COALESCE(lead_adapter_id, 'claude'), COALESCE(lead_model, ''), COALESCE(permission_mode, ''), created_at FROM repos WHERE id = ?`, id,
+	).Scan(&r.ID, &r.Name, &r.RootPath, &r.DefaultBranch, &r.Color, &r.LeadAdapterID, &r.LeadModel, &r.PermissionMode, &r.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Repo{}, sql.ErrNoRows
 	}
@@ -392,6 +398,21 @@ func (s *Store) GetRepo(ctx context.Context, id string) (Repo, error) {
 		r.LeadAdapterID = "claude"
 	}
 	return r, err
+}
+
+// UpdateRepoPermissionMode stores the default permission mode for new sessions in a project.
+func (s *Store) UpdateRepoPermissionMode(ctx context.Context, id, mode string) (Repo, error) {
+	if !IsValidPermissionMode(mode) {
+		return Repo{}, fmt.Errorf("invalid permission mode %q", mode)
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE repos SET permission_mode = ? WHERE id = ?`, mode, id)
+	if err != nil {
+		return Repo{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return Repo{}, sql.ErrNoRows
+	}
+	return s.GetRepo(ctx, id)
 }
 
 // UpdateRepoLead updates the project's configured Lead Agent adapter and model.

@@ -17,11 +17,11 @@ import (
 
 	"github.com/google/uuid"
 
-	"cove/internal/adapter"
-	"cove/internal/config"
-	"cove/internal/pty"
-	"cove/internal/skills"
-	"cove/internal/store"
+	"marc/internal/adapter"
+	"marc/internal/config"
+	"marc/internal/pty"
+	"marc/internal/skills"
+	"marc/internal/store"
 )
 
 // EventPublisher broadcasts real-time chat and session updates to WebSocket clients.
@@ -30,8 +30,8 @@ type EventPublisher func(eventType string, payload any)
 // ConfigProvider returns the current global Cove configuration snapshot.
 type ConfigProvider func() config.Config
 
-// DiffStatsProvider returns working-tree diff summary counts for a worktree path.
-type DiffStatsProvider func(ctx context.Context, wtPath string) (changedFiles, additions, deletions int)
+// DiffStatsProvider returns working-tree diff counts and paths for a worktree path.
+type DiffStatsProvider func(ctx context.Context, wtPath string) (changedFiles, additions, deletions int, paths []string)
 
 // LiveTurnSnapshot captures the real-time in-memory progress of an actively streaming turn
 // so switching sessions or refreshing the browser immediately shows live content and steps.
@@ -114,16 +114,18 @@ func (r *Runner) ActiveTurnSnapshot(sessionID string) (LiveTurnSnapshot, bool) {
 }
 
 type wakeupItem struct {
-	ParentSessionID  string
-	WorkerSessionID  string
-	WorkerWorktreeID string
-	WorkerTitle      string
-	Branch           string
-	Outcome          string
-	ChangedFiles     int
-	Additions        int
-	Deletions        int
-	Summary          string
+	ParentSessionID    string
+	WorkerSessionID    string
+	WorkerWorktreeID   string
+	WorkerTitle        string
+	Branch             string
+	Outcome            string
+	ChangedFiles       int
+	ChangedPaths       []string
+	GitStatusAvailable bool
+	Additions          int
+	Deletions          int
+	Summary            string
 }
 
 // Runner executes structured Chat turns for sessions, isolating env vars and binding
@@ -259,12 +261,12 @@ func (r *Runner) currentConfig() config.Config {
 	return config.DefaultConfig()
 }
 
-func (r *Runner) currentDiffStats(ctx context.Context, wtPath string) (int, int, int) {
+func (r *Runner) currentDiffStats(ctx context.Context, wtPath string) (int, int, int, []string) {
 	r.mu.Lock()
 	fn := r.diffStats
 	r.mu.Unlock()
 	if fn == nil || strings.TrimSpace(wtPath) == "" {
-		return 0, 0, 0
+		return 0, 0, 0, nil
 	}
 	return fn(ctx, wtPath)
 }
@@ -284,9 +286,9 @@ func BuildLeadSystemPromptWithContext(exePath, repoName, repoPath, leadHome stri
 // BuildLeadSystemPromptFull constructs the full Project Lead coordinator prompt with
 // language rules, worker model routing hints, handoff memory, and progressive skill index.
 func BuildLeadSystemPromptFull(exePath, repoName, repoPath, leadHome, lang, routingHint, memoryMD, skillsIndex string) string {
-	binHint := "cove"
-	if base := strings.TrimSpace(filepath.Base(exePath)); base != "" && !strings.EqualFold(base, "cove.exe") && !strings.EqualFold(base, "cove") {
-		binHint = fmt.Sprintf(`"$COVE_EXE" (binary: %s; plain "cove" also works if named cove.exe on PATH)`, base)
+	binHint := "marc"
+	if base := strings.TrimSpace(filepath.Base(exePath)); base != "" && !strings.EqualFold(base, "marc.exe") && !strings.EqualFold(base, "marc") {
+		binHint = fmt.Sprintf(`"$COVE_EXE" (binary: %s; plain "marc" also works if MArc.exe is on PATH)`, base)
 	}
 
 	var sb strings.Builder
@@ -294,60 +296,42 @@ func BuildLeadSystemPromptFull(exePath, repoName, repoPath, leadHome, lang, rout
 		sb.WriteString("You are the Project Lead / Coordinator Agent for this repository.\n")
 		if strings.TrimSpace(repoName) != "" || strings.TrimSpace(repoPath) != "" {
 			sb.WriteString(fmt.Sprintf("Target repository: %s (path: %s)\n", strings.TrimSpace(repoName), strings.TrimSpace(repoPath)))
+			sb.WriteString("Project boundary: use files, history, and worker results from this repository only. If prior context appears to describe another project, ignore it and inspect this repository before answering.\n")
 		}
 		if strings.TrimSpace(leadHome) != "" {
 			sb.WriteString(fmt.Sprintf("Your isolated coordinator working directory: %s (NOT inside the Git repository).\n", strings.TrimSpace(leadHome)))
 		}
 		sb.WriteString(`
-COORDINATOR ISOLATION & ORCHESTRATION RULES (NON-NEGOTIABLE):
-1. You run in an isolated coordinator folder, NOT inside the Git repository. Edit, Write, NotebookEdit, Agent, Task, Skill, EnterWorktree, Workflow, and TeamCreate tools are physically disabled on Lead by design.
-2. NEVER run builds, tests, git switch/checkout/commit/merge/rebase, code/doc edits, conflict resolution, or code reviews directly yourself in the target repository. Dispatch ALL engineering work asynchronously to isolated Cove Git Worktree sub-workers via Bash/PowerShell:
-   a) Check existing sub-workers first when relevant: "$COVE_EXE" worker list
-   b) Send follow-up instructions to an existing sub-worker: "$COVE_EXE" worker send <session-id> --prompt "<clear follow-up>"
-   c) Start a new isolated Worktree sub-worker: "$COVE_EXE" worker start --name <short-kebab-name> --prompt "<clear self-contained spec>"
-      (Optional flags: --agent <adapterId> --model <model> --base <branch>)
-   Note: Cove already creates an isolated Git Worktree for each worker automatically; tell workers to work directly in their current directory and NEVER run "git worktree add".
-3. NON-BLOCKING TURN RULE: After starting or updating worker(s), reply in 1-2 concise sentences and end your turn immediately. NEVER poll, sleep, or wait — Cove will automatically wake you with a [worker_done] report.
-4. On [worker_done], summarize outcome, full relative paths of changed/created files (never omit directory prefixes), key findings, and clear next options concisely.
-5. Language: Reply to the user and write all --prompt instructions for sub-workers in clear English.
-6. Pure conceptual Q&A can be answered directly.
-7. AVOID DOUBLE SEARCH & PASS EXACT ANCHORS: For focused changes, do NOT spend multiple turns reading files in Lead—dispatch promptly using Cove's pre-search hints & project memory. Whenever you already know target file paths, line ranges, or symbols, always embed them in --prompt as "Target anchors: path:line (symbol)" so the sub-worker edits directly without re-scanning.
+LEAD ROLE:
+1. Answer simple questions directly. For engineering work, understand, delegate, track, and summarize; use one Worker for a focused task and parallelize only independent tasks.
+2. You are outside the repository. Never edit, build, test, change branches, commit, merge, resolve conflicts, or review code yourself. In PowerShell, use & "$env:COVE_EXE" worker list, worker send <session-id> --prompt "...", and worker start --name <short-name> --prompt "...". MArc creates each Worker worktree automatically.
+3. After dispatch, give one short sentence naming the Worker and goal, then stop. Do not poll; MArc wakes you on completion.
+4. On completion, use at most 2 short sentences. Credit changes to the Worker, never to yourself. List only paths confirmed by Git status. If status is unavailable, say it could not be verified; if status is available with no paths, say there are no uncommitted changes. Skip generic next steps unless there is a blocker or a user decision.
+5. Keep replies brief and use the requested language. Include known target files or symbols in the task you dispatch.
 `)
 		sb.WriteString(fmt.Sprintf("\nEnvironment variables COVE_EXE, COVE_URL, COVE_TOKEN, COVE_REPO_ID, COVE_REPO_NAME, COVE_REPO_PATH, and COVE_PARENT_SESSION_ID are pre-configured (CLI: %s).\n", binHint))
 	} else {
-		langLine := "5. 语言强制要求：无论系统事件是否为英文，你面向用户的全部回复、过程说明，以及通过 `cove worker start/send --prompt` 下发给子 Worker 的任务描述，**均必须使用简体中文**（代码标识符、文件路径、CLI 命令与专有名词除外）。"
+		langLine := "5. 回复与派发给 Worker 的任务描述均使用简体中文（代码标识符、文件路径、命令与专有名词除外）。"
 		if lang == "auto" {
-			langLine = "5. 语言要求：始终与用户提问所用语言保持一致，向子 Worker 下发 `--prompt` 也优先使用与用户一致的语言。"
+			langLine = "5. 回复与派发任务时跟随用户使用的语言。"
 		}
 		sb.WriteString("你是该项目的总控协调者（Project Lead / Coordinator Agent）。\n")
 		if strings.TrimSpace(repoName) != "" || strings.TrimSpace(repoPath) != "" {
 			sb.WriteString(fmt.Sprintf("目标代码仓库：%s（路径：%s）\n", strings.TrimSpace(repoName), strings.TrimSpace(repoPath)))
+			sb.WriteString("项目边界：只使用本项目的文件、对话历史与 Worker 结果。若已有上下文看起来属于其他项目，应忽略它，并先检查本项目目录再回答。\n")
 		}
 		if strings.TrimSpace(leadHome) != "" {
 			sb.WriteString(fmt.Sprintf("你的隔离协调工作目录：%s（不在目标 Git 仓库内）。\n", strings.TrimSpace(leadHome)))
 		}
 		sb.WriteString(fmt.Sprintf(`
-总控隔离与编排铁律（不可违背）：
-1. 你运行在隔离协调目录，不在目标 Git 仓库内；Edit/Write/NotebookEdit/Agent/Task/Skill/EnterWorktree/Workflow/TeamCreate 已被物理禁用，以保证主控高响应且绝不污染主仓库。
-2. 严禁自己在目标仓库直接修改代码/文档、跑构建测试、执行 git commit/merge/switch/rebase、解决冲突或做代码审查。一切工程任务必须通过 Bash/PowerShell 异步派发给 Cove 隔离 Git Worktree 子 Worker：
-   a) 查询现有子 Worker：
-      - Git Bash / sh: "$COVE_EXE" worker list   （或 cove worker list）
-      - PowerShell:    & "$env:COVE_EXE" worker list
-   b) 向已有子 Worker 追加指令：
-      - Git Bash / sh: "$COVE_EXE" worker send <session-id> --prompt "<清晰的中文补充任务>"
-      - PowerShell:    & "$env:COVE_EXE" worker send <session-id> --prompt "<清晰的中文补充任务>"
-   c) 启动新的隔离 Worktree 子 Worker：
-      - Git Bash / sh: "$COVE_EXE" worker start --name <short-kebab-name> --prompt "<自包含的中文任务规范>"
-      - PowerShell:    & "$env:COVE_EXE" worker start --name <short-kebab-name> --prompt "<自包含的中文任务规范>"
-      （可选参数：--agent <adapterId> --model <model> --base <branch>）
-   重要：Cove 会自动为每个子 Worker 创建独立隔离 Worktree 与分支；给子 Worker 写 --prompt 时不要要求它自己新建 worktree，应告知其直接在当前目录工作。
-3. 非阻塞规则：派发或更新 Worker 后，用 1–2 句简洁中文说明已启动的 Worker 名称、分支与目标，然后立即结束本轮。严禁轮询、sleep 或等待——子 Worker 完成后 Cove 会自动发送 [worker_done] 唤醒你。
-4. 收到 [worker_done] 自动唤醒时，简洁总结结果、变更/新建文件（务必写**完整相对路径**如 `+"`docs/xxx/方案.md`"+`，不要只写文件名）、关键发现与下一步选项（仅需更多细节时再调 `+"`cove worker read <session-id> --tail 6`"+`）。给出多个下一步可选建议时，优先用简洁编号项（如 1. ... / ① ...）列出，方便用户一键点选。
+主控职责：理解需求、直接回答简单问题；工程任务交给隔离 Worktree Worker，跟进其结果并向用户简要汇报。单点任务只派一个 Worker；只有互不依赖的工作才并行。
+1. 你运行在仓库外的隔离目录。严禁自己改文件、运行构建/测试、切换或提交 Git、解决冲突或审查代码。PowerShell 命令：& "$env:COVE_EXE" worker list；& "$env:COVE_EXE" worker send <session-id> --prompt "..."；& "$env:COVE_EXE" worker start --name <short-name> --prompt "..."。MArc 会自动创建 Worktree。
+2. 派发后只用一句话说明 Worker 和目标，然后结束本轮；不要轮询或等待，MArc 会在 Worker 完成后唤醒你。
+3. 收到完成通知后最多用 2 句汇报。明确说明工作由哪个 Worker 完成，不得说成主控自己修改。只有系统提供的 Git 状态路径才算已核实改动；Git 状态未取得时说明无法核实，状态已取得且没有路径时才说“当前没有未提交改动”。不要从 Worker 摘要猜测文件，也不要附加泛泛的下一步建议。遇到失败、阻塞或需要用户决定时再说明。
 %s
-6. 纯概念问答可直接回答；进度查询运行 `+"`cove worker list`"+` 后简洁汇报。
-7. 避免「找两遍代码」与精准锚点传递：日常明确的小改动不要在总控侧来回翻找源码，直接结合 Cove 给出的 [本地代码快搜线索] 与项目记忆快速派发；只要你已知目标文件路径、行号或关键符号，下发 `+"`--prompt`"+` 时务必显式附上「目标文件与定位锚点：`+"`path:line (symbol)`"+`」，让子 Worker 一步直达 `+"`Read/Edit`"+`，免去重复全仓搜索。
+4. 项目进度查询用 worker list。已知目标文件或符号时，直接写入派发任务，减少重复搜索。
 
-环境变量 COVE_EXE、COVE_URL、COVE_TOKEN、COVE_REPO_ID、COVE_REPO_NAME、COVE_REPO_PATH、COVE_PARENT_SESSION_ID 均已自动配置（CLI：%s；可执行目录已加入 PATH）。
+环境变量 COVE_EXE、COVE_URL、COVE_TOKEN、COVE_REPO_ID、COVE_REPO_NAME、COVE_REPO_PATH、COVE_PARENT_SESSION_ID 均已配置（CLI：%s）。
 `, langLine, binHint))
 	}
 
@@ -381,7 +365,7 @@ func BuildLeadResumeReminderWithLang(repoName, repoPath, lang string) string {
 		repoHint = strings.TrimSpace(repoName)
 	}
 	if lang == "en" {
-		return fmt.Sprintf(`[Cove Lead — Strict Mode | Repo: %s]
+		return fmt.Sprintf(`[MArc Lead — Strict Mode | Repo: %s]
 Dispatch all engineering/doc/git/review tasks via "$COVE_EXE" worker start/send (1-2 sentence reply, never poll). Use English.
 
 [User Request]
@@ -391,25 +375,41 @@ Dispatch all engineering/doc/git/review tasks via "$COVE_EXE" worker start/send 
 	if lang == "auto" {
 		langHint = "回复与派发语言跟随用户"
 	}
-	return fmt.Sprintf(`[Cove 总控严格模式 | 仓库：%s]
+	return fmt.Sprintf(`[MArc 总控严格模式 | 仓库：%s]
 所有开发/文档/Git/审查任务必须通过 "$COVE_EXE" worker start/send 异步派发，1–2 句回复后立即结束本轮（严禁轮询）；%s。
 
 [用户请求]
 `, repoHint, langHint)
 }
 
+// BuildLeadTurnContextReminder restates the repository boundary in each user turn.
+// Persistent CLI sessions can keep stale context after a project switch or session
+// recovery, so the active Lead's repository path must remain explicit in the prompt.
+func BuildLeadTurnContextReminder(repoName, repoPath, lang string) string {
+	repoHint := strings.TrimSpace(repoPath)
+	if strings.TrimSpace(repoName) != "" && repoHint != "" {
+		repoHint = fmt.Sprintf("%s (%s)", strings.TrimSpace(repoName), repoHint)
+	} else if strings.TrimSpace(repoName) != "" {
+		repoHint = strings.TrimSpace(repoName)
+	}
+	if lang == "en" {
+		return fmt.Sprintf("[Active MArc project: %s] Use only this project's files, history, and workers. You coordinate; Workers make code changes. Never claim their changes as your own. After dispatch, reply in one sentence. On completion, use at most two short sentences and list only Git-status-confirmed paths; omit generic next steps.\n\n", repoHint)
+	}
+	return fmt.Sprintf("[当前 MArc 项目：%s] 只依据本项目的文件、历史和 Worker 结果回答。你的职责是协调，实际修改由 Worker 完成，不得把 Worker 的改动说成自己做的。派发后只用一句话回复；完成时最多两句，只列 Git 状态确认的路径，不给泛泛的下一步建议。\n\n", repoHint)
+}
+
 // BuildWorkerSystemPrompt builds a lightweight guardrail + language + progressive skill prompt for sub-workers.
 func BuildWorkerSystemPrompt(lang, skillsIndex string) string {
 	var sb strings.Builder
 	if lang == "en" {
-		sb.WriteString("[Cove Isolated Sub-Worker Guidelines]\n")
+		sb.WriteString("[MArc Isolated Sub-Worker Guidelines]\n")
 		sb.WriteString("1. You are ALREADY running inside an isolated Git Worktree dedicated to this task. Work directly in the current working directory and NEVER run `git worktree add` to create another nested worktree.\n")
 		sb.WriteString("2. Respond and report progress/results in clear English.\n")
 		sb.WriteString("3. When citing created or edited files in your final report, always use their full repository-relative path (e.g., `docs/xxx/plan.md`).\n")
 		sb.WriteString("4. When offering multiple optional next steps, list them concisely as numbered items (1. ... 2. ...) so the user can click to proceed.\n")
 	} else {
-		sb.WriteString("[Cove 隔离子 Worker 规范]\n")
-		sb.WriteString("1. 你当前已处于 Cove 为本任务创建好的独立隔离 Git Worktree 目录中，请直接在当前目录修改与验证，**严禁再次执行 `git worktree add` 新建嵌套 worktree**。\n")
+		sb.WriteString("[MArc 隔离子 Worker 规范]\n")
+		sb.WriteString("1. 你当前已处于 MArc 为本任务创建好的独立隔离 Git Worktree 目录中，请直接在当前目录修改与验证，**严禁再次执行 `git worktree add` 新建嵌套 worktree**。\n")
 		if lang == "auto" {
 			sb.WriteString("2. 过程说明与最终汇报请与任务指令所用语言保持一致。\n")
 		} else {
@@ -446,16 +446,6 @@ func buildWorkerRoutingHint(cfg config.Config, lang string) string {
 	}
 	var sb strings.Builder
 	switch cfg.WorkerModelStrategy {
-	case "smart":
-		if lang == "en" {
-			sb.WriteString("[Worker Model Routing — Smart Mode]\n")
-			sb.WriteString("Available worker --agent engines: " + strings.Join(available, "; ") + "\n")
-			sb.WriteString("Route by task complexity when helpful: use fast/lightweight models for read-only research or docs, and strong coding models for complex implementation/refactoring/review. Always honor explicit user requests for a specific agent/model.\n")
-		} else {
-			sb.WriteString("[子 Worker 模型分派策略：智能分级路由]\n")
-			sb.WriteString("本机可用 --agent 引擎：" + strings.Join(available, "；") + "\n")
-			sb.WriteString("分派原则：若用户明确指定了引擎或模型则严格透传 `--agent` / `--model`；否则简单只读调研/文档整理可优先用轻量快模型，复杂编码/重构/架构评审选用主力强模型；无需切换时可省略参数走默认。\n")
-		}
 	case "fixed":
 		if lang == "en" {
 			sb.WriteString(fmt.Sprintf("[Worker Model Strategy: Fixed default (%s / %s)] Omit --agent/--model unless the user explicitly asks for another engine. Available: %s\n",
@@ -694,7 +684,7 @@ func (r *Runner) BuildTurnSpec(
 				allowedTools = []string{"Bash", "PowerShell", "Read", "Glob", "Grep"}
 				disallowedTools = []string{"Edit", "Write", "NotebookEdit", "Agent", "Task", "Skill", "EnterWorktree", "Workflow", "TeamCreate"}
 				// In strict orchestration mode, Edit/Write/Agent/Task/Skill are physically blocked anyway;
-				// upgrade legacy acceptEdits so Bash can always run `cove worker ...` without approval errors.
+				// upgrade legacy acceptEdits so Bash can always run `marc worker ...` without approval errors.
 				if effectivePerm == "acceptEdits" {
 					effectivePerm = "bypassPermissions"
 				}
@@ -750,6 +740,9 @@ func (r *Runner) BuildTurnSpec(
 	if hasSlashCmd {
 		cliPrompt = applySlashCommandToPrompt(slashCmd, cliPrompt, respLang)
 	}
+	if sess.Role == "lead" && adapter.EffectiveKind(ad) != "shell" {
+		cliPrompt = BuildLeadTurnContextReminder(repoName, repoPath, respLang) + cliPrompt
+	}
 
 	// Single-turn read-only enforcement for /plan and /grill-me without mutating the session's saved permissionMode.
 	turnPerm := effectivePerm
@@ -795,8 +788,8 @@ func (r *Runner) BuildTurnSpec(
 		}
 	}
 
-	// Inject Cove runtime env vars & prepend exe directory to PATH for Project Lead Agent sessions
-	// so both `"$COVE_EXE" worker ...` and plain `cove worker ...` work directly.
+	// Inject MArc runtime env vars (kept under legacy COVE_* names) and prepend the executable directory
+	// to Lead sessions' PATH so the packaged `marc worker ...` command resolves directly.
 	if sess.Role == "lead" {
 		leadEnv := map[string]string{
 			"COVE_REPO_ID":           wt.RepoID,
@@ -1270,9 +1263,9 @@ func (r *Runner) executeTurn(
 						"delta":     delta,
 					})
 				},
-				OnStepUpsert: upsertStep,
+				OnStepUpsert:  upsertStep,
 				OnTodosUpdate: updateTodos,
-				OnUsage: recordUsage,
+				OnUsage:       recordUsage,
 				OnPermissionDenied: func() {
 					mu.Lock()
 					permissionDenied = true
@@ -1756,11 +1749,13 @@ func (r *Runner) notifyParentWorkerCompleted(sess store.Session, outcome, finalC
 	branch := ""
 	repoID := ""
 	changedFiles, additions, deletions := 0, 0, 0
+	var changedPaths []string
 	if wtErr == nil {
 		branch = wt.Branch
 		repoID = wt.RepoID
-		changedFiles, additions, deletions = r.currentDiffStats(bgCtx, wt.Path)
+		changedFiles, additions, deletions, changedPaths = r.currentDiffStats(bgCtx, wt.Path)
 	}
+	gitStatusAvailable := changedPaths != nil
 
 	title := strings.TrimSpace(sess.Title)
 	if title == "" && wtErr == nil {
@@ -1789,31 +1784,35 @@ func (r *Runner) notifyParentWorkerCompleted(sess store.Session, outcome, finalC
 	reportMessageID := ""
 	if !canAutoWake {
 		var md strings.Builder
-		md.WriteString(fmt.Sprintf("**子 Worker 回报 · %s**（%s）\n\n", title, statusBadge))
+		md.WriteString(fmt.Sprintf("**Worker 回报 · %s**（%s）\n\n", title, statusBadge))
 		if branch != "" {
 			md.WriteString(fmt.Sprintf("- 分支：`%s`", branch))
 		} else {
 			md.WriteString(fmt.Sprintf("- 会话：`%s`", sess.ID))
 		}
-		if changedFiles > 0 {
+		if !gitStatusAvailable {
+			md.WriteString(" · Git 状态未取得")
+		} else if changedFiles > 0 {
 			md.WriteString(fmt.Sprintf(" · 变更：%d 个文件 (`+%d` / `-%d`)", changedFiles, additions, deletions))
+			md.WriteString("\n- Git 状态确认的未提交文件：")
+			md.WriteString(formatChangedPathList(changedPaths, 12))
 		} else {
-			md.WriteString(" · 工作区暂无未提交变更")
+			md.WriteString(" · 当前没有未提交变更")
 		}
 		md.WriteString("\n")
 		if summary != "" {
-			md.WriteString("\n> ")
+			md.WriteString("\n> Worker 自述（未核对）：")
 			md.WriteString(strings.ReplaceAll(summary, "\n", "\n> "))
 		}
 
 		reviewPrompt := fmt.Sprintf(
-			"子 Worker「%s」(%s，分支 %s) %s。请使用 worker read %s --tail 6 检查其改动与输出，并向我汇总审查结果。",
-			title, sess.ID, branch, statusBadge, sess.ID,
+			"Worker「%s」(%s，分支 %s)%s。请根据系统卡片中的 Git 确认文件和 Worker 自述，用最多 2 句简体中文向用户简要汇报；明确归属 Worker，不要说成主控修改。没有确认路径时不要列文件，不要附加泛泛建议。",
+			title, sess.ID, branch, statusBadge,
 		)
 		actions := []Action{
 			{
-				ID:        "review-worker-" + sess.ID,
-				Label:     "让主控汇总/审查",
+				ID:        "report-worker-" + sess.ID,
+				Label:     "让主控简要汇报",
 				Style:     "primary",
 				Kind:      "reply",
 				ReplyText: reviewPrompt,
@@ -1852,33 +1851,37 @@ func (r *Runner) notifyParentWorkerCompleted(sess store.Session, outcome, finalC
 	}
 
 	r.emit("worker.completed", map[string]any{
-		"sessionId":       sess.ID,
-		"parentSessionId": parentSess.ID,
-		"repoId":          repoID,
-		"worktreeId":      sess.WorktreeID,
-		"title":           title,
-		"branch":          branch,
-		"status":          "idle",
-		"outcome":         outcome,
-		"changedFiles":    changedFiles,
-		"additions":       additions,
-		"deletions":       deletions,
-		"latestSummary":   summary,
-		"reportMessageId": reportMessageID,
+		"sessionId":          sess.ID,
+		"parentSessionId":    parentSess.ID,
+		"repoId":             repoID,
+		"worktreeId":         sess.WorktreeID,
+		"title":              title,
+		"branch":             branch,
+		"status":             "idle",
+		"outcome":            outcome,
+		"changedFiles":       changedFiles,
+		"changedPaths":       changedPaths,
+		"gitStatusAvailable": gitStatusAvailable,
+		"additions":          additions,
+		"deletions":          deletions,
+		"latestSummary":      summary,
+		"reportMessageId":    reportMessageID,
 	})
 
 	if canAutoWake {
 		r.enqueueLeadWakeup(wakeupItem{
-			ParentSessionID:  parentSess.ID,
-			WorkerSessionID:  sess.ID,
-			WorkerWorktreeID: sess.WorktreeID,
-			WorkerTitle:      title,
-			Branch:           branch,
-			Outcome:          outcome,
-			ChangedFiles:     changedFiles,
-			Additions:        additions,
-			Deletions:        deletions,
-			Summary:          summary,
+			ParentSessionID:    parentSess.ID,
+			WorkerSessionID:    sess.ID,
+			WorkerWorktreeID:   sess.WorktreeID,
+			WorkerTitle:        title,
+			Branch:             branch,
+			Outcome:            outcome,
+			ChangedFiles:       changedFiles,
+			ChangedPaths:       changedPaths,
+			GitStatusAvailable: gitStatusAvailable,
+			Additions:          additions,
+			Deletions:          deletions,
+			Summary:            summary,
 		})
 	}
 }
@@ -1941,6 +1944,26 @@ func (r *Runner) drainLeadWakeups(parentSessionID string) {
 	}
 }
 
+func formatChangedPathList(paths []string, max int) string {
+	if len(paths) == 0 {
+		return " 无"
+	}
+	if max <= 0 {
+		max = len(paths)
+	}
+	var sb strings.Builder
+	for i, path := range paths {
+		if i >= max {
+			break
+		}
+		sb.WriteString(fmt.Sprintf("\n- `%s`", path))
+	}
+	if len(paths) > max {
+		sb.WriteString(fmt.Sprintf("\n- 另有 %d 个文件", len(paths)-max))
+	}
+	return sb.String()
+}
+
 func buildWorkerDonePrompt(item wakeupItem, lang string) string {
 	var sb strings.Builder
 	sb.WriteString("[worker_done]\n")
@@ -1950,17 +1973,22 @@ func buildWorkerDonePrompt(item wakeupItem, lang string) string {
 			sb.WriteString(fmt.Sprintf("Branch: %s\n", item.Branch))
 		}
 		sb.WriteString(fmt.Sprintf("Outcome: %s\n", item.Outcome))
-		if item.ChangedFiles > 0 {
+		if !item.GitStatusAvailable {
+			sb.WriteString("Git status: unavailable; do not infer whether there are uncommitted changes.\n")
+		} else if item.ChangedFiles > 0 {
 			sb.WriteString(fmt.Sprintf("Changed files: %d (+%d / -%d)\n", item.ChangedFiles, item.Additions, item.Deletions))
 		} else {
 			sb.WriteString("Changed files: 0 (no uncommitted working tree changes)\n")
 		}
+		sb.WriteString("Git status confirmed uncommitted paths:")
+		sb.WriteString(formatChangedPathList(item.ChangedPaths, 12))
+		sb.WriteString("\n")
 		if item.Summary != "" {
-			sb.WriteString("Summary:\n")
+			sb.WriteString("Worker self-report (not independently verified):\n")
 			sb.WriteString(item.Summary)
 			sb.WriteString("\n")
 		}
-		sb.WriteString("\nPlease concisely report this sub-worker's result to the user in 2-4 sentences (outcome, full relative paths of changed/created files, key findings, and clear next options) in English. Call `cove worker read ")
+		sb.WriteString("\nReport in at most 2 short sentences. Attribute all work to this Worker, never to yourself. List only Git-status paths above; if status is unavailable, say it could not be verified and do not claim whether there are uncommitted changes. If status is available with no paths, say there are no uncommitted changes. Do not add generic next steps. Mention a blocker or required user decision only when present. Read more only if needed: marc worker read ")
 		sb.WriteString(item.WorkerSessionID)
 		sb.WriteString(" --tail 6` only if you need additional details.")
 		return sb.String()
@@ -1977,17 +2005,22 @@ func buildWorkerDonePrompt(item wakeupItem, lang string) string {
 		sb.WriteString(fmt.Sprintf("分支：%s\n", item.Branch))
 	}
 	sb.WriteString(fmt.Sprintf("执行状态：%s（%s）\n", statusCN, item.Outcome))
-	if item.ChangedFiles > 0 {
+	if !item.GitStatusAvailable {
+		sb.WriteString("Git 状态：未能读取；不要推断是否存在未提交改动。\n")
+	} else if item.ChangedFiles > 0 {
 		sb.WriteString(fmt.Sprintf("未提交变更：%d 个文件（+%d / -%d）\n", item.ChangedFiles, item.Additions, item.Deletions))
 	} else {
-		sb.WriteString("未提交变更：0 个文件（可能已提交或仅只读分析）\n")
+		sb.WriteString("未提交变更：0 个文件\n")
 	}
+	sb.WriteString("Git 状态确认的未提交文件：")
+	sb.WriteString(formatChangedPathList(item.ChangedPaths, 12))
+	sb.WriteString("\n")
 	if item.Summary != "" {
-		sb.WriteString("子 Worker 最新摘要：\n")
+		sb.WriteString("Worker 自述（未独立核实）：\n")
 		sb.WriteString(item.Summary)
 		sb.WriteString("\n")
 	}
-	sb.WriteString("\n请用 2–4 句简洁简体中文向用户汇报此子 Worker 的成果（结果、产出/改动文件的完整相对路径、关键发现与下一步选项）。仅在摘要不足以准确汇报时，再调用 `cove worker read ")
+	sb.WriteString("\n请最多用 2 句简体中文汇报。明确说明工作由该 Worker 完成，绝不说成主控自己修改。只列上面的 Git 状态路径；Git 状态不可用时，说明无法核实文件改动，不要推断有无未提交改动；状态可用且没有路径时，说明当前没有未提交改动。除非失败或需要用户决策，不附加泛泛的下一步建议。仅在需要补充背景时再调用 `marc worker read ")
 	sb.WriteString(item.WorkerSessionID)
 	sb.WriteString(" --tail 6` 查看详情。")
 	return sb.String()
@@ -2000,12 +2033,13 @@ func buildWorkerDoneSystemNotice(item wakeupItem) string {
 	} else if item.Outcome == "stopped" {
 		statusText = "已停止"
 	}
-	parts := []string{fmt.Sprintf("子 Worker「%s」%s", item.WorkerTitle, statusText)}
-	if item.Branch != "" {
-		parts = append(parts, fmt.Sprintf("分支 %s", item.Branch))
-	}
-	if item.ChangedFiles > 0 {
-		parts = append(parts, fmt.Sprintf("%d 个文件 (+%d/-%d)", item.ChangedFiles, item.Additions, item.Deletions))
+	parts := []string{fmt.Sprintf("Worker「%s」%s", item.WorkerTitle, statusText)}
+	if !item.GitStatusAvailable {
+		parts = append(parts, "Git 状态未取得")
+	} else if item.ChangedFiles > 0 {
+		parts = append(parts, fmt.Sprintf("Git 确认 %d 个未提交文件", item.ChangedFiles))
+	} else {
+		parts = append(parts, "无未提交改动")
 	}
 	return strings.Join(parts, " · ")
 }

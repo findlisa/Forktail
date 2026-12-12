@@ -16,23 +16,25 @@ import (
 
 	"github.com/google/uuid"
 
-	"cove/internal/adapter"
-	"cove/internal/chat"
-	"cove/internal/config"
-	"cove/internal/git"
-	"cove/internal/store"
+	"marc/internal/adapter"
+	"marc/internal/chat"
+	"marc/internal/config"
+	"marc/internal/git"
+	"marc/internal/store"
 )
 
 // WorkerSummary aggregates live session, worktree, git diff stats, and latest output for a sub-worker.
 type WorkerSummary struct {
-	Session       store.Session  `json:"session"`
-	Worktree      store.Worktree `json:"worktree"`
-	Status        string         `json:"status"`
-	Branch        string         `json:"branch"`
-	ChangedFiles  int            `json:"changedFiles"`
-	Additions     int            `json:"additions"`
-	Deletions     int            `json:"deletions"`
-	LatestSummary string         `json:"latestSummary"`
+	Session            store.Session  `json:"session"`
+	Worktree           store.Worktree `json:"worktree"`
+	Status             string         `json:"status"`
+	Branch             string         `json:"branch"`
+	ChangedFiles       int            `json:"changedFiles"`
+	Additions          int            `json:"additions"`
+	Deletions          int            `json:"deletions"`
+	ChangedPaths       []string       `json:"changedPaths"`
+	GitStatusAvailable bool           `json:"gitStatusAvailable"`
+	LatestSummary      string         `json:"latestSummary"`
 }
 
 func (s *Server) resolveAdapterForLead(preferredID string) (config.AdapterConfig, bool) {
@@ -52,8 +54,9 @@ func (s *Server) resolveAdapterForLead(preferredID string) (config.AdapterConfig
 func (s *Server) handlePatchRepo(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var body struct {
-		LeadAdapterID *string `json:"leadAdapterId"`
-		LeadModel     *string `json:"leadModel"`
+		LeadAdapterID  *string `json:"leadAdapterId"`
+		LeadModel      *string `json:"leadModel"`
+		PermissionMode *string `json:"permissionMode"`
 	}
 	if err := decodeJSON(w, r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -68,6 +71,14 @@ func (s *Server) handlePatchRepo(w http.ResponseWriter, r *http.Request) {
 		}
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	permissionMode := ""
+	if body.PermissionMode != nil {
+		permissionMode = strings.TrimSpace(*body.PermissionMode)
+		if !store.IsValidPermissionMode(permissionMode) {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid permissionMode %q", *body.PermissionMode))
+			return
+		}
 	}
 
 	nextAdapter := cur.LeadAdapterID
@@ -95,6 +106,13 @@ func (s *Server) handlePatchRepo(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if body.PermissionMode != nil {
+		updated, err = s.store.UpdateRepoPermissionMode(r.Context(), id, permissionMode)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 	}
 	updated.IsGit = git.HasGitDir(updated.RootPath)
 
@@ -209,6 +227,14 @@ func (s *Server) handleEnsureRepoLead(w http.ResponseWriter, r *http.Request) {
 		// Apply optional overrides on existing lead session.
 		patch := store.SessionPatch{}
 		needPatch := false
+		// Upgrade untouched legacy defaults once; preserve any Lead settings the user changed.
+		if existingSess.Effort == "medium" && existingSess.ContextWindow == 128000 {
+			effort := "high"
+			contextWindow := 1_000_000
+			patch.Effort = &effort
+			patch.ContextWindow = &contextWindow
+			needPatch = true
+		}
 		if strings.TrimSpace(body.AdapterID) != "" && ad.ID != existingSess.AdapterID {
 			aID := ad.ID
 			emptyCLI := ""
@@ -230,7 +256,7 @@ func (s *Server) handleEnsureRepoLead(w http.ResponseWriter, r *http.Request) {
 			patch.PermissionMode = &pm
 			needPatch = true
 		} else if body.PermissionMode == "" && s.cfgMgr.Get().LeadStrictOrchestration && existingSess.PermissionMode == "acceptEdits" {
-			// Upgrade legacy acceptEdits Lead sessions to bypassPermissions so Bash can invoke `cove worker ...`
+			// Upgrade legacy acceptEdits Lead sessions to bypassPermissions so Bash can invoke `marc worker ...`
 			// while physical --disallowedTools Edit,Write,NotebookEdit protects the main repository.
 			pm := "bypassPermissions"
 			patch.PermissionMode = &pm
@@ -271,8 +297,8 @@ func (s *Server) handleEnsureRepoLead(w http.ResponseWriter, r *http.Request) {
 		Mode:           "chat",
 		Model:          model,
 		PermissionMode: permMode,
-		Effort:         "medium",
-		ContextWindow:  128000,
+		Effort:         "high",
+		ContextWindow:  1_000_000,
 		TodosJSON:      "[]",
 		Role:           "lead",
 		LogPath:        filepath.Join(s.cfgMgr.LogsDir(), sessID+".log"),
@@ -324,12 +350,27 @@ func (s *Server) handleCreateWorker(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		parentSess = &ps
-		if repoID == "" {
-			if pwt, err := s.store.GetWorktree(r.Context(), ps.WorktreeID); err == nil {
-				repoID = pwt.RepoID
-			}
+		if ps.Role != "lead" {
+			writeError(w, http.StatusBadRequest, "parentSessionId must refer to a Lead session")
+			return
 		}
+		parentSess = &ps
+		pwt, err := s.store.GetWorktree(r.Context(), ps.WorktreeID)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "parent Lead worktree not found")
+			return
+		}
+		if !pwt.IsLead {
+			writeError(w, http.StatusBadRequest, "parent session is not attached to a Lead worktree")
+			return
+		}
+		if repoID != "" && repoID != pwt.RepoID {
+			writeError(w, http.StatusBadRequest, "repoId must match the parent Lead project's repository")
+			return
+		}
+		// Derive project scope from the parent session. Never let a Lead create a
+		// worker in another project by passing a conflicting --repo value.
+		repoID = pwt.RepoID
 	}
 
 	if repoID == "" {
@@ -363,7 +404,7 @@ func (s *Server) handleCreateWorker(w http.ResponseWriter, r *http.Request) {
 
 	branch := strings.TrimSpace(body.Branch)
 	if branch == "" {
-		branch = "cove/" + slug
+		branch = "marc/" + slug
 	}
 	baseBranch := strings.TrimSpace(body.BaseBranch)
 	if baseBranch == "" {
@@ -465,17 +506,19 @@ func (s *Server) handleCreateWorker(w http.ResponseWriter, r *http.Request) {
 		model = ad.DefaultModel
 	}
 
-	// Permission mode: explicit body > fixed worker default > Lead session > global default > bypassPermissions
+	// Permission mode: explicit body > fixed worker default > project default > Lead session > global default > default
 	permMode := strings.TrimSpace(body.PermissionMode)
 	if !store.IsValidPermissionMode(permMode) {
 		if isFixed && store.IsValidPermissionMode(cfg.WorkerDefaultPermissionMode) {
 			permMode = cfg.WorkerDefaultPermissionMode
+		} else if store.IsValidPermissionMode(repo.PermissionMode) {
+			permMode = repo.PermissionMode
 		} else if inheritSess != nil && store.IsValidPermissionMode(inheritSess.PermissionMode) {
 			permMode = inheritSess.PermissionMode
 		} else if store.IsValidPermissionMode(cfg.DefaultPermissionMode) {
 			permMode = cfg.DefaultPermissionMode
 		} else {
-			permMode = "bypassPermissions"
+			permMode = "default"
 		}
 	}
 
@@ -589,9 +632,14 @@ func (s *Server) handleListWorkers(w http.ResponseWriter, r *http.Request) {
 		changedFiles := 0
 		additions := 0
 		deletions := 0
+		var changedPaths []string
+		gitStatusAvailable := false
 		if changes, err := s.gitMgr.ListChanges(r.Context(), wt.Path); err == nil {
+			gitStatusAvailable = true
+			changedPaths = make([]string, 0, len(changes))
 			changedFiles = len(changes)
 			for _, ch := range changes {
+				changedPaths = append(changedPaths, filepath.ToSlash(ch.Path))
 				additions += ch.Additions
 				deletions += ch.Deletions
 			}
@@ -608,14 +656,16 @@ func (s *Server) handleListWorkers(w http.ResponseWriter, r *http.Request) {
 		}
 
 		workers = append(workers, WorkerSummary{
-			Session:       sess,
-			Worktree:      wt,
-			Status:        sess.Status,
-			Branch:        wt.Branch,
-			ChangedFiles:  changedFiles,
-			Additions:     additions,
-			Deletions:     deletions,
-			LatestSummary: latestSummary,
+			Session:            sess,
+			Worktree:           wt,
+			Status:             sess.Status,
+			Branch:             wt.Branch,
+			ChangedFiles:       changedFiles,
+			Additions:          additions,
+			Deletions:          deletions,
+			ChangedPaths:       changedPaths,
+			GitStatusAvailable: gitStatusAvailable,
+			LatestSummary:      latestSummary,
 		})
 	}
 
@@ -636,6 +686,18 @@ func (s *Server) handleGetWorker(w http.ResponseWriter, r *http.Request) {
 	wt, err := s.store.GetWorktree(r.Context(), sess.WorktreeID)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "worker worktree not found")
+		return
+	}
+	if err := s.validateWorkerParent(r.Context(), sess, wt); err != nil {
+		writeError(w, http.StatusNotFound, "worker session is not attached to a valid Lead project")
+		return
+	}
+	if expectedRepo := strings.TrimSpace(r.URL.Query().Get("repoId")); expectedRepo != "" && expectedRepo != wt.RepoID {
+		writeError(w, http.StatusForbidden, "worker belongs to a different project")
+		return
+	}
+	if expectedParent := strings.TrimSpace(r.URL.Query().Get("parentSessionId")); expectedParent != "" && expectedParent != sess.ParentSessionID {
+		writeError(w, http.StatusForbidden, "worker belongs to a different Lead session")
 		return
 	}
 	msgs, err := s.store.ListMessages(r.Context(), sess.ID)
@@ -696,13 +758,33 @@ func (s *Server) handleGetWorker(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) validateWorkerParent(ctx context.Context, sess store.Session, wt store.Worktree) error {
+	if sess.Role != "worker" || strings.TrimSpace(sess.ParentSessionID) == "" {
+		return errors.New("session is not a sub-worker")
+	}
+	parent, err := s.store.GetSession(ctx, sess.ParentSessionID)
+	if err != nil {
+		return errors.New("parent Lead session not found")
+	}
+	if parent.Role != "lead" {
+		return errors.New("worker parent is not a Lead session")
+	}
+	parentWt, err := s.store.GetWorktree(ctx, parent.WorktreeID)
+	if err != nil || !parentWt.IsLead || parentWt.RepoID != wt.RepoID {
+		return errors.New("worker and parent Lead belong to different projects")
+	}
+	return nil
+}
+
 func (s *Server) handleSendWorker(w http.ResponseWriter, r *http.Request) {
 	sessionID := r.PathValue("sessionId")
 	var body struct {
-		Prompt         string `json:"prompt"`
-		Model          string `json:"model"`
-		PermissionMode string `json:"permissionMode"`
-		Effort         string `json:"effort"`
+		Prompt          string `json:"prompt"`
+		Model           string `json:"model"`
+		PermissionMode  string `json:"permissionMode"`
+		Effort          string `json:"effort"`
+		RepoID          string `json:"repoId"`
+		ParentSessionID string `json:"parentSessionId"`
 	}
 	if err := decodeJSON(w, r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -733,6 +815,18 @@ func (s *Server) handleSendWorker(w http.ResponseWriter, r *http.Request) {
 	wt, err := s.store.GetWorktree(r.Context(), sess.WorktreeID)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "worker worktree not found")
+		return
+	}
+	if err := s.validateWorkerParent(r.Context(), sess, wt); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if expectedRepo := strings.TrimSpace(body.RepoID); expectedRepo != "" && expectedRepo != wt.RepoID {
+		writeError(w, http.StatusForbidden, "worker belongs to a different project")
+		return
+	}
+	if expectedParent := strings.TrimSpace(body.ParentSessionID); expectedParent != "" && expectedParent != sess.ParentSessionID {
+		writeError(w, http.StatusForbidden, "worker belongs to a different Lead session")
 		return
 	}
 	ad, ok := s.cfgMgr.GetAdapter(sess.AdapterID)
@@ -884,51 +978,51 @@ func (s *Server) generateContextHandoff(ctx context.Context, sess store.Session,
 	}
 
 	// Attempt LLM-backed concise summary when there is actual conversation/memory history and adapter is not raw shell.
-	if (transcript.Len() > 0 || prevMemory != "" || len(workerLines) > 0) {
+	if transcript.Len() > 0 || prevMemory != "" || len(workerLines) > 0 {
 		if ad, ok := s.cfgMgr.GetAdapter(sess.AdapterID); ok && adapter.EffectiveKind(ad) != "shell" {
-		sumCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
-		defer cancel()
+			sumCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+			defer cancel()
 
-		var prompt strings.Builder
-		prompt.WriteString("请将以下项目主控对话记录压缩提炼为一份不超过 500 字的简体中文交接记忆（Markdown 列表格式），包含四部分：\n")
-		prompt.WriteString("1. 项目目标与当前阶段\n2. 已拍板的关键决策与文件路径\n3. 近期子 Worker / 分支状态\n4. 下一步待办\n")
-		prompt.WriteString("严格要求：不要调用任何工具，直接输出提炼后的 Markdown 内容。\n\n")
-		if prevMemory != "" {
-			prompt.WriteString("【既有交接记忆】\n" + truncateSummary(prevMemory, 800) + "\n\n")
-		}
-		if len(workerLines) > 0 {
-			prompt.WriteString("【最近子 Worker】\n" + strings.Join(workerLines, "\n") + "\n\n")
-		}
-		prompt.WriteString("【近期对话】\n" + transcript.String())
+			var prompt strings.Builder
+			prompt.WriteString("请将以下项目主控对话记录压缩提炼为一份不超过 500 字的简体中文交接记忆（Markdown 列表格式），包含四部分：\n")
+			prompt.WriteString("1. 项目目标与当前阶段\n2. 已拍板的关键决策与文件路径\n3. 近期子 Worker / 分支状态\n4. 下一步待办\n")
+			prompt.WriteString("严格要求：不要调用任何工具，直接输出提炼后的 Markdown 内容。\n\n")
+			if prevMemory != "" {
+				prompt.WriteString("【既有交接记忆】\n" + truncateSummary(prevMemory, 800) + "\n\n")
+			}
+			if len(workerLines) > 0 {
+				prompt.WriteString("【最近子 Worker】\n" + strings.Join(workerLines, "\n") + "\n\n")
+			}
+			prompt.WriteString("【近期对话】\n" + transcript.String())
 
-		if spec, err := adapter.BuildChatSpecWithOptions(ad, os.TempDir(), adapter.ChatOptions{
-			Prompt:         prompt.String(),
-			Model:          sess.Model,
-			PermissionMode: "plan",
-			Effort:         "low",
-			DisallowedTools: []string{
-				"Bash", "PowerShell", "Read", "Edit", "Write", "NotebookEdit",
-				"Glob", "Grep", "Agent", "Task", "Skill", "WebFetch", "WebSearch",
-			},
-		}); err == nil {
-			cmd := exec.CommandContext(sumCtx, spec.Executable, spec.Args...)
-			cmd.Dir = spec.Cwd
-			cmd.Env = spec.Env
-			hideCmdWindow(cmd)
-			if outBytes, runErr := cmd.Output(); runErr == nil || len(outBytes) > 0 {
-				parser := chat.NewStreamParser(spec.Kind)
-				var sb strings.Builder
-				sc := bufio.NewScanner(strings.NewReader(string(outBytes)))
-				sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
-				for sc.Scan() {
-					parsed := parser.ParseLine(sc.Text())
-					if parsed.ReplaceText != "" {
-						sb.Reset()
-						sb.WriteString(parsed.ReplaceText)
-					} else if parsed.TextDelta != "" {
-						sb.WriteString(parsed.TextDelta)
+			if spec, err := adapter.BuildChatSpecWithOptions(ad, os.TempDir(), adapter.ChatOptions{
+				Prompt:         prompt.String(),
+				Model:          sess.Model,
+				PermissionMode: "plan",
+				Effort:         "low",
+				DisallowedTools: []string{
+					"Bash", "PowerShell", "Read", "Edit", "Write", "NotebookEdit",
+					"Glob", "Grep", "Agent", "Task", "Skill", "WebFetch", "WebSearch",
+				},
+			}); err == nil {
+				cmd := exec.CommandContext(sumCtx, spec.Executable, spec.Args...)
+				cmd.Dir = spec.Cwd
+				cmd.Env = spec.Env
+				hideCmdWindow(cmd)
+				if outBytes, runErr := cmd.Output(); runErr == nil || len(outBytes) > 0 {
+					parser := chat.NewStreamParser(spec.Kind)
+					var sb strings.Builder
+					sc := bufio.NewScanner(strings.NewReader(string(outBytes)))
+					sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
+					for sc.Scan() {
+						parsed := parser.ParseLine(sc.Text())
+						if parsed.ReplaceText != "" {
+							sb.Reset()
+							sb.WriteString(parsed.ReplaceText)
+						} else if parsed.TextDelta != "" {
+							sb.WriteString(parsed.TextDelta)
+						}
 					}
-				}
 					if trimmed := strings.TrimSpace(sb.String()); len([]rune(trimmed)) >= 16 {
 						return trimmed
 					}

@@ -1,4 +1,6 @@
-# Cove — 轻量化 Worktree 与多 Agent 终端工作台设计文档
+# MArc — 轻量化 Worktree 与多 Agent 终端工作台设计文档
+
+> **历史文档**：本文描述的是早期 v0.1 架构草案，不能作为当前功能清单或交互说明。当前版本以仓库根目录 [README](../README.md) 和实际代码为准。
 
 > **定位**：Orca 的极简轻量化版本，聚焦「Git Worktree 隔离 + 多 CLI Agent 终端管理」，面向 Windows 10/11 提供单文件便携绿色版（免安装、零外网依赖、不写注册表）。
 
@@ -7,8 +9,8 @@
 ## 1. 设计目标与边界
 
 ### 1.1 核心目标
-1. **单文件绿色便携**：构建产物仅 1 个 `cove.exe`（约 12–18 MB），无需安装程序、不写 Windows 注册表、不写 `Program Files` 或用户系统目录、不注册系统服务；所有数据存放在同级 `./data/` 目录，删除目录即可彻底清理。
-2. **100% 离线可用**：前端静态资源、图标、字体样式全部通过 Go `embed.FS` 打进 `cove.exe`，零外网 CDN 请求，适合离线/内网开发环境。
+1. **单文件绿色便携**：构建产物仅 1 个 `MArc.exe`（约 12–18 MB），无需安装程序、不写 Windows 注册表、不写 `Program Files` 或用户系统目录、不注册系统服务；所有数据存放在同级 `./data/` 目录，删除目录即可彻底清理。
+2. **100% 离线可用**：前端静态资源、图标、字体样式全部通过 Go `embed.FS` 打进 `MArc.exe`，零外网 CDN 请求，适合离线/内网开发环境。
 3. **多 CLI 与多 Profile 统一接入**：内置 **Trae 2.0 CLI**、**Claude Code（官方）**、**Claude Code（DeepSeek 实验预设）**、**Codex CLI**、**Gemini CLI** 及 **PowerShell / 自定义命令**，支持为同一 CLI 创建多套环境 Profile（不同 `BASE_URL` / `MODEL` / `API_KEY` / 代理），一键并行开窗对比实验。
 4. **简洁美观的交互体验**：默认「左 Worktree 列表 + 中沉浸终端」，右侧 Git Diff 抽屉按需展开，深/浅双主题、键盘优先。
 
@@ -23,7 +25,7 @@
 ```mermaid
 flowchart TB
     Browser["本地浏览器 (Edge / Chrome)\nReact 19 + Tailwind v4 + xterm.js"]
-    subgraph Exe["cove.exe (单进程 Go 二进制 · CGO_ENABLED=0)"]
+    subgraph Exe["MArc.exe (单进程 Go 二进制 · CGO_ENABLED=0)"]
         Embed["embed.FS\n离线前端静态资源"]
         HTTP["net/http (Go 1.22+ ServeMux)\nREST API + 本地 Token 鉴权"]
         WS["WebSocket Hub\n终端实时流 + 历史回放 + Resize"]
@@ -79,8 +81,8 @@ flowchart TB
 ## 3. 便携目录结构（运行时）
 
 ```text
-Cove/
-├── cove.exe                    # 唯一可执行文件（内嵌前端）
+MArc/
+├── MArc.exe                    # 唯一可执行文件（内嵌前端）
 └── data/                       # 首次启动自动创建，整包拷走即迁移
     ├── config.json             # 全局设置、自定义 git/CLI 路径与环境变量
     ├── cove.db                 # SQLite 状态库（repos / worktrees / sessions）
@@ -152,14 +154,14 @@ CREATE TABLE messages (
 - **防命令注入**：全部通过 `exec.CommandContext(ctx, gitExe, args...)` 传参数组执行，绝不拼接 shell 字符串。
 - **核心操作**：
   - `AddRepo(rootPath)`：校验 `.git` 合法性并读取默认分支（`git symbolic-ref` / `git branch --show-current`）。
-  - `CreateWorktree(repo, name, baseBranch)`：生成新分支（默认 `cove/<name>` 或用户指定），执行 `git worktree add -b <branch> <targetPath> <baseBranch>`。
+  - `CreateWorktree(repo, name, baseBranch)`：生成新分支（默认 `marc/<name>` 或用户指定），执行 `git worktree add -b <branch> <targetPath> <baseBranch>`。
   - `RemoveWorktree(wt, force)`：先终止该 Worktree 下所有活跃 Session，再执行 `git worktree remove` 与 `git worktree prune`。
   - `GetDiff(wt)`：通过 `git status --porcelain=v1` + `git diff --numstat` 返回变更文件列表，按需返回单文件 `git diff -- <file>`（限制单文件最大返回 256 KB 防止大文件卡顿）。
 
 ### 4.3 Windows ConPTY Session Manager
 1. **启动与隔离**：
    - 使用 Windows API `CreatePseudoConsole` 在指定 Worktree 根目录（`cwd`）拉起目标 CLI。
-   - 为每个 Session 创建独立 Windows **Job Object**，设置 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，将子进程加入该 Job；当用户关闭 Tab 或退出 `cove.exe` 时关闭 Job Handle，系统自动清理整个子进程树（防止 Node/Python/Shell 孤儿进程残留）。
+   - 为每个 Session 创建独立 Windows **Job Object**，设置 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，将子进程加入该 Job；当用户关闭 Tab 或退出 `MArc.exe` 时关闭 Job Handle，系统自动清理整个子进程树（防止 Node/Python/Shell 孤儿进程残留）。
 2. **输出分发与断线重连**：
    - 每个活跃 Session 在内存中维护一个 **256 KB 环形缓冲区（Ring Buffer）**，同时异步追加写入 `./data/logs/<sessionId>.log`。
    - 浏览器关闭重开或切换 Tab 时，WS 建连瞬间先推回环形缓冲区历史，再无缝衔接实时输出流。
@@ -273,8 +275,8 @@ CREATE TABLE messages (
 ## 6. 项目代码结构与单文件打包流程
 
 ```text
-cove/
-├── cmd/cove/main.go            # 入口：初始化便携目录、启动 HTTP/WS、自动开浏览器、优雅退出
+marc/
+├── cmd/marc/main.go            # 入口：初始化便携目录、启动 HTTP/WS、自动开浏览器、优雅退出
 ├── internal/
 │   ├── config/                 # config.json 读写与默认值
 │   ├── store/                  # modernc.org/sqlite 封装与迁移
@@ -284,15 +286,15 @@ cove/
 │   ├── api/                    # REST + WebSocket + Token 鉴权
 │   └── ui/                     # embed.FS 挂载编译后的前端产物
 ├── web/                        # React 19 + Vite + Tailwind v4 + xterm.js
-└── scripts/build-win.ps1       # 一键构建绿色单文件 dist/cove.exe
+└── scripts/build-win.ps1       # 一键构建绿色单文件 dist/MArc.exe
 ```
 
 **一键构建 Windows 绿色版**：
 1. `cd web && pnpm build` -> 输出纯离线静态产物到 `internal/ui/dist/`
 2. `$env:CGO_ENABLED="0"; $env:GOOS="windows"; $env:GOARCH="amd64"`
-3. `go build -trimpath -ldflags="-s -w" -o dist/cove.exe ./cmd/cove`
+3. `go build -trimpath -ldflags="-s -w" -o dist/MArc.exe ./cmd/marc`
 
-产出 `dist/cove.exe`，直接复制到内网 Windows 10/11 任意目录双击即可运行。
+产出 `dist/MArc.exe`，直接复制到内网 Windows 10/11 任意目录双击即可运行。
 
 ---
 
@@ -301,4 +303,4 @@ cove/
 1. **M1 — 底座打通**：Go 工程骨架 + 便携 `./data/` 初始化 + SQLite + Git Worktree 增删查与 Diff 接口。
 2. **M2 — 终端与多 CLI**：Windows ConPTY + Job Object 进程树管理 + WebSocket 双向流与断线回放 + 5 个 CLI Adapter（含 Trae 2.0 自定义参数/环境变量）。
 3. **M3 — 极简美观前端**：React + Tailwind v4 + xterm.js 三栏界面、`Ctrl+K` 面板、设置弹窗（自定义 CLI 路径与代理）、深/浅主题。
-4. **M4 — 单文件绿色打包与实测**：`embed.FS` 合包 -> 产出 `cove.exe` -> 在无网络环境下实测 Worktree 创建、多 CLI 并发运行、关闭清理与便携迁移。
+4. **M4 — 单文件绿色打包与实测**：`embed.FS` 合包 -> 产出 `MArc.exe` -> 在无网络环境下实测 Worktree 创建、多 CLI 并发运行、关闭清理与便携迁移。

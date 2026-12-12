@@ -477,8 +477,7 @@ export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
                 <div
                   className="max-w-[840px] mx-auto px-8 py-6"
                   onClick={(e) => {
-                    // External links open in the docked browser panel behind this modal,
-                    // so close the preview to make the page visible.
+                    // Close the preview after opening an external link in the system browser.
                     if ((e.target as HTMLElement).closest('a[href^="http"]')) onClose();
                   }}
                 >

@@ -5,6 +5,7 @@ import type { AdapterStatus, EffortLevel, ModelInfo } from '../types';
 import { ModelIcon } from './ModelIcon';
 
 export const DEFAULT_CONTEXT_WINDOW = 128_000;
+export const MAX_CONTEXT_WINDOW = 1_000_000;
 
 export const CONTEXT_WINDOW_OPTIONS: { value: number; short: string; label: string }[] = [
   { value: 64_000, short: '64K', label: '小 · 64K' },
@@ -96,8 +97,15 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
         onClose();
       }
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
     document.addEventListener('mousedown', onDown);
-    return () => document.removeEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
   }, [open, onClose]);
 
   useEffect(() => {
@@ -158,7 +166,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
       <button
         type="button"
         onClick={onToggleOpen}
-        className="cove-btn-ghost h-8 px-2.5 rounded-lg inline-flex items-center gap-1.5 text-[12px] cursor-pointer"
+        className="cove-btn-ghost h-8 px-2 rounded-lg inline-flex items-center gap-1.5 text-[12px] cursor-pointer"
         style={{ color: 'var(--text-secondary)' }}
         title="切换 CLI 引擎、模型、推理强度与上下文窗口"
       >
@@ -174,7 +182,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
 
       {open && (
         <div
-          className="cove-pop absolute bottom-[calc(100%+8px)] right-0 z-40 w-[308px] rounded-2xl p-3 space-y-3"
+          className="cove-pop absolute bottom-[calc(100%+8px)] right-0 z-40 w-[312px] rounded-xl p-3 space-y-2.5"
           style={{
             background: 'var(--bg-elevated)',
             boxShadow: 'var(--shadow-popover)',
@@ -195,10 +203,9 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
                     onClick={() => {
                       if (!active) onAdapterChange(ad.id);
                     }}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11.5px] font-medium cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+                    className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[11.5px] font-medium cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
                     style={{
-                      background: active ? 'var(--accent-soft)' : 'var(--bg-surface)',
-                      boxShadow: active ? 'inset 0 0 0 1px var(--accent-border)' : 'inset 0 0 0 1px var(--border)',
+                      background: active ? 'var(--accent-soft)' : 'transparent',
                       color: active ? 'var(--accent)' : 'var(--text-secondary)',
                     }}
                   >
@@ -242,7 +249,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
                     onModelChange('');
                     onClose();
                   }}
-                  className="w-full px-2 py-1.5 rounded-lg text-left text-[12px] flex items-center justify-between gap-2 hover:bg-[var(--bg-hover)] cursor-pointer"
+                  className="w-full px-2 py-1.5 rounded-md text-left text-[12px] flex items-center justify-between gap-2 hover:bg-[var(--bg-hover)] cursor-pointer"
                   style={{
                     background: !selectedModel ? 'var(--accent-soft)' : 'transparent',
                     color: !selectedModel ? 'var(--accent)' : 'var(--text-primary)',
@@ -269,7 +276,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
                       onModelChange(m.id);
                       onClose();
                     }}
-                    className="w-full px-2 py-1.5 rounded-lg text-left text-[12px] font-mono flex items-center justify-between gap-2 hover:bg-[var(--bg-hover)] cursor-pointer"
+                    className="w-full px-2 py-1.5 rounded-md text-left text-[12px] font-mono flex items-center justify-between gap-2 hover:bg-[var(--bg-hover)] cursor-pointer"
                     style={{
                       background: active ? 'var(--accent-soft)' : 'transparent',
                       color: active ? 'var(--accent)' : 'var(--text-primary)',
@@ -298,7 +305,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
                 <button
                   type="button"
                   onClick={() => setAddingCustom(true)}
-                  className="w-full flex items-center gap-1.5 px-2 py-1 rounded-lg text-[11.5px] cursor-pointer hover:bg-[var(--bg-hover)]"
+                  className="w-full flex items-center gap-1.5 px-2 py-1 rounded-md text-[11.5px] cursor-pointer hover:bg-[var(--bg-hover)]"
                   style={{ color: 'var(--accent)' }}
                 >
                   <Plus size={12} />
@@ -341,7 +348,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
           </div>
 
           {/* 3. Context Window Size Selector (Default 128K 中等大小) */}
-          <div className="pt-2 border-t space-y-1.5" style={{ borderColor: 'var(--border)' }}>
+          <div className="pt-2 border-t space-y-1.5" style={{ borderColor: 'var(--border-subtle)' }}>
             <div className="flex items-center justify-between text-[11px]">
               <span className="font-semibold" style={{ color: 'var(--text-muted)' }}>
                 上下文窗口大小
@@ -358,10 +365,10 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
                     key={opt.value}
                     type="button"
                     onClick={() => onContextWindowChange(opt.value)}
-                    className="py-1 px-1.5 rounded-lg text-[11.5px] font-medium cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+                    className="py-1 px-1.5 rounded-md text-[11.5px] font-medium cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
                     style={{
                       background: active ? 'var(--accent-soft)' : 'var(--bg-surface)',
-                      boxShadow: active ? 'inset 0 0 0 1px var(--accent-border)' : 'inset 0 0 0 1px var(--border)',
+                      boxShadow: active ? 'inset 0 0 0 1px var(--accent-border)' : 'none',
                       color: active ? 'var(--accent)' : 'var(--text-secondary)',
                     }}
                   >
@@ -373,13 +380,13 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
           </div>
 
           {/* 4. Reasoning Effort */}
-          <div className="pt-2 border-t flex items-center justify-between gap-2" style={{ borderColor: 'var(--border)' }}>
+          <div className="pt-2 border-t flex items-center justify-between gap-2" style={{ borderColor: 'var(--border-subtle)' }}>
             <span className="text-[11px] font-semibold" style={{ color: 'var(--text-muted)' }}>
               推理强度
             </span>
             <div
               className="inline-grid grid-cols-3 gap-0.5 p-0.5 rounded-lg"
-              style={{ background: 'var(--bg-surface)', boxShadow: 'inset 0 0 0 1px var(--border)' }}
+              style={{ background: 'var(--bg-surface)' }}
             >
               {EFFORT_OPTIONS.map((opt) => {
                 const active = opt.value === effort;

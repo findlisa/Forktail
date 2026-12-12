@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"cove/internal/config"
-	"cove/internal/skills"
+	"marc/internal/config"
+	"marc/internal/skills"
 )
 
 func (s *Server) handleSetDataDir(w http.ResponseWriter, r *http.Request) {

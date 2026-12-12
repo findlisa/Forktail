@@ -301,7 +301,7 @@ func BuildIndexPrompt(skillsDir string, disabledIDs []string, role, lang string)
 
 	var sb strings.Builder
 	if lang == "en" {
-		sb.WriteString("\n[Available Cove Skills (Progressive Disclosure)]\n")
+		sb.WriteString("\n[Available MArc Skills (Progressive Disclosure)]\n")
 		sb.WriteString("When a task matches a skill below, read its SKILL.md file first and follow its workflow:\n")
 	} else {
 		sb.WriteString("\n[可用内置 Skill（按需渐进加载）]\n")

@@ -35,7 +35,6 @@ import type {
 } from '../types';
 import { SkillsSettingsPanel } from './SkillsSettingsPanel';
 import { EditorLogo } from './OpenInEditorButton';
-import { playGentleChime } from '../sound';
 
 interface SettingsModalProps {
   configRes: ConfigResponse;
@@ -297,7 +296,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [fontPreset, setFontPreset] = useState<FontPreset>(cfg.fontPreset || 'modern');
   const [accentPreset, setAccentPreset] = useState<AccentPreset>(cfg.accentPreset || 'indigo');
   const [defaultPermissionMode, setDefaultPermissionMode] = useState<PermissionMode>(
-    cfg.defaultPermissionMode || 'bypassPermissions',
+    cfg.defaultPermissionMode || 'default',
   );
   const [leadStrictOrchestration, setLeadStrictOrchestration] = useState<boolean>(
     cfg.leadStrictOrchestration ?? true,
@@ -307,7 +306,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     cfg.responseLanguage || 'zh-CN',
   );
   const [defaultEditor, setDefaultEditor] = useState<EditorId>((cfg.defaultEditor as EditorId) || 'idea');
-  const [workerModelStrategy, setWorkerModelStrategy] = useState<'inherit' | 'fixed' | 'smart'>(
+  const [workerModelStrategy, setWorkerModelStrategy] = useState<'inherit' | 'fixed'>(
     cfg.workerModelStrategy || 'inherit',
   );
   const [workerDefaultAdapterId, setWorkerDefaultAdapterId] = useState<string>(
@@ -324,7 +323,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     cfg.workerDefaultPermissionMode || '',
   );
   const [notifyDesktop, setNotifyDesktop] = useState<boolean>(cfg.notifyDesktop ?? true);
-  const [notifySound, setNotifySound] = useState<boolean>(cfg.notifySound ?? false);
   const [notifyWorkerDone, setNotifyWorkerDone] = useState<boolean>(cfg.notifyWorkerDone ?? false);
   const [gitPath, setGitPath] = useState(cfg.gitPath || '');
   const [port, setPort] = useState(String(cfg.port ?? 0));
@@ -480,7 +478,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       workerDefaultContextWindow,
       workerDefaultPermissionMode,
       notifyDesktop,
-      notifySound,
       notifyWorkerDone,
       gitPath: gitPath.trim(),
       port: parsedPort,
@@ -728,9 +725,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const workerStrategyDesc =
     workerModelStrategy === 'fixed'
       ? '主控专注强模型规划，子 Worker 按下方独立参数运行'
-      : workerModelStrategy === 'smart'
-        ? '向主控注入本机可用 CLI 清单，按任务复杂度自主路由'
-        : '完整继承主控当前的 CLI、模型、上下文窗口与权限';
+      : '完整继承主控当前的 CLI、模型、上下文窗口与权限';
 
   const workerEngineOptions: SelectOption[] = [
     { value: '', label: '跟随主控引擎' },
@@ -833,7 +828,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             className="px-2.5 pt-2.5 border-t flex items-center justify-between text-[11px] font-mono"
             style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
           >
-            <span>Cove v0.5</span>
+            <span>MArc v0.7</span>
             <span className="cove-kbd">ESC</span>
           </div>
         </nav>
@@ -894,7 +889,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     className="rounded-[12px]"
                     style={{ background: 'var(--bg-surface)', boxShadow: 'inset 0 0 0 1px var(--border)' }}
                   >
-                    {/* Compact Porcelain / Obsidian Theme Cards */}
+                    {/* Compact Codex-style theme cards */}
                     <div className="grid grid-cols-2 gap-2.5 p-3">
                       {(['light', 'dark'] as ThemeMode[]).map((t) => {
                         const active = theme === t;
@@ -907,7 +902,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               setTheme(t);
                               persistPatch(
                                 { theme: t },
-                                isLight ? '已切换浅色 · Porcelain' : '已切换深色 · Obsidian',
+                                isLight ? '已切换浅色 · Codex' : '已切换深色 · Codex',
                               );
                             }}
                             className="p-2 rounded-[10px] text-left cursor-pointer transition-all hover:opacity-95"
@@ -921,49 +916,49 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             <div
                               className="h-[50px] rounded-[6px] border mb-2 flex overflow-hidden"
                               style={{
-                                background: isLight ? '#FFFFFF' : '#16171A',
-                                borderColor: isLight ? 'rgba(24,24,27,0.08)' : 'rgba(255,255,255,0.08)',
+                                background: isLight ? '#FFFFFF' : '#212121',
+                                borderColor: isLight ? 'rgba(0,0,0,0.08)' : 'rgba(255,255,255,0.1)',
                               }}
                             >
                               <div
                                 className="w-[32%] p-1.5 space-y-1 border-r"
                                 style={{
-                                  background: isLight ? '#F5F5F3' : '#111214',
-                                  borderColor: isLight ? 'rgba(24,24,27,0.06)' : 'rgba(255,255,255,0.06)',
+                                  background: isLight ? '#F7F7F8' : '#171717',
+                                  borderColor: isLight ? 'rgba(0,0,0,0.06)' : 'rgba(255,255,255,0.08)',
                                 }}
                               >
                                 <div
                                   className="h-1 w-2/3 rounded-full"
-                                  style={{ background: isLight ? '#D4D4D8' : '#3F3F46' }}
+                                  style={{ background: isLight ? '#D4D4D8' : '#3F3F3F' }}
                                 />
                                 <div
                                   className="h-2.5 w-full rounded-[3px]"
                                   style={{
-                                    background: isLight ? '#FFFFFF' : '#22242A',
+                                    background: isLight ? '#FFFFFF' : '#303030',
                                     boxShadow: isLight ? '0 1px 2px rgba(0,0,0,0.06)' : 'none',
                                   }}
                                 />
                                 <div
                                   className="h-1 w-1/2 rounded-full"
-                                  style={{ background: isLight ? '#E4E4E7' : '#27272A' }}
+                                  style={{ background: isLight ? '#E4E4E7' : '#333333' }}
                                 />
                               </div>
                               <div className="flex-1 p-1.5 flex flex-col justify-between">
                                 <div className="space-y-1">
                                   <div
                                     className="h-1 w-3/5 rounded-full"
-                                    style={{ background: isLight ? '#E4E4E7' : '#3F3F46' }}
+                                    style={{ background: isLight ? '#E4E4E7' : '#3F3F3F' }}
                                   />
                                   <div
                                     className="h-1 w-2/5 rounded-full"
-                                    style={{ background: isLight ? '#F4F4F5' : '#27272A' }}
+                                    style={{ background: isLight ? '#F4F4F5' : '#333333' }}
                                   />
                                 </div>
                                 <div
                                   className="h-3 rounded-[4px] border"
                                   style={{
-                                    background: isLight ? '#FFFFFF' : '#1E2025',
-                                    borderColor: isLight ? 'rgba(24,24,27,0.08)' : 'rgba(255,255,255,0.08)',
+                                    background: isLight ? '#FFFFFF' : '#2A2A2A',
+                                    borderColor: isLight ? 'rgba(0,0,0,0.08)' : 'rgba(255,255,255,0.1)',
                                   }}
                                 />
                               </div>
@@ -972,10 +967,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             <div className="flex items-center justify-between px-0.5">
                               <div>
                                 <div className="text-[12px] font-medium" style={{ color: 'var(--text-primary)' }}>
-                                  {isLight ? '浅色 · Porcelain' : '深色 · Obsidian'}
+                                  {isLight ? '浅色 · Codex' : '深色 · Codex'}
                                 </div>
                                 <div className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
-                                  {isLight ? '温润瓷白，适合日间长阅读' : '中性低眩光石墨黑'}
+                                  {isLight ? '干净白色画布与浅灰侧栏' : '深灰画布与中性对比度'}
                                 </div>
                               </div>
                               {active && (
@@ -992,6 +987,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       })}
                     </div>
 
+                    <details className="group border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+                      <summary
+                        className="px-3.5 py-3 flex items-center justify-between gap-3 cursor-pointer list-none text-[12.5px] font-medium"
+                        style={{ color: 'var(--text-secondary)' }}
+                      >
+                        <span>更多外观选项</span>
+                        <span className="inline-flex items-center gap-1.5 text-[11px] font-normal" style={{ color: 'var(--text-muted)' }}>
+                          字体与点缀色
+                          <ChevronRight size={13} className="transition-transform group-open:rotate-90" />
+                        </span>
+                      </summary>
+                      <div>
                     {/* Inline Accent Preset Row */}
                     <div
                       className="flex items-center justify-between gap-4 px-3.5 py-3 border-t"
@@ -1006,7 +1013,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <div className="flex items-center gap-1.5 shrink-0">
                         {(
                           [
-                            { id: 'indigo' as AccentPreset, label: '海湾靛蓝', swatch: '#2F5CE0' },
+                            { id: 'indigo' as AccentPreset, label: '石墨灰', swatch: '#454545' },
                             { id: 'teal' as AccentPreset, label: '沉静青瓷', swatch: '#0D7A71' },
                             { id: 'clay' as AccentPreset, label: '温润陶釉', swatch: '#C05633' },
                           ] as const
@@ -1089,12 +1096,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         className="text-[13px] truncate"
                         style={{ fontFamily: activeFontOpt.previewFamily, color: 'var(--text-primary)' }}
                       >
-                        清晰克制的中文排版体验 · Cove 0.5
+                        简洁中性的工作台体验 · MArc 0.7
                       </span>
                       <span className="text-[10.5px] font-mono shrink-0" style={{ color: 'var(--text-muted)' }}>
                         {activeFontOpt.meta}
                       </span>
                     </div>
+                      </div>
+                    </details>
                   </div>
                 </div>
 
@@ -1187,40 +1196,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <ToggleSwitch checked={notifyDesktop} onChange={handleToggleDesktopNotify} />
                     </div>
 
-                    {/* Chime Sound */}
-                    <div
-                      className="flex items-center justify-between gap-4 px-3.5 py-3 border-t"
-                      style={{ borderColor: 'var(--border-subtle)' }}
-                    >
-                      <div className="min-w-0">
-                        <div className="text-[13px] font-medium">提示音</div>
-                        <div className="text-[11.5px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
-                          有新的待确认事项时播放轻柔提示音
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            playGentleChime();
-                            flashNotice('已播放提示音');
-                          }}
-                          className="h-6 px-2 rounded-[6px] text-[11px] font-medium cursor-pointer hover:text-[var(--text-primary)]"
-                          style={{ background: 'var(--bg-hover)', color: 'var(--text-secondary)' }}
-                        >
-                          试听
-                        </button>
-                        <ToggleSwitch
-                          checked={notifySound}
-                          onChange={(v) => {
-                            setNotifySound(v);
-                            if (v) playGentleChime();
-                            persistPatch({ notifySound: v }, v ? '已开启提示音' : '已关闭提示音');
-                          }}
-                        />
-                      </div>
-                    </div>
-
                     {/* Worker Done Badge */}
                     <div
                       className="flex items-center justify-between gap-4 px-3.5 py-3 border-t"
@@ -1268,10 +1243,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     {(
                       [
                         {
-                          value: 'bypassPermissions' as PermissionMode,
-                          label: '全部放行含 Bash',
+                          value: 'default' as PermissionMode,
+                          label: '默认询问',
                           badge: '推荐',
-                          desc: '自动执行文件修改、构建与测试，免反复审批',
+                          desc: '遵循 CLI 的确认策略，敏感操作前先询问',
                         },
                         {
                           value: 'acceptEdits' as PermissionMode,
@@ -1279,14 +1254,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           desc: '自动放行代码编辑，执行 Shell 命令时拦截确认',
                         },
                         {
-                          value: 'default' as PermissionMode,
-                          label: '默认询问',
-                          desc: '完全遵循对应 CLI 自身的默认交互确认策略',
-                        },
-                        {
                           value: 'plan' as PermissionMode,
                           label: '只读规划',
                           desc: '仅阅读与分析代码，禁止写文件或执行命令',
+                        },
+                        {
+                          value: 'bypassPermissions' as PermissionMode,
+                          label: '全部放行含 Bash',
+                          desc: '允许代码编辑与命令执行，请仅在可信项目中主动选择',
                         },
                       ] as const
                     ).map((opt) => {
@@ -1405,7 +1380,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           [
                             { value: 'inherit', label: '跟随主控' },
                             { value: 'fixed', label: '独立指定' },
-                            { value: 'smart', label: '智能路由' },
                           ] as const
                         ).map((opt) => {
                           const active = workerModelStrategy === opt.value;
@@ -2466,7 +2440,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   >
                     <div className="px-3.5 py-3 flex items-center justify-between gap-4">
                       <div className="min-w-0">
-                        <div className="text-[13px] font-medium">停止 Cove 本地服务</div>
+                        <div className="text-[13px] font-medium">停止 MArc 本地服务</div>
                         <div className="text-[11.5px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
                           优雅关闭所有运行中的会话并退出托盘进程
                         </div>
@@ -2474,10 +2448,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <button
                         type="button"
                         onClick={async () => {
-                          if (!window.confirm('确定要优雅退出 Cove 本地服务并关闭所有运行中的会话吗？')) return;
+                          if (!window.confirm('确定要优雅退出 MArc 本地服务并关闭所有运行中的会话吗？')) return;
                           try {
                             await api.shutdownServer();
-                            flashNotice('正在安全退出 Cove 服务...');
+                            flashNotice('正在安全退出 MArc 服务...');
                           } catch {
                             flashNotice('服务已停止');
                           }

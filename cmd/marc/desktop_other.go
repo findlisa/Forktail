@@ -13,7 +13,7 @@ type trayController struct{}
 func (t *trayController) Close() {}
 
 func showFatalError(_ string, msg string) {
-	fmt.Fprintf(os.Stderr, "Cove startup error: %s\n", msg)
+	fmt.Fprintf(os.Stderr, "MArc startup error: %s\n", msg)
 }
 
 func openFolderInExplorer(_ string) {}
@@ -24,7 +24,7 @@ func openURLInDefaultBrowser(rawURL string) {
 }
 
 func launchDesktopApp(launchURL, _ string, _ func()) {
-	openBrowser(launchURL)
+	openBrowser(desktopBrowserFallbackURL(launchURL))
 }
 
 func startSystemTray(_ string, _, _, _ func()) *trayController {

@@ -37,8 +37,7 @@ import {
   type MentionCategory,
   type MentionToken,
 } from './mentionUtils';
-import { CoveLogo } from './CoveLogo';
-import { DEFAULT_CONTEXT_WINDOW, ModelPickerPopover } from './ModelPickerPopover';
+import { MAX_CONTEXT_WINDOW, ModelPickerPopover } from './ModelPickerPopover';
 import {
   detectSlashAtCursor,
   filterSlashCommands,
@@ -87,11 +86,10 @@ const PERMISSION_OPTIONS: {
   bg?: string;
 }[] = [
   {
-    value: 'bypassPermissions',
-    label: '全部放行含 Bash',
-    desc: '自动编辑文件与执行命令',
-    color: 'var(--status-warn)',
-    bg: 'var(--status-warn-bg)',
+    value: 'default',
+    label: '默认询问',
+    desc: '遵循 CLI 默认确认策略',
+    color: 'var(--text-secondary)',
   },
   {
     value: 'acceptEdits',
@@ -101,17 +99,18 @@ const PERMISSION_OPTIONS: {
     bg: 'var(--status-ok-bg)',
   },
   {
-    value: 'default',
-    label: '默认询问',
-    desc: '遵循 CLI 默认确认策略',
-    color: 'var(--text-secondary)',
-  },
-  {
     value: 'plan',
     label: '只读规划',
     desc: '仅阅读分析，不修改不执行',
     color: 'var(--accent)',
     bg: 'var(--accent-soft)',
+  },
+  {
+    value: 'bypassPermissions',
+    label: '全部放行含 Bash',
+    desc: '自动编辑文件与执行命令',
+    color: 'var(--status-warn)',
+    bg: 'var(--status-warn-bg)',
   },
 ];
 
@@ -159,6 +158,7 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
     }
     return 'direct';
   });
+  const leadDefaultsAppliedRef = useRef(mode === 'managed');
   const [showCustomName, setShowCustomName] = useState(false);
   const [customName, setCustomName] = useState('');
 
@@ -166,8 +166,8 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
   const [adapterId, setAdapterId] = useState(defaultAdapterId);
   const [model, setModel] = useState('');
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(defaultPermissionMode);
-  const [effort, setEffort] = useState<EffortLevel>('medium');
-  const [contextWindow, setContextWindow] = useState<number>(DEFAULT_CONTEXT_WINDOW);
+  const [effort, setEffort] = useState<EffortLevel>('high');
+  const [contextWindow, setContextWindow] = useState<number>(MAX_CONTEXT_WINDOW);
   const [fileRefs, setFileRefs] = useState<WorkspaceFileEntry[]>([]);
   const [stagedFiles, setStagedFiles] = useState<{ id: string; file: File; previewUrl?: string }[]>([]);
   const [submitting, setSubmitting] = useState(false);
@@ -221,6 +221,11 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
   }, [initialRepoId, repos, selectedRepoId]);
 
   useEffect(() => {
+    const repo = repos.find((r) => r.id === selectedRepoId);
+    setPermissionMode(repo?.permissionMode || defaultPermissionMode);
+  }, [selectedRepoId, repos, defaultPermissionMode]);
+
+  useEffect(() => {
     if (!adapterId && defaultAdapterId) setAdapterId(defaultAdapterId);
   }, [adapterId, defaultAdapterId]);
 
@@ -271,6 +276,11 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
   // Persist preferred mode
   const updateMode = (next: NewTaskMode) => {
     setMode(next);
+    if (next === 'managed' && !leadDefaultsAppliedRef.current) {
+      setEffort('high');
+      setContextWindow(MAX_CONTEXT_WINDOW);
+      leadDefaultsAppliedRef.current = true;
+    }
     try {
       window.localStorage.setItem('cove.newTaskMode.v2', next);
     } catch {
@@ -487,7 +497,20 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
     }
   };
 
-  const currentPerm = PERMISSION_OPTIONS.find((p) => p.value === permissionMode) || PERMISSION_OPTIONS[0];
+  const currentPerm = PERMISSION_OPTIONS.find((p) => p.value === permissionMode) ||
+    PERMISSION_OPTIONS.find((p) => p.value === 'default') || PERMISSION_OPTIONS[0];
+
+  const changePermissionMode = async (next: PermissionMode) => {
+    setPermissionMode(next);
+    setPermOpen(false);
+    if (!selectedRepo || selectedRepo.permissionMode === next) return;
+    try {
+      await api.patchRepo(selectedRepo.id, { permissionMode: next });
+    } catch (err: any) {
+      setPermissionMode(selectedRepo.permissionMode || defaultPermissionMode);
+      onNotify?.(`保存项目权限失败：${err?.message || '未知错误'}`);
+    }
+  };
 
   const modeHint = useMemo(() => {
     if (!selectedRepo) return '先添加一个本地项目目录（支持 Git 仓库或普通工程文件夹），即可开始任务';
@@ -517,18 +540,15 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
       className="flex-1 min-h-0 overflow-y-auto flex flex-col items-center justify-center px-5 py-10"
       style={{ background: 'var(--bg-canvas)' }}
     >
-      <div className="w-full max-w-[680px] flex flex-col">
+      <div className="w-full max-w-[820px] flex flex-col">
         {/* Quiet Editorial Heading (1:1 Mockup Fidelity) */}
-        <div className="w-full mb-6 select-none">
-          <div className="flex items-center gap-2.5 mb-2.5">
-            <CoveLogo size={28} variant="app" />
-            {selectedRepo && (
-              <span className="text-[12.5px] font-medium" style={{ color: 'var(--text-muted)' }}>
-                {selectedRepo.name} ·{' '}
-                <span className="font-mono">{isSelectedGit ? baseBranch || selectedRepo.defaultBranch || 'main' : '本地目录'}</span>
-              </span>
-            )}
-          </div>
+        <div className="w-full mb-5 select-none">
+          {selectedRepo && (
+            <div className="text-[12.5px] font-medium mb-2.5" style={{ color: 'var(--text-muted)' }}>
+              {selectedRepo.name} ·{' '}
+              <span className="font-mono">{isSelectedGit ? baseBranch || selectedRepo.defaultBranch || 'main' : '本地目录'}</span>
+            </div>
+          )}
           <h1
             className="text-[24px] font-semibold tracking-[-0.028em] leading-[1.3]"
             style={{ color: 'var(--text-primary)' }}
@@ -743,10 +763,7 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
               }
             >
               {/* Bespoke Top Context Strip: Custom Repo & Branch Popovers | 3-Way Segmented Mode */}
-              <div
-                className="px-3.5 py-2.5 border-b flex flex-wrap items-center justify-between gap-2"
-                style={{ borderColor: 'var(--border-subtle)' }}
-              >
+              <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 flex-wrap min-w-0">
                   {/* Custom Repo Dropdown Popover */}
                   <div ref={repoRef} className="relative">
@@ -759,11 +776,7 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
                         setModelOpen(false);
                       }}
                       className="h-7 px-2.5 rounded-[7px] inline-flex items-center gap-1.5 text-[12.5px] font-medium cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
-                      style={{
-                        background: 'var(--bg-surface)',
-                        color: 'var(--text-primary)',
-                        boxShadow: 'inset 0 0 0 1px var(--border)',
-                      }}
+                      style={{ color: 'var(--text-primary)' }}
                     >
                       {isSelectedGit ? (
                         <FolderGit2 size={13.5} className="shrink-0" style={{ color: 'var(--text-secondary)' }} />
@@ -847,11 +860,7 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
                         setModelOpen(false);
                       }}
                       className="h-7 px-2.5 rounded-[7px] inline-flex items-center gap-1.5 text-[12px] font-mono cursor-pointer transition-colors hover:bg-[var(--bg-hover)] max-w-[240px]"
-                      style={{
-                        background: 'var(--bg-surface)',
-                        color: 'var(--text-secondary)',
-                        boxShadow: 'inset 0 0 0 1px var(--border)',
-                      }}
+                      style={{ color: 'var(--text-secondary)' }}
                       title={baseBranch ? `基线分支：${baseBranch}` : '选择分支'}
                     >
                       <GitBranch size={11.5} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
@@ -910,11 +919,7 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
                   ) : (
                     <span
                       className="h-7 px-2.5 rounded-[7px] inline-flex items-center gap-1.5 text-[11.5px]"
-                      style={{
-                        background: 'var(--bg-surface)',
-                        color: 'var(--text-muted)',
-                        boxShadow: 'inset 0 0 0 1px var(--border)',
-                      }}
+                      style={{ color: 'var(--text-muted)' }}
                       title="普通工程目录（非 Git 仓库）"
                     >
                       <span>普通目录</span>
@@ -965,10 +970,7 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
                 </div>
 
                 {/* Tactile Segmented Execution Mode Switcher */}
-                <div
-                  className="inline-flex p-[2px] rounded-[8px] shrink-0"
-                  style={{ background: 'var(--bg-surface)', boxShadow: 'inset 0 0 0 1px var(--border)' }}
-                >
+                <div className="inline-flex items-center gap-0.5 shrink-0">
                   {(
                     [
                       {
@@ -1000,11 +1002,10 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
                         type="button"
                         disabled={opt.disabled}
                         onClick={() => updateMode(opt.id)}
-                        className="px-2.5 py-1 rounded-[6px] text-[11.5px] font-medium cursor-pointer transition-all whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
+                        className="px-2.5 py-1.5 rounded-md text-[11.5px] font-medium cursor-pointer transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
                         style={{
-                          background: active ? 'var(--bg-elevated)' : 'transparent',
+                          background: active ? 'var(--bg-hover)' : 'transparent',
                           color: active ? 'var(--text-primary)' : 'var(--text-muted)',
-                          boxShadow: active ? 'var(--shadow-row)' : 'none',
                         }}
                         title={opt.tip}
                       >
@@ -1212,10 +1213,10 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
                   }}
                   placeholder={
                     mode === 'direct'
-                      ? `${isSelectedGit ? '当前分支' : '当前目录'}直连（最快，推荐日常小改动与快速排查）· 输入需求、@ 引用文件或 Ctrl+V 粘贴截图...`
+                      ? '描述任务，输入 @ 引用文件或粘贴截图…'
                       : mode === 'worktree'
-                        ? '独立隔离 Worktree 分支（适合并行开发与重构）· 输入需求、@ 引用文件或 Ctrl+V 粘贴截图...'
-                        : `交由 ${leadDisplayName} 自动拆解并派发多子 Worker（适合复杂任务；单点小改动建议切「${isSelectedGit ? '当前分支' : '当前目录'}」更快）...`
+                        ? '描述要在独立 Worktree 中执行的任务…'
+                        : `描述任务，${leadDisplayName} 会拆解并派发给 Worker…`
                   }
                   className="w-full bg-transparent outline-none resize-none text-[14px] leading-[1.65]"
                   style={{ color: 'var(--text-primary)', minHeight: '84px', maxHeight: '220px' }}
@@ -1290,16 +1291,16 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
                           boxShadow: 'var(--shadow-popover)',
                         }}
                       >
+                        <div className="px-2.5 pt-1 pb-1.5 text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                          {selectedRepo ? `保存为「${selectedRepo.name}」的新任务默认权限` : '新任务默认权限'}
+                        </div>
                         {PERMISSION_OPTIONS.map((opt) => {
                           const active = opt.value === permissionMode;
                           return (
                             <button
                               key={opt.value}
                               type="button"
-                              onClick={() => {
-                                setPermissionMode(opt.value);
-                                setPermOpen(false);
-                              }}
+                              onClick={() => void changePermissionMode(opt.value)}
                               className="w-full px-2.5 py-2 rounded-lg text-left cursor-pointer hover:bg-[var(--bg-hover)] transition-colors"
                               style={{ background: active ? 'var(--accent-soft)' : undefined }}
                             >
@@ -1363,7 +1364,7 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
             </div>
 
             {/* Quiet Starter Chips */}
-            <div className="mt-4 flex flex-wrap items-center gap-2">
+            <div className="mt-3 flex flex-wrap items-center gap-1">
               {STARTER_CHIPS.map((chip) => {
                 const ChipIcon = chip.Icon;
                 return (
@@ -1374,7 +1375,7 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
                       setPrompt(chip.text);
                       textareaRef.current?.focus();
                     }}
-                    className="cove-chip-starter h-8 px-3 rounded-[9px] inline-flex items-center gap-1.5 text-[12px] font-medium cursor-pointer"
+                    className="cove-chip-starter h-7 px-2.5 rounded-md inline-flex items-center gap-1.5 text-[12px] font-medium cursor-pointer"
                     style={{ color: 'var(--text-secondary)' }}
                   >
                     <ChipIcon size={12.5} style={{ color: 'var(--text-muted)' }} />

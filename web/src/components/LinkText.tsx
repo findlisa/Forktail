@@ -1,5 +1,5 @@
 import React from 'react';
-import { useAppBrowser } from './AppBrowser';
+import { openInExternalBrowser } from '../browserUrl';
 
 const BARE_URL_RE = /https?:\/\/[^\s<>"'`]+/g;
 const TRAILING_PUNCT = new Set(Array.from('.,;:!?，。；：！？、'));
@@ -71,8 +71,8 @@ interface SmartLinkProps {
 }
 
 /**
- * Anchor that opens http(s) links in the in-app browser. Modifier-key clicks keep the
- * normal new-tab behavior so users can still escape to the system browser.
+ * Anchor that opens web links in the system browser while preserving normal behavior
+ * for non-web links and modifier-key clicks.
  */
 export const SmartLink: React.FC<SmartLinkProps> = ({
   href,
@@ -80,7 +80,6 @@ export const SmartLink: React.FC<SmartLinkProps> = ({
   className = 'underline decoration-1 underline-offset-2 hover:opacity-80 break-all',
   title,
 }) => {
-  const browser = useAppBrowser();
   return (
     <a
       href={href}
@@ -91,8 +90,9 @@ export const SmartLink: React.FC<SmartLinkProps> = ({
       style={{ color: 'var(--accent)' }}
       onClick={(event) => {
         if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        if (!/^https?:\/\//i.test(href)) return;
         event.preventDefault();
-        browser.open(href);
+        openInExternalBrowser(href);
       }}
     >
       {children}
@@ -100,7 +100,7 @@ export const SmartLink: React.FC<SmartLinkProps> = ({
   );
 };
 
-/** Renders plain text while turning bare http(s) URLs into in-app browser links. */
+/** Renders plain text while turning bare http(s) URLs into system-browser links. */
 export const LinkifiedText: React.FC<{ text: string }> = ({ text }) => {
   const segments = splitBareUrls(text);
   return (

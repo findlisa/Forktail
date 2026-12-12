@@ -15,8 +15,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"cove/internal/adapter"
-	"cove/internal/pty"
+	"marc/internal/adapter"
+	"marc/internal/pty"
 )
 
 const (
@@ -642,7 +642,7 @@ func (w *acpWorker) initialize(ctx context.Context) error {
 		"clientCapabilities": map[string]any{},
 		"clientInfo": map[string]any{
 			"name":    "cove",
-			"version": "0.5.0",
+			"version": "0.7.0",
 		},
 	})
 	if err != nil {

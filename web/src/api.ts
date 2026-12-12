@@ -13,6 +13,7 @@ import type {
   FSListResult,
   HealthInfo,
   LiveTurnSnapshot,
+  MergeReadiness,
   ModelCatalog,
   ModelInfo,
   NotificationItem,
@@ -195,7 +196,10 @@ export const api = {
       })
     ).repo,
   deleteRepo: (id: string) => request<{ deleted: boolean }>(`/api/repos/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  patchRepo: async (id: string, patch: { leadAdapterId?: string; leadModel?: string }) =>
+  patchRepo: async (
+    id: string,
+    patch: { leadAdapterId?: string; leadModel?: string; permissionMode?: PermissionMode },
+  ) =>
     (
       await request<{ repo: Repo }>(`/api/repos/${encodeURIComponent(id)}`, {
         method: 'PATCH',
@@ -271,6 +275,18 @@ export const api = {
         `/api/worktrees/${encodeURIComponent(worktreeId)}/diff${scope === 'branch' ? '?scope=branch' : ''}`,
       )
     ).files ?? [],
+  restoreWorktreeFile: (worktreeId: string, file: string) =>
+    request<{ restored: boolean; file: string }>(`/api/worktrees/${encodeURIComponent(worktreeId)}/restore`, {
+      method: 'POST',
+      body: JSON.stringify({ file }),
+    }),
+  getMergeStatus: (worktreeId: string) =>
+    request<MergeReadiness>(`/api/worktrees/${encodeURIComponent(worktreeId)}/merge-status`),
+  mergeWorktree: (worktreeId: string) =>
+    request<{ merged: boolean; merge: MergeReadiness }>(
+      `/api/worktrees/${encodeURIComponent(worktreeId)}/merge`,
+      { method: 'POST', body: '{}' },
+    ),
   getFileDiff: (worktreeId: string, file: string, scope: 'working' | 'branch' = 'working') => {
     const qs = new URLSearchParams({ file });
     if (scope === 'branch') qs.set('scope', 'branch');

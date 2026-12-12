@@ -36,7 +36,7 @@ type Config struct {
 	LeadStrictOrchestration     bool                     `json:"leadStrictOrchestration"`
 	LeadAutoReport              bool                     `json:"leadAutoReport"`
 	ResponseLanguage            string                   `json:"responseLanguage"`            // zh-CN | auto | en
-	WorkerModelStrategy         string                   `json:"workerModelStrategy"`         // inherit | fixed | smart
+	WorkerModelStrategy         string                   `json:"workerModelStrategy"`         // inherit | fixed
 	WorkerDefaultAdapterID      string                   `json:"workerDefaultAdapterId"`      // used when workerModelStrategy == "fixed" (empty = inherit Lead)
 	WorkerDefaultModel          string                   `json:"workerDefaultModel"`          // used when workerModelStrategy == "fixed" (empty = CLI/Lead default)
 	WorkerDefaultEffort         string                   `json:"workerDefaultEffort"`         // "" (inherit Lead) | low | medium | high
@@ -207,7 +207,7 @@ func DefaultConfig() Config {
 		GitPath:                 "",
 		WorkspacesDir:           "./workspaces",
 		DefaultViewMode:         "chat",
-		DefaultPermissionMode:   "bypassPermissions",
+		DefaultPermissionMode:   "default",
 		LeadStrictOrchestration: true,
 		LeadAutoReport:          true,
 		ResponseLanguage:        "zh-CN",
@@ -231,9 +231,17 @@ func DefaultConfig() Config {
 	}
 }
 
-// HomePointerPath returns the portable pointer file next to the executable (cove-home.json).
+// HomePointerPath returns the portable pointer file next to the executable (marc-home.json).
 // It allows remembering a custom data directory without touching Windows Registry or AppData.
 func HomePointerPath() string {
+	exe, err := os.Executable()
+	if err != nil || strings.TrimSpace(exe) == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(exe), "marc-home.json")
+}
+
+func legacyHomePointerPath() string {
 	exe, err := os.Executable()
 	if err != nil || strings.TrimSpace(exe) == "" {
 		return ""
@@ -241,30 +249,31 @@ func HomePointerPath() string {
 	return filepath.Join(filepath.Dir(exe), "cove-home.json")
 }
 
-// ReadHomePointer reads the portable data directory path saved in cove-home.json next to cove.exe.
+// ReadHomePointer reads the new pointer first and falls back to the old filename for upgrades.
 func ReadHomePointer() string {
-	p := HomePointerPath()
-	if p == "" {
-		return ""
+	for _, p := range []string{HomePointerPath(), legacyHomePointerPath()} {
+		if p == "" {
+			continue
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		var doc struct {
+			DataDir string `json:"dataDir"`
+		}
+		if err := json.Unmarshal(raw, &doc); err == nil && strings.TrimSpace(doc.DataDir) != "" {
+			return strings.TrimSpace(doc.DataDir)
+		}
 	}
-	raw, err := os.ReadFile(p)
-	if err != nil {
-		return ""
-	}
-	var doc struct {
-		DataDir string `json:"dataDir"`
-	}
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return ""
-	}
-	return strings.TrimSpace(doc.DataDir)
+	return ""
 }
 
-// WriteHomePointer persists the user's chosen portable data directory into cove-home.json next to cove.exe.
+// WriteHomePointer persists the user's chosen portable data directory into marc-home.json.
 func WriteHomePointer(targetDir string) error {
 	p := HomePointerPath()
 	if p == "" {
-		return errors.New("cannot resolve executable directory for cove-home.json")
+		return errors.New("cannot resolve executable directory for marc-home.json")
 	}
 	abs, err := filepath.Abs(strings.TrimSpace(targetDir))
 	if err != nil {
@@ -282,11 +291,11 @@ func WriteHomePointer(targetDir string) error {
 	return os.Rename(tmp, p)
 }
 
-// DefaultPortableDataDir returns the default storage directory for Cove (D:\cove on Windows when D:\ exists).
+// DefaultPortableDataDir returns the default storage directory for MArc (D:\MArc on Windows when D:\ exists).
 func DefaultPortableDataDir() string {
 	if runtime.GOOS == "windows" {
 		if info, err := os.Stat(`D:\`); err == nil && info.IsDir() {
-			return `D:\cove`
+			return `D:\MArc`
 		}
 	}
 	if exe, err := os.Executable(); err == nil && exe != "" {
@@ -300,9 +309,12 @@ func DefaultPortableDataDir() string {
 }
 
 // ResolveDataDir determines the portable data directory without touching Registry or AppData.
-// Priority: --data-dir flag > COVE_DATA_DIR env > cove-home.json next to exe > D:\cove (or ./data fallback).
+// Priority: --data-dir flag > MARC_DATA_DIR > legacy COVE_DATA_DIR > home pointer > D:\MArc (or ./data fallback).
 func ResolveDataDir(flagDataDir string) (string, error) {
 	if d := strings.TrimSpace(flagDataDir); d != "" {
+		return filepath.Abs(d)
+	}
+	if d := strings.TrimSpace(os.Getenv("MARC_DATA_DIR")); d != "" {
 		return filepath.Abs(d)
 	}
 	if d := strings.TrimSpace(os.Getenv("COVE_DATA_DIR")); d != "" {
@@ -410,7 +422,7 @@ func normalizeConfig(in Config) Config {
 		in.DefaultEditor = def.DefaultEditor
 	}
 	switch strings.ToLower(strings.TrimSpace(in.WorkerModelStrategy)) {
-	case "inherit", "fixed", "smart":
+	case "inherit", "fixed":
 		in.WorkerModelStrategy = strings.ToLower(strings.TrimSpace(in.WorkerModelStrategy))
 	default:
 		in.WorkerModelStrategy = def.WorkerModelStrategy

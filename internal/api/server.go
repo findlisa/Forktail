@@ -17,13 +17,13 @@ import (
 	"github.com/coder/websocket"
 	"github.com/google/uuid"
 
-	"cove/internal/adapter"
-	"cove/internal/chat"
-	"cove/internal/config"
-	"cove/internal/git"
-	"cove/internal/pty"
-	"cove/internal/skills"
-	"cove/internal/store"
+	"marc/internal/adapter"
+	"marc/internal/chat"
+	"marc/internal/config"
+	"marc/internal/git"
+	"marc/internal/pty"
+	"marc/internal/skills"
+	"marc/internal/store"
 )
 
 // Server wires together REST endpoints, WebSockets, and embedded UI assets.
@@ -84,17 +84,19 @@ func NewServer(opts Options) *Server {
 			s.chatRun.SetDataDir(s.cfgMgr.DataDir())
 		}
 		if s.gitMgr != nil {
-			s.chatRun.SetDiffStatsProvider(func(ctx context.Context, wtPath string) (int, int, int) {
+			s.chatRun.SetDiffStatsProvider(func(ctx context.Context, wtPath string) (int, int, int, []string) {
 				changes, err := s.gitMgr.ListChanges(ctx, wtPath)
 				if err != nil {
-					return 0, 0, 0
+					return 0, 0, 0, nil
 				}
 				add, del := 0, 0
+				paths := make([]string, 0, len(changes))
 				for _, ch := range changes {
 					add += ch.Additions
 					del += ch.Deletions
+					paths = append(paths, ch.Path)
 				}
-				return len(changes), add, del
+				return len(changes), add, del, paths
 			})
 		}
 	}
@@ -152,6 +154,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/worktrees", s.requireAuth(s.handleCreateWorktree))
 	s.mux.HandleFunc("DELETE /api/worktrees/{id}", s.requireAuth(s.handleDeleteWorktree))
 	s.mux.HandleFunc("GET /api/worktrees/{id}/diff", s.requireAuth(s.handleWorktreeDiff))
+	s.mux.HandleFunc("POST /api/worktrees/{id}/restore", s.requireAuth(s.handleRestoreWorktreeFile))
+	s.mux.HandleFunc("GET /api/worktrees/{id}/merge-status", s.requireAuth(s.handleWorktreeMergeStatus))
+	s.mux.HandleFunc("POST /api/worktrees/{id}/merge", s.requireAuth(s.handleMergeWorktree))
 	s.mux.HandleFunc("GET /api/worktrees/{id}/files", s.requireAuth(s.handleWorktreeFiles))
 	s.mux.HandleFunc("GET /api/worktrees/{id}/file", s.requireAuth(s.handleWorktreeFile))
 
@@ -192,9 +197,6 @@ func (s *Server) registerRoutes() {
 	// WebSockets
 	s.mux.HandleFunc("GET /ws/sessions/{id}", s.handleSessionWS)
 	s.mux.HandleFunc("GET /ws/events", s.handleEventsWS)
-
-	// Built-in browser proxy (in-app panel for links found in conversations)
-	s.mux.HandleFunc("GET /api/browser/proxy", s.requireAuth(s.handleBrowserProxy))
 
 	// Embedded offline frontend
 	if s.uiHandler != nil {
@@ -283,13 +285,14 @@ func (s *Server) handleCreateRepo(w http.ResponseWriter, r *http.Request) {
 	}
 	color, _ := s.store.NextRepoColor(r.Context())
 	repo := store.Repo{
-		ID:            "repo_" + uuid.NewString()[:10],
-		Name:          name,
-		RootPath:      info.RootPath,
-		DefaultBranch: info.DefaultBranch,
-		IsGit:         info.IsGit,
-		Color:         color,
-		CreatedAt:     time.Now().UnixMilli(),
+		ID:             "repo_" + uuid.NewString()[:10],
+		Name:           name,
+		RootPath:       info.RootPath,
+		DefaultBranch:  info.DefaultBranch,
+		IsGit:          info.IsGit,
+		Color:          color,
+		PermissionMode: s.cfgMgr.Get().DefaultPermissionMode,
+		CreatedAt:      time.Now().UnixMilli(),
 	}
 	if err := s.store.CreateRepo(r.Context(), repo); err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
@@ -399,7 +402,7 @@ func (s *Server) handleCreateWorktree(w http.ResponseWriter, r *http.Request) {
 
 	branch := strings.TrimSpace(body.Branch)
 	if branch == "" {
-		branch = "cove/" + slug
+		branch = "marc/" + slug
 	}
 	baseBranch := strings.TrimSpace(body.BaseBranch)
 	if baseBranch == "" {
@@ -550,6 +553,121 @@ func (s *Server) handleWorktreeDiff(w http.ResponseWriter, r *http.Request) {
 		"baseBranch": baseBranch,
 		"files":      files,
 	})
+}
+
+func (s *Server) handleRestoreWorktreeFile(w http.ResponseWriter, r *http.Request) {
+	wt, err := s.store.GetWorktree(r.Context(), r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "worktree not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !git.HasGitDir(wt.Path) {
+		writeError(w, http.StatusBadRequest, "this workspace is not a Git worktree")
+		return
+	}
+	var body struct {
+		File string `json:"file"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.gitMgr.RestoreFile(r.Context(), wt.Path, body.File); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"restored": true, "file": filepath.ToSlash(strings.TrimSpace(body.File))})
+}
+
+func (s *Server) assessWorktreeMerge(ctx context.Context, wt store.Worktree) git.MergeReadiness {
+	if wt.IsLead {
+		return git.MergeReadiness{Reason: "主项目目录不是可合并的子 Worktree"}
+	}
+	repo, err := s.store.GetRepo(ctx, wt.RepoID)
+	if err != nil {
+		return git.MergeReadiness{Reason: "找不到所属项目"}
+	}
+	if !git.HasGitDir(repo.RootPath) || !git.HasGitDir(wt.Path) {
+		return git.MergeReadiness{Reason: "项目目录或 Worktree 不是有效的 Git 工作区"}
+	}
+	leadWt, leadErr := s.store.FindLeadWorktree(ctx, repo.ID)
+	if leadErr != nil && !errors.Is(leadErr, sql.ErrNoRows) {
+		return git.MergeReadiness{Reason: "无法确认项目主工作区中的 Agent 状态"}
+	}
+	if leadErr == nil && filepath.Clean(leadWt.Path) == filepath.Clean(repo.RootPath) {
+		sessions, err := s.store.ListSessions(ctx, leadWt.ID)
+		if err != nil {
+			return git.MergeReadiness{Reason: "无法确认项目主工作区中的 Agent 状态"}
+		}
+		for _, sess := range sessions {
+			if sess.Status == "starting" || sess.Status == "running" || sess.Status == "waiting" {
+				return git.MergeReadiness{Reason: "项目主工作区仍有运行中或等待确认的 Agent"}
+			}
+		}
+	}
+	readiness := s.gitMgr.AssessMerge(ctx, repo.RootPath, wt.Path)
+	if !readiness.CanMerge {
+		return readiness
+	}
+	sessions, err := s.store.ListSessions(ctx, wt.ID)
+	if err != nil {
+		readiness.CanMerge = false
+		readiness.Reason = "无法确认该 Worktree 中的 Agent 是否仍在运行"
+		return readiness
+	}
+	for _, sess := range sessions {
+		if sess.Status == "starting" || sess.Status == "running" || sess.Status == "waiting" {
+			readiness.CanMerge = false
+			readiness.Reason = "该 Worktree 仍有运行中或等待确认的 Agent"
+			return readiness
+		}
+	}
+	return readiness
+}
+
+func (s *Server) handleWorktreeMergeStatus(w http.ResponseWriter, r *http.Request) {
+	wt, err := s.store.GetWorktree(r.Context(), r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "worktree not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, s.assessWorktreeMerge(r.Context(), wt))
+}
+
+func (s *Server) handleMergeWorktree(w http.ResponseWriter, r *http.Request) {
+	wt, err := s.store.GetWorktree(r.Context(), r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "worktree not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	readiness := s.assessWorktreeMerge(r.Context(), wt)
+	if !readiness.CanMerge {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": readiness.Reason, "merge": readiness})
+		return
+	}
+	repo, err := s.store.GetRepo(r.Context(), wt.RepoID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "repo not found")
+		return
+	}
+	merged, err := s.gitMgr.MergeFastForward(r.Context(), repo.RootPath, wt.Path)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "merge": merged})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"merged": true, "merge": merged})
 }
 
 func (s *Server) handleGetAdapters(w http.ResponseWriter, r *http.Request) {
@@ -755,10 +873,16 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 
 	permMode := strings.TrimSpace(body.PermissionMode)
 	if !store.IsValidPermissionMode(permMode) {
-		if store.IsValidPermissionMode(cfg.DefaultPermissionMode) {
+		projectMode := ""
+		if repo, repoErr := s.store.GetRepo(r.Context(), wt.RepoID); repoErr == nil {
+			projectMode = repo.PermissionMode
+		}
+		if store.IsValidPermissionMode(projectMode) {
+			permMode = projectMode
+		} else if store.IsValidPermissionMode(cfg.DefaultPermissionMode) {
 			permMode = cfg.DefaultPermissionMode
 		} else {
-			permMode = "bypassPermissions"
+			permMode = "default"
 		}
 	}
 	effort := strings.TrimSpace(body.Effort)

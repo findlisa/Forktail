@@ -13,7 +13,7 @@ import (
 
 	"github.com/google/uuid"
 
-	"cove/internal/chat"
+	"marc/internal/chat"
 )
 
 const maxAttachmentBytes = 10 * 1024 * 1024 // 10 MB

@@ -73,7 +73,7 @@ export interface CoveConfig {
   notifyWorkerDone?: boolean;
   responseLanguage?: 'zh-CN' | 'auto' | 'en';
   defaultEditor?: EditorId;
-  workerModelStrategy?: 'inherit' | 'fixed' | 'smart';
+  workerModelStrategy?: 'inherit' | 'fixed';
   workerDefaultAdapterId?: string;
   workerDefaultModel?: string;
   workerDefaultEffort?: '' | EffortLevel;
@@ -114,6 +114,7 @@ export interface Repo {
   color: string;
   leadAdapterId?: string;
   leadModel?: string;
+  permissionMode?: PermissionMode;
   createdAt: number;
 }
 
@@ -173,7 +174,7 @@ export interface MessageAction {
   label: string;
   description?: string;
   style: 'primary' | 'secondary' | 'ghost' | string;
-  kind: 'set_permission_and_reply' | 'reply' | 'switch_terminal' | 'open_worker' | string;
+	kind: 'set_permission_and_reply' | 'reply' | 'open_worker' | string;
   permissionMode?: PermissionMode;
   replyText?: string;
   workerSessionId?: string;
@@ -229,7 +230,16 @@ export interface WorkerSummary {
   changedFiles: number;
   additions: number;
   deletions: number;
+  changedPaths: string[];
+  gitStatusAvailable: boolean;
   latestSummary: string;
+}
+
+export interface MergeReadiness {
+  canMerge: boolean;
+  sourceBranch: string;
+  targetBranch: string;
+  reason?: string;
 }
 
 export interface ChatMessage {
@@ -306,6 +316,9 @@ export interface NotificationItem {
   sessionRole?: string;
   messageId?: string;
   summary: string;
+  changedPaths?: string[];
+  changedFiles?: number;
+  gitStatusAvailable?: boolean;
   actions?: MessageAction[];
   read: boolean;
   createdAt: number;

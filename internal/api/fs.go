@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"cove/internal/store"
+	"marc/internal/store"
 )
 
 // DirEntry describes a subdirectory or drive returned by GET /api/fs/list.

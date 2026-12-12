@@ -380,35 +380,6 @@ function extractWorkerSpawnLabel(cmd?: string, fallback?: string): string {
   return fallback || '子 Worker';
 }
 
-function buildProcessSummary(steps: Step[]): string {
-  let thoughts = 0;
-  let reads = 0;
-  let searches = 0;
-  let edits = 0;
-  let commands = 0;
-  let workers = 0;
-  let others = 0;
-  for (const st of steps) {
-    const k = classifyStepKind(st, formatStepInput(st));
-    if (k === 'thought') thoughts++;
-    else if (k === 'read') reads++;
-    else if (k === 'search') searches++;
-    else if (k === 'edit') edits++;
-    else if (k === 'command') commands++;
-    else if (k === 'worker') workers++;
-    else others++;
-  }
-  const parts: string[] = [];
-  if (thoughts > 0) parts.push(thoughts > 1 ? `思考 ${thoughts} 次` : '思考');
-  if (reads > 0) parts.push(`读取 ${reads} 个文件`);
-  if (searches > 0) parts.push(`搜索 ${searches} 次`);
-  if (edits > 0) parts.push(`修改 ${edits} 个文件`);
-  if (commands > 0) parts.push(`运行 ${commands} 条命令`);
-  if (workers > 0) parts.push(`派发 ${workers} 个 Worker`);
-  if (others > 0) parts.push(`${others} 项工具调用`);
-  return parts.length > 0 ? parts.join(' · ') : `共 ${steps.length} 个步骤`;
-}
-
 function isRelativeWorkspacePath(p: string): boolean {
   const clean = normalizeCandidatePath(p);
   if (!clean || clean.includes('://') || clean.includes('..')) {
@@ -665,6 +636,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const scrollContentRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const turnRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const pinnedToBottomRef = useRef(true);
@@ -754,7 +726,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     const el = scrollRef.current;
     if (!el) return;
     isAutoScrollingRef.current = true;
-    el.scrollTop = el.scrollHeight;
+    el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
     lastScrollTopRef.current = el.scrollTop;
     if (autoScrollRafRef.current !== null) {
       window.cancelAnimationFrame(autoScrollRafRef.current);
@@ -861,7 +833,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       return;
     }
 
-    // Any upward scroll immediately breaks auto-follow so streaming never fights the user.
+    // Scrolling up detaches from live output; scrolling back to the bottom resumes follow.
     if (curTop < prevTop - 1) {
       unpinImmediately();
     } else if (!userDraggingScrollbarRef.current && curTop > prevTop && distFromBottom <= 16) {
@@ -870,8 +842,6 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         pinnedToBottomRef.current = true;
         onScrolledUpChange?.(false);
       }
-    } else if (distFromBottom > 24 && pinnedToBottomRef.current) {
-      unpinImmediately();
     }
     syncActiveTurn();
   }, [onScrolledUpChange, syncActiveTurn, unpinImmediately]);
@@ -911,6 +881,27 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     onScrolledUpChange,
     syncActiveTurn,
   ]);
+
+  // Keep the latest response visible when its rendered height changes after React commits,
+  // such as streamed markdown, tool rows, or an image finishing its load.
+  useEffect(() => {
+    const content = scrollContentRef.current;
+    if (!content || typeof ResizeObserver === 'undefined') return;
+    let frame = 0;
+    const observer = new ResizeObserver(() => {
+      if (!pinnedToBottomRef.current || userDraggingScrollbarRef.current) return;
+      if (frame) window.cancelAnimationFrame(frame);
+      frame = window.requestAnimationFrame(() => {
+        frame = 0;
+        if (pinnedToBottomRef.current && !userDraggingScrollbarRef.current) jumpToBottom();
+      });
+    });
+    observer.observe(content);
+    return () => {
+      observer.disconnect();
+      if (frame) window.cancelAnimationFrame(frame);
+    };
+  }, [jumpToBottom, messages.length === 0]);
 
   useEffect(() => {
     if (!scrollToBottomSignal) return;
@@ -1060,7 +1051,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         className="flex-1 min-h-0 overflow-y-auto px-5 md:px-10 py-6"
       >
         {messages.length === 0 ? (
-          <div className="h-full flex flex-col items-center justify-center text-center max-w-md mx-auto py-10">
+          <div ref={scrollContentRef} className="h-full flex flex-col items-center justify-center text-center max-w-md mx-auto py-10">
             <div className="mb-3.5">
               <div
                 className="w-11 h-11 rounded-xl flex items-center justify-center"
@@ -1100,7 +1091,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             </div>
           </div>
         ) : (
-          <div className="max-w-[740px] mx-auto space-y-8 pb-6">
+          <div ref={scrollContentRef} className="max-w-[900px] mx-auto space-y-7 pb-6">
             {messages.map((msg, idx) => {
               const isUser = msg.role === 'user';
               const isSystem = msg.role === 'system';
@@ -1122,20 +1113,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                   return (
                     <div key={msg.id} className="flex justify-center">
                       <div
-                        className="w-full max-w-[740px] rounded-xl border px-4 py-3 space-y-2 text-[12.5px]"
-                        style={{
-                          background: 'var(--bg-surface)',
-                          borderColor: 'var(--border-strong)',
-                          color: 'var(--text-secondary)',
-                        }}
+                        className="w-full max-w-[900px] mx-auto px-1 py-1 space-y-2 text-[12.5px]" style={{ color: 'var(--text-secondary)' }}
                       >
                         <div className="flex items-center justify-between gap-2">
                           <span
-                            className="inline-flex items-center gap-1.5 font-semibold"
-                            style={{ color: 'var(--accent)' }}
-                          >
-                            <Check size={13} />
-                            <span>上下文已压缩 · 已开启干净轮次</span>
+                            className="inline-flex items-center gap-1.5 font-medium" style={{ color: 'var(--text-muted)' }}><Check size={13} /><span>上下文已自动压缩</span>
                           </span>
                           {msg.createdAt > 0 && (
                             <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
@@ -1143,9 +1125,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                             </span>
                           )}
                         </div>
-                        <div className="text-[12.5px] leading-relaxed">
-                          <MarkdownView content={msg.content} />
-                        </div>
+                        <div className="pl-5 text-[12px] leading-[1.65]"><MarkdownView content={msg.content} /></div>
                       </div>
                     </div>
                   );
@@ -1153,15 +1133,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                 const openWorkerAction = actions.find((a) => a.kind === 'open_worker');
                 const isFailed = msg.content.includes('执行失败');
                 return (
-                  <div key={msg.id} className="flex justify-center">
-                    <div
-                      className="inline-flex flex-wrap items-center gap-2 px-3 py-1 rounded-full text-[12px]"
-                      style={{
-                        background: 'var(--bg-surface)',
-                        boxShadow: 'inset 0 0 0 1px var(--border)',
-                        color: 'var(--text-secondary)',
-                      }}
-                    >
+                  <div
+                    key={msg.id}
+                    className="max-w-[900px] mx-auto w-full flex flex-wrap items-center gap-x-2 gap-y-1 px-1 py-1 text-[12px]"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
                       <span
                         className="inline-flex items-center gap-1 font-medium shrink-0"
                         style={{ color: isFailed ? 'var(--status-err)' : 'var(--status-ok)' }}
@@ -1183,7 +1159,6 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                           <ArrowUpRight size={11.5} />
                         </button>
                       )}
-                    </div>
                   </div>
                 );
               }
@@ -1203,10 +1178,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                     className="group flex flex-col items-end scroll-mt-4"
                   >
                     <div
-                      className="max-w-[82%] rounded-2xl rounded-tr-[6px] px-4 py-3"
+                      className="max-w-[86%] rounded-2xl px-4 py-3"
                       style={{
                         background: 'var(--user-bubble)',
-                        boxShadow: 'inset 0 0 0 1px var(--user-bubble-border)',
                         color: 'var(--text-primary)',
                       }}
                     >
@@ -1389,9 +1363,15 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
               const totalHunks = turnChanges.reduce((acc, f) => acc + (f.hunks || 0), 0);
               const diffBarOpen = !!expandedDiffTurn[msg.id];
               const visibleSteps = deduplicateVisibleSteps(steps);
-              // Style 1 ZCode behavior: auto-unfold while running; auto-fold on completion unless user toggled
-              const stepsOpen =
-                expandedSteps[msg.id] !== undefined ? expandedSteps[msg.id] : isLastStreaming;
+              // Show a short activity trace by default and keep the complete tool details expandable.
+              const stepsOpen = expandedSteps[msg.id] ?? false;
+              const processSteps: { step: Step; index: number }[] = stepsOpen
+                ? visibleSteps.map((step, index) => ({ step, index }))
+                : visibleSteps
+                    .map((step, index) => ({ step, index }))
+                    .filter(({ step }) => classifyStepKind(step, formatStepInput(step)) !== 'thought')
+                    .slice(-4);
+              const hasHiddenSteps = !stepsOpen && processSteps.length < visibleSteps.length;
               const activeRunningStep = (() => {
                 for (let i = visibleSteps.length - 1; i >= 0; i--) {
                   if (visibleSteps[i].status === 'running') return visibleSteps[i];
@@ -1406,28 +1386,14 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                 Math.floor(activeRunningStep?.elapsedSeconds || 0),
               );
               const activeToolName = liveProgress?.toolName || activeRunningStep?.name || '';
-              const hasHeartbeat = Boolean(liveProgress?.heartbeat || activeRunningStep?.heartbeat);
-              const processSummaryText = buildProcessSummary(visibleSteps);
-              const runningMetaParts: string[] = [];
-              if (hasHeartbeat) runningMetaParts.push('心跳正常');
-              runningMetaParts.push(`已运行 ${formatElapsedSeconds(effectiveElapsedSec)}`);
-              if (visibleSteps.length > 0) runningMetaParts.push(`${visibleSteps.length} 步`);
+              const activeStatusText =
+                activeToolName && !/^(thinking|reasoning)$/i.test(activeToolName)
+                  ? `正在执行 ${activeToolName}`
+                  : '正在思考...';
               const diffByPathLower = new Map(diffFiles.map((f) => [f.path.toLowerCase(), f]));
 
               return (
-                <article
-                  key={msg.id}
-                  className={
-                    isWorkerReport
-                      ? 'w-full space-y-3 rounded-xl border px-4 py-3'
-                      : 'w-full space-y-3'
-                  }
-                  style={
-                    isWorkerReport
-                      ? { background: 'var(--bg-surface)', borderColor: 'var(--border-strong)' }
-                      : undefined
-                  }
-                >
+                <article key={msg.id} className="w-full space-y-3">
                   {/* Compact subtle header only for Sub-Worker Report cards (zero avatar clutter for normal turns) */}
                   {isWorkerReport && (
                     <div className="flex items-center gap-2 text-[12px]">
@@ -1442,95 +1408,26 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                   )}
 
                   <div className="space-y-3">
-                    {/* ZCode Style 1: Borderless Vertical Execution Process Timeline */}
+                    {/* Codex-style conversation activity rows */}
                     {(isLastStreaming || visibleSteps.length > 0) && (
                       <div className="w-full">
-                        {visibleSteps.length > 0 ? (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedSteps((prev) => ({
-                                ...prev,
-                                [msg.id]: !(prev[msg.id] !== undefined ? prev[msg.id] : isLastStreaming),
-                              }))
-                            }
-                            aria-expanded={stepsOpen}
-                            data-testid="steps-summary-bar"
-                            className="w-full py-1 px-2 -mx-2 rounded-lg cursor-pointer select-none flex items-center gap-2 text-left hover:bg-[var(--bg-hover)] transition-colors"
-                          >
-                            {isLastStreaming ? (
-                              <>
-                                <span
-                                  className="w-2 h-2 rounded-full animate-pulse-dot shrink-0"
-                                  style={{ background: 'var(--accent)' }}
-                                />
-                                <span className="text-[12.5px] font-medium shrink-0" style={{ color: 'var(--text-primary)' }}>
-                                  {activeToolName ? `正在执行 ${activeToolName}` : '正在执行任务'}
-                                </span>
-                                <span className="text-[12px] font-mono truncate" style={{ color: 'var(--text-muted)' }}>
-                                  {runningMetaParts.join(' · ')}
-                                </span>
-                              </>
-                            ) : (
-                              <>
-                                <span
-                                  className="w-4 h-4 rounded-full inline-flex items-center justify-center shrink-0"
-                                  style={{ background: 'var(--status-ok-bg)', color: 'var(--status-ok)' }}
-                                >
-                                  <Check size={10.5} strokeWidth={2.8} />
-                                </span>
-                                <span className="text-[12.5px] font-medium shrink-0" style={{ color: 'var(--text-secondary)' }}>
-                                  执行过程
-                                </span>
-                                <span className="text-[12px] truncate" style={{ color: 'var(--text-muted)' }}>
-                                  {processSummaryText}
-                                </span>
-                              </>
-                            )}
-                            <span
-                              className="ml-auto inline-flex items-center gap-1 text-[11.5px] shrink-0"
-                              style={{ color: 'var(--text-muted)' }}
-                            >
-                              <span>{stepsOpen ? '收起' : '展开'}</span>
-                              {stepsOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                            </span>
-                          </button>
-                        ) : (
-                          <div className="py-1 flex items-center gap-2">
-                            <span
-                              className="w-2 h-2 rounded-full animate-pulse-dot shrink-0"
-                              style={{ background: 'var(--accent)' }}
-                            />
-                            <span className="text-[12.5px] font-medium cove-shimmer" style={{ color: 'var(--text-secondary)' }}>
-                              {activeToolName ? `正在执行 ${activeToolName}` : '正在思考与规划...'}
-                            </span>
-                            <span className="text-[12px] font-mono" style={{ color: 'var(--text-muted)' }}>
-                              {runningMetaParts.join(' · ')}
-                            </span>
-                          </div>
-                        )}
-
-                        {visibleSteps.length > 0 && stepsOpen && (
+                        {processSteps.length > 0 && (
                           <div
-                            className="mt-1.5 ml-[7px] pl-4 border-l space-y-2"
-                            style={{ borderColor: 'var(--border-strong)' }}
+                            className={stepsOpen ? 'mt-1.5 ml-1 pl-3 border-l space-y-2' : 'mt-1 space-y-1.5'}
+                            style={stepsOpen ? { borderColor: 'var(--border)' } : undefined}
                           >
-                            {visibleSteps.map((st, sIdx) => {
+                            {processSteps.map(({ step: st, index: sIdx }) => {
                               const formatted = formatStepInput(st);
                               const semKind = classifyStepKind(st, formatted);
                               const decodedOutput = st.output ? decodeHtmlUnicodeEscapes(st.output).trim() : '';
                               const subKey = `${msg.id}:${st.id || sIdx}`;
                               const isRunningStep = st.status === 'running';
                               const isErrorStep = st.status === 'error';
-                              const isLatestStep = sIdx === visibleSteps.length - 1;
 
                               // 1. Thinking / Reasoning node
                               if (semKind === 'thought') {
                                 const thoughtText = decodedOutput || formatted?.raw || '';
-                                const thoughtOpen =
-                                  expandedSubSteps[subKey] !== undefined
-                                    ? expandedSubSteps[subKey]
-                                    : isLastStreaming && isLatestStep;
+                                const thoughtOpen = expandedSubSteps[subKey] ?? false;
                                 return (
                                   <div key={subKey} className="space-y-1">
                                     <button
@@ -1586,7 +1483,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                                       <Eye size={13} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
                                     )}
                                     <span className="shrink-0" style={{ color: 'var(--text-muted)' }}>
-                                      读取
+                                      读取了文件
                                     </span>
                                     {canOpen ? (
                                       <button
@@ -1629,8 +1526,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                                       搜索
                                     </span>
                                     <span
-                                      className="font-mono text-[11.5px] px-1.5 py-0 rounded truncate max-w-[320px]"
-                                      style={{ background: 'var(--bg-surface)', color: 'var(--text-primary)' }}
+                                      className="font-mono text-[11.5px] truncate max-w-[320px]"
+                                      style={{ color: 'var(--text-secondary)' }}
                                     >
                                       {formatted?.pattern || formatted?.raw || st.name}
                                     </span>
@@ -1663,7 +1560,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                                       <PenLine size={13} className="shrink-0" style={{ color: 'var(--accent)' }} />
                                     )}
                                     <span className="shrink-0" style={{ color: 'var(--text-muted)' }}>
-                                      编辑
+                                      编辑了文件
                                     </span>
                                     {canOpen ? (
                                       <button
@@ -1694,23 +1591,19 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                                 );
                               }
 
-                              // 5. Sub-Worker Delegation node (Cove multi-agent signature)
+                              // 5. Sub-Worker Delegation node (MArc multi-agent signature)
                               if (semKind === 'worker') {
                                 const workerLabel = extractWorkerSpawnLabel(formatted?.command, formatted?.subtitle || st.name);
                                 const workerOutOpen = !!expandedSubSteps[subKey];
                                 return (
-                                  <div
-                                    key={subKey}
-                                    className="rounded-[10px] overflow-hidden"
-                                    style={{ background: 'var(--bg-surface)', boxShadow: 'inset 0 0 0 1px var(--border)' }}
-                                  >
+                                  <div key={subKey} className="space-y-1">
                                     <button
                                       type="button"
                                       onClick={() =>
                                         decodedOutput &&
                                         setExpandedSubSteps((prev) => ({ ...prev, [subKey]: !workerOutOpen }))
                                       }
-                                      className={`w-full px-3 py-2 flex items-center gap-2.5 text-left text-[12px] ${
+                                      className={`w-full px-1 py-0.5 rounded-md flex items-center gap-2.5 text-left text-[12px] ${
                                         decodedOutput ? 'cursor-pointer hover:bg-[var(--bg-hover)]' : 'cursor-default'
                                       }`}
                                     >
@@ -1747,8 +1640,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                                     </button>
                                     {decodedOutput && workerOutOpen && (
                                       <pre
-                                        className="m-0 px-3 py-2 border-t font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words max-h-36 overflow-y-auto"
-                                        style={{ borderColor: 'var(--border)', color: 'var(--text-secondary)' }}
+                                        className="m-0 ml-6 px-3 py-2 rounded-lg border font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words max-h-36 overflow-y-auto"
+                                        style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)', color: 'var(--text-secondary)' }}
                                       >
                                         {decodedOutput}
                                       </pre>
@@ -1757,38 +1650,34 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                                 );
                               }
 
-                              // 6. Terminal / Command node (compact single-line bar with click-to-expand stdout)
+                              // 6. Terminal / Command node (Codex-style event row; command details stay collapsed)
                               if (semKind === 'command') {
                                 const cmdText = (formatted?.command || formatted?.raw || st.name || '').trim();
-                                const cmdSingleLine = cmdText.replace(/\s+/g, ' ');
+                                const cmdLabel = formatted?.subtitle?.trim() || '运行了命令';
                                 const cmdOpen =
                                   expandedSubSteps[subKey] !== undefined
                                     ? expandedSubSteps[subKey]
                                     : isErrorStep && !!decodedOutput;
-                                const canExpand = !!decodedOutput || cmdText.includes('\n');
+                                const canExpand = !!cmdText || !!decodedOutput;
                                 return (
-                                  <div
-                                    key={subKey}
-                                    className="rounded-[10px] overflow-hidden"
-                                    style={{ background: 'var(--code-bg)', boxShadow: 'inset 0 0 0 1px var(--border)' }}
-                                  >
+                                  <div key={subKey} className="space-y-1">
                                     <button
                                       type="button"
                                       onClick={() =>
                                         canExpand &&
                                         setExpandedSubSteps((prev) => ({ ...prev, [subKey]: !cmdOpen }))
                                       }
-                                      className={`w-full px-3 py-1.5 flex items-center gap-2 text-left transition-colors ${
+                                      className={`w-full px-1 py-0.5 rounded-md flex items-center gap-2 text-left transition-colors ${
                                         canExpand ? 'cursor-pointer hover:bg-[var(--bg-hover)]' : 'cursor-default'
                                       }`}
                                       title={formatted?.subtitle || cmdText}
                                     >
                                       <TermIcon size={12.5} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
                                       <span
-                                        className="font-mono text-[11.5px] truncate flex-1"
-                                        style={{ color: 'var(--text-primary)' }}
+                                        className="text-[12.5px] truncate flex-1"
+                                        style={{ color: 'var(--text-secondary)' }}
                                       >
-                                        {cmdSingleLine}
+                                        {cmdLabel}
                                       </span>
                                       {typeof st.elapsedSeconds === 'number' && st.elapsedSeconds > 0 && (
                                         <span className="font-mono text-[11px] shrink-0" style={{ color: 'var(--text-muted)' }}>
@@ -1802,10 +1691,18 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                                       ) : (
                                         <Check size={12.5} className="shrink-0" style={{ color: 'var(--status-ok)' }} />
                                       )}
+                                      {canExpand && (cmdOpen ? (
+                                        <ChevronDown size={12} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
+                                      ) : (
+                                        <ChevronRight size={12} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
+                                      ))}
                                     </button>
                                     {cmdOpen && (
-                                      <div className="border-t px-3 py-2 space-y-1.5" style={{ borderColor: 'var(--border)' }}>
-                                        {cmdText.includes('\n') && (
+                                      <div
+                                        className="ml-6 px-3 py-2 rounded-lg border space-y-1.5"
+                                        style={{ background: 'var(--code-bg)', borderColor: 'var(--border)' }}
+                                      >
+                                        {cmdText && (
                                           <pre
                                             className="m-0 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words max-h-36 overflow-y-auto"
                                             style={{ color: 'var(--text-primary)' }}
@@ -1876,14 +1773,36 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                               );
                             })}
 
-                            {/* Live pulse tail row when streaming with no active running step at tail */}
-                            {isLastStreaming && !activeRunningStep && (
-                              <div className="flex items-center gap-2 text-[12px] py-0.5">
-                                <Loader2 size={12.5} className="animate-spin shrink-0" style={{ color: 'var(--accent)' }} />
-                                <span className="cove-shimmer" style={{ color: 'var(--text-muted)' }}>
-                                  正在整理与生成回复...
+                          </div>
+                        )}
+                        {(isLastStreaming || stepsOpen || hasHiddenSteps) && (
+                          <div className={`flex items-center gap-2 px-1 text-[12px] ${processSteps.length > 0 ? 'mt-1.5' : 'py-1'}`}>
+                            {isLastStreaming && (
+                              <>
+                                <span
+                                  className="w-2 h-2 rounded-full animate-pulse-dot shrink-0"
+                                  style={{ background: 'var(--accent)' }}
+                                />
+                                <span className="font-medium" style={{ color: 'var(--text-secondary)' }}>
+                                  {activeStatusText}
                                 </span>
-                              </div>
+                                <span className="font-mono" style={{ color: 'var(--text-muted)' }}>
+                                  已运行 {formatElapsedSeconds(effectiveElapsedSec)}
+                                </span>
+                              </>
+                            )}
+                            {(stepsOpen || hasHiddenSteps) && (
+                              <button
+                                type="button"
+                                onClick={() => setExpandedSteps((prev) => ({ ...prev, [msg.id]: !stepsOpen }))}
+                                aria-expanded={stepsOpen}
+                                data-testid="steps-summary-bar"
+                                className="ml-auto inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 cursor-pointer hover:bg-[var(--bg-hover)] transition-colors"
+                                style={{ color: 'var(--text-muted)' }}
+                              >
+                                <span>{stepsOpen ? '收起' : `查看全部 ${visibleSteps.length} 步`}</span>
+                                {stepsOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                              </button>
                             )}
                           </div>
                         )}
@@ -1919,10 +1838,6 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                           </div>
                         );
                       })()}
-                    </div>
-                  ) : isLastStreaming ? (
-                    <div className="text-[13px] italic px-0.5" style={{ color: 'var(--text-muted)' }}>
-                      正在等待输出...
                     </div>
                   ) : null}
 
@@ -2144,8 +2059,6 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                                   <ArrowUpRight size={13.5} className="shrink-0" />
                                 ) : act.kind === 'set_permission_and_reply' ? (
                                   <ShieldCheck size={13.5} className="shrink-0" />
-                                ) : act.kind === 'switch_terminal' ? (
-                                  <TermIcon size={13.5} className="shrink-0" />
                                 ) : (
                                   <CornerDownRight size={12.5} className="shrink-0 opacity-65" />
                                 )}

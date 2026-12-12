@@ -144,6 +144,7 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
               : 'var(--text-secondary)',
         }}
         title={badgeCount > 0 ? `${badgeCount} 条 AI 待确认通知` : 'AI 通知中心'}
+        aria-label={badgeCount > 0 ? `${badgeCount} 条 AI 待确认通知` : 'AI 通知中心'}
       >
         <Bell size={15} />
         {badgeCount > 0 && (
@@ -305,6 +306,13 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
                         >
                           {item.summary}
                         </div>
+                        {item.sessionRole === 'worker' && (
+                          <div className="mt-1 text-[10.5px] truncate" style={{ color: 'var(--text-muted)' }} title={item.changedPaths?.join('\n')}>
+                            {item.changedPaths?.length
+                              ? `Git 确认未提交：${item.changedPaths.slice(0, 3).join('、')}${item.changedPaths.length > 3 ? ` 等 ${item.changedPaths.length} 个文件` : ''}`
+                              : item.gitStatusAvailable ? 'Git 状态：没有未提交改动' : 'Git 状态：未取得，无法核实改动'}
+                          </div>
+                        )}
 
                         {/* Inline Quick-Action Reply Buttons */}
                         {quickActions.length > 0 ? (

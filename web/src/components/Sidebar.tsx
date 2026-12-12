@@ -21,6 +21,7 @@ import { EditorLogo, OpenInEditorButton } from './OpenInEditorButton';
 
 interface SidebarProps {
   width: number;
+  desktopHeader?: boolean;
   repos: Repo[];
   worktrees: Worktree[];
   sessions: Session[];
@@ -67,6 +68,7 @@ function statusDotColor(status: 'running' | 'waiting' | 'idle'): string {
 
 export const Sidebar: React.FC<SidebarProps> = ({
   width,
+  desktopHeader = false,
   repos,
   worktrees,
   sessions,
@@ -183,46 +185,31 @@ export const Sidebar: React.FC<SidebarProps> = ({
       }}
       className="shrink-0 h-full flex flex-col select-none"
     >
-      {/* Full-Height Workspace Header (Clean typographic header — avoids duplicating native titlebar app icon) */}
-      <div className="h-12 px-3.5 flex items-center justify-between gap-2 shrink-0">
-        <div className="flex items-center gap-2 min-w-0">
-          <span
-            className="font-semibold text-[13.5px] tracking-[-0.015em] truncate"
-            style={{ color: 'var(--text-primary)' }}
+      {!desktopHeader && (
+        <div className="h-[52px] px-2 flex items-center justify-start shrink-0">
+          <button
+            type="button"
+            onClick={onCollapseSidebar}
+            className="cove-btn-ghost w-7 h-7 rounded-md inline-flex items-center justify-center cursor-pointer shrink-0"
+            style={{ color: 'var(--text-muted)' }}
+            title="折叠侧边栏 (Ctrl+B)"
+            aria-label="折叠侧边栏"
           >
-            工作台
-          </span>
-          <span
-            className="text-[10.5px] font-medium px-1.5 py-[1px] rounded-md font-mono shrink-0"
-            style={{ background: 'var(--bg-hover)', color: 'var(--text-muted)' }}
-          >
-            0.5
-          </span>
+            <PanelLeftClose size={15} strokeWidth={1.8} />
+          </button>
         </div>
-
-        <button
-          type="button"
-          onClick={onCollapseSidebar}
-          className="cove-btn-ghost w-7 h-7 rounded-md inline-flex items-center justify-center cursor-pointer shrink-0"
-          style={{ color: 'var(--text-muted)' }}
-          title="折叠侧边栏 (Ctrl+B)"
-        >
-          <PanelLeftClose size={15} strokeWidth={1.8} />
-        </button>
-      </div>
+      )}
 
       {/* Primary Action: Tactile Elevated New Task Card */}
-      <div className="px-2.5 pb-2.5 shrink-0">
+      <div className={`px-2.5 ${desktopHeader ? 'pt-2' : ''} pb-2.5 shrink-0`}>
         <button
           type="button"
           onClick={() => onOpenNewTask()}
-          className="w-full h-9 px-2.5 rounded-[9px] flex items-center justify-between gap-2 text-[13px] font-medium cursor-pointer transition-all"
+          className="w-full h-9 px-2.5 rounded-[9px] flex items-center justify-between gap-2 text-[14px] font-medium cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
           style={{
-            background: 'var(--bg-elevated)',
+            background: isNewTaskActive ? 'var(--bg-active-row)' : 'transparent',
             color: 'var(--text-primary)',
-            boxShadow: isNewTaskActive
-              ? '0 0 0 1.5px var(--accent), var(--shadow-row)'
-              : 'var(--shadow-card)',
+            boxShadow: 'none',
           }}
           title="打开新建任务首屏 (Ctrl+N)"
         >
@@ -236,6 +223,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       {/* Scrollable Multi-Repo Tree */}
       <div className="flex-1 min-h-0 overflow-y-auto px-2 pb-3 space-y-4">
+        {repos.length > 0 && (
+          <div className="px-2 pt-1 text-[12px] font-medium" style={{ color: 'var(--text-muted)' }}>
+            项目
+          </div>
+        )}
         {repos.length === 0 ? (
           <div className="px-3 py-10 text-center">
             <div
@@ -313,7 +305,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       )}
                     </span>
                     <span
-                      className="text-[12.5px] font-semibold tracking-[-0.01em] truncate"
+                      className="text-[13.5px] font-semibold tracking-[-0.01em] truncate"
                       style={{ color: 'var(--text-primary)' }}
                     >
                       {repo.name}
@@ -421,7 +413,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         style={{ color: 'var(--status-err)' }}
                       >
                         <Trash2 size={12.5} />
-                        <span>从 Cove 移除</span>
+                        <span>从 MArc 移除</span>
                       </button>
                     </div>
                   )}
@@ -469,7 +461,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         </svg>
                       </span>
                       <span
-                        className="text-[13px] font-medium truncate flex-1"
+                        className="text-[14px] font-medium truncate flex-1"
                         style={{ color: isLeadActive ? 'var(--text-primary)' : 'var(--text-secondary)' }}
                       >
                         {leadDisplayName}
@@ -551,7 +543,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                 }}
                               />
                               <span
-                                className={`text-[12.5px] truncate flex-1 ${isActive ? 'font-medium' : 'font-normal'}`}
+                                className={`text-[13px] truncate flex-1 ${isActive ? 'font-medium' : 'font-normal'}`}
                                 style={{
                                   color: isActive ? 'var(--text-primary)' : 'var(--text-secondary)',
                                 }}
@@ -763,14 +755,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </div>
 
       {/* Clean Single Sidebar Footer */}
-      <div
-        className="h-11 px-2.5 border-t flex items-center justify-between gap-1.5 shrink-0"
-        style={{ borderColor: 'var(--border)' }}
-      >
+      <div className="h-12 px-2.5 flex items-center justify-between gap-1.5 shrink-0">
         <button
           type="button"
           onClick={onOpenAddRepo}
-          className="cove-btn-ghost flex-1 h-7 px-2 rounded-md inline-flex items-center gap-1.5 text-[12px] font-medium cursor-pointer"
+          className="cove-btn-ghost flex-1 h-8 px-2 rounded-md inline-flex items-center gap-1.5 text-[12.5px] font-medium cursor-pointer"
           style={{ color: 'var(--text-secondary)' }}
           title="选择本地 Git 项目目录"
         >
@@ -781,7 +770,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <button
           type="button"
           onClick={onOpenSettings}
-          className="cove-btn-ghost h-7 px-2 rounded-md inline-flex items-center gap-1.5 text-[12px] font-medium cursor-pointer shrink-0"
+          className="cove-btn-ghost h-8 px-2 rounded-md inline-flex items-center gap-1.5 text-[12.5px] font-medium cursor-pointer shrink-0"
           style={{ color: 'var(--text-secondary)' }}
           title="打开设置（外观 / 字体 / CLI / 编排）"
         >

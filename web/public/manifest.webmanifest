@@ -1,9 +1,10 @@
 {
-  "name": "Cove",
-  "short_name": "Cove",
+  "name": "MArc",
+  "short_name": "MArc",
+  "description": "基于 Git 分支与 Worktree 的多 Agent 协作、审查和交付工作台",
   "display": "standalone",
-  "background_color": "#0b0c10",
-  "theme_color": "#111319",
+  "background_color": "#FFFFFF",
+  "theme_color": "#FFFFFF",
   "icons": [
     { "src": "/icon-48.png", "sizes": "48x48", "type": "image/png" },
     { "src": "/icon-64.png", "sizes": "64x64", "type": "image/png" },

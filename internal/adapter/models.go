@@ -19,7 +19,7 @@ import (
 	"sync"
 	"time"
 
-	"cove/internal/config"
+	"marc/internal/config"
 )
 
 // ModelInfo describes one model reported by a CLI's real configuration or provider API.

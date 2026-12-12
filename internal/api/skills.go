@@ -7,7 +7,7 @@ import (
 	"slices"
 	"strings"
 
-	"cove/internal/skills"
+	"marc/internal/skills"
 )
 
 func (s *Server) handleListSkills(w http.ResponseWriter, r *http.Request) {

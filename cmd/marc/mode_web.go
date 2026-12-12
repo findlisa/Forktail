@@ -1,4 +1,4 @@
-//go:build cove_web
+//go:build marc_web
 
 package main
 

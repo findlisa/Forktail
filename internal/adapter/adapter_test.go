@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"cove/internal/config"
+	"marc/internal/config"
 )
 
 func TestDetectAllAndEnvIsolation(t *testing.T) {

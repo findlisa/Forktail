@@ -13,12 +13,12 @@ import (
 	"testing"
 	"time"
 
-	"cove/internal/api"
-	"cove/internal/chat"
-	"cove/internal/config"
-	"cove/internal/git"
-	"cove/internal/pty"
-	"cove/internal/store"
+	"marc/internal/api"
+	"marc/internal/chat"
+	"marc/internal/config"
+	"marc/internal/git"
+	"marc/internal/pty"
+	"marc/internal/store"
 )
 
 func TestWorkerCLISubcommands(t *testing.T) {
@@ -100,7 +100,7 @@ func TestWorkerCLISubcommands(t *testing.T) {
 	}
 	getenv := func(k string) string { return envMap[k] }
 
-	// 1. cove worker start
+	// 1. marc worker start
 	var stdout, stderr bytes.Buffer
 	code := runWorkerCLI([]string{
 		"start",
@@ -128,7 +128,7 @@ func TestWorkerCLISubcommands(t *testing.T) {
 		time.Sleep(150 * time.Millisecond)
 	}
 
-	// 2. cove worker list
+	// 2. marc worker list
 	stdout.Reset()
 	stderr.Reset()
 	code = runWorkerCLI([]string{"list"}, getenv, &stdout, &stderr)
@@ -136,7 +136,7 @@ func TestWorkerCLISubcommands(t *testing.T) {
 		t.Fatalf("worker list unexpected (code=%d): stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 
-	// 3. cove worker read <sessionId> --tail 1
+	// 3. marc worker read <sessionId> --tail 1
 	stdout.Reset()
 	stderr.Reset()
 	code = runWorkerCLI([]string{"read", workerID, "--tail", "1"}, getenv, &stdout, &stderr)
@@ -144,7 +144,7 @@ func TestWorkerCLISubcommands(t *testing.T) {
 		t.Fatalf("worker read --tail 1 unexpected (code=%d): stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 
-	// 4. cove worker send <sessionId> --prompt "..."
+	// 4. marc worker send <sessionId> --prompt "..."
 	stdout.Reset()
 	stderr.Reset()
 	code = runWorkerCLI([]string{"send", workerID, "--prompt", "Write-Output 'CLI_SEND_OK'"}, getenv, &stdout, &stderr)

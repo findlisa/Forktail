@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Check, ChevronDown, Copy, Folder, Settings2 } from 'lucide-react';
+import { Check, ChevronDown, Code2, Copy, Folder, Settings2 } from 'lucide-react';
 import type { EditorId, ExternalEditor } from '../types';
 
 export function editorActionLabel(id: EditorId): string {
@@ -91,6 +91,7 @@ interface OpenInEditorButtonProps {
   /** Sidebar variant: one hover icon, no dropdown. */
   compact?: boolean;
   compactTitle?: string;
+  compactClassName?: string;
 }
 
 export const OpenInEditorButton: React.FC<OpenInEditorButtonProps> = ({
@@ -101,6 +102,7 @@ export const OpenInEditorButton: React.FC<OpenInEditorButtonProps> = ({
   onManage = () => {},
   compact = false,
   compactTitle,
+  compactClassName = '',
 }) => {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -133,12 +135,12 @@ export const OpenInEditorButton: React.FC<OpenInEditorButtonProps> = ({
           e.stopPropagation();
           onOpen(defaultEditorId);
         }}
-        className="w-5 h-5 rounded inline-flex items-center justify-center cursor-pointer hover:bg-[var(--bg-hover)] transition-colors"
+        className={`w-5 h-5 rounded inline-flex items-center justify-center cursor-pointer hover:bg-[var(--bg-hover)] transition-colors ${compactClassName}`}
         style={{ color: 'var(--text-muted)' }}
         title={compactTitle || editorActionLabel(defaultEditorId)}
         aria-label={compactTitle || editorActionLabel(defaultEditorId)}
       >
-        <EditorLogo id={defaultEditorId} size={13} />
+        <Code2 size={14} strokeWidth={1.8} />
       </button>
     );
   }

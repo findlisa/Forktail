@@ -14,8 +14,6 @@ import (
 	"path/filepath"
 )
 
-type vec2 struct{ x, y float64 }
-
 func clamp01(v float64) float64 {
 	if v < 0 {
 		return 0
@@ -26,24 +24,10 @@ func clamp01(v float64) float64 {
 	return v
 }
 
-func lerp(a, b, t float64) float64 {
-	return a + (b-a)*t
-}
-
 type rgba struct{ r, g, b, a float64 }
 
 func hexColor(r, g, b, a float64) rgba {
 	return rgba{r / 255.0, g / 255.0, b / 255.0, a}
-}
-
-func lerpColor(c1, c2 rgba, t float64) rgba {
-	t = clamp01(t)
-	return rgba{
-		lerp(c1.r, c2.r, t),
-		lerp(c1.g, c2.g, t),
-		lerp(c1.b, c2.b, t),
-		lerp(c1.a, c2.a, t),
-	}
 }
 
 func over(dst, src rgba) rgba {
@@ -59,15 +43,6 @@ func over(dst, src rgba) rgba {
 	}
 }
 
-func linGradT(x, y, x1, y1, x2, y2 float64) float64 {
-	dx, dy := x2-x1, y2-y1
-	denom := dx*dx + dy*dy
-	if denom == 0 {
-		return 0
-	}
-	return clamp01(((x-x1)*dx + (y-y1)*dy) / denom)
-}
-
 func roundedRectSDF(x, y, cx, cy, halfW, halfH, rx float64) float64 {
 	qx := math.Abs(x-cx) - (halfW - rx)
 	qy := math.Abs(y-cy) - (halfH - rx)
@@ -76,149 +51,56 @@ func roundedRectSDF(x, y, cx, cy, halfW, halfH, rx float64) float64 {
 	return outside + inside - rx
 }
 
-func pointInPolygon(x, y float64, pts []vec2) bool {
-	inside := false
-	j := len(pts) - 1
-	for i := 0; i < len(pts); i++ {
-		xi, yi := pts[i].x, pts[i].y
-		xj, yj := pts[j].x, pts[j].y
-		if ((yi > y) != (yj > y)) && (x < (xj-xi)*(y-yi)/(yj-yi+1e-12)+xi) {
-			inside = !inside
-		}
-		j = i
+func distanceToSegment(x, y, x1, y1, x2, y2 float64) float64 {
+	dx, dy := x2-x1, y2-y1
+	lengthSquared := dx*dx + dy*dy
+	if lengthSquared == 0 {
+		return math.Hypot(x-x1, y-y1)
 	}
-	return inside
+	t := clamp01(((x-x1)*dx + (y-y1)*dy) / lengthSquared)
+	return math.Hypot(x-(x1+t*dx), y-(y1+t*dy))
 }
 
-// Star beacon polygon from Proposal A SVG (viewBox 0..108)
-var starPoly = []vec2{
-	{62.5, 44.5},
-	{65.1, 51.4},
-	{72.0, 54.0},
-	{65.1, 56.6},
-	{62.5, 63.5},
-	{59.9, 56.6},
-	{53.0, 54.0},
-	{59.9, 51.4},
-}
-
-func sampleProposalA(u, v float64, size int) rgba {
-	// Optical-size pixel snapping: avoid half-pixel outer edge blur at small tray/taskbar sizes.
-	var margin float64
-	switch {
-	case size <= 32:
-		margin = 0.0
-	case size <= 64:
-		margin = 108.0 / float64(size) // exact 1 physical pixel inset
-	default:
-		margin = 2.5
-	}
-	half := 54.0 - margin
-	rx := half * 2.0 * 0.23
-
-	// 1. Sculpted Obsidian Squircle Container
-	sdf := roundedRectSDF(u, v, 54, 54, half, half, rx)
-	if sdf > 0 {
-		return rgba{}
-	}
-
-	// Deep high-contrast obsidian gradient so the white mark pops sharply on both light and dark taskbars.
-	bgT := clamp01((v - margin) / (2 * half))
+// sampleWorktreeMark renders a coordinator node connected to two isolated worker trees.
+func sampleWorktreeMark(u, v float64, size int) rgba {
+	// Draw only the mark on a transparent canvas. Avoid a light badge-like edge that reads as
+	// an unwanted tile on the light Windows taskbar and title bar.
 	var c rgba
-	cTop := hexColor(0x1E, 0x22, 0x2C, 1)
-	cMid := hexColor(0x11, 0x13, 0x19, 1)
-	cBot := hexColor(0x08, 0x09, 0x0D, 1)
-	if bgT <= 0.52 {
-		c = lerpColor(cTop, cMid, bgT/0.52)
-	} else {
-		c = lerpColor(cMid, cBot, (bgT-0.52)/0.48)
-	}
-
-	// Subtle top-center indigo ambient sheen (restrained at small sizes for crisp contrast)
-	glowStrength := 0.20
+	lineWidth := 5.5
+	nodeRadius := 7.0
+	centerRadius := 8.0
 	if size <= 32 {
-		glowStrength = 0.14
+		lineWidth = 7.5
+		nodeRadius = 8.2
+		centerRadius = 9.3
 	}
-	glowDist := math.Hypot(u-54.0, v-(margin+half*0.26)) / (half * 1.42)
-	if glowDist < 1 {
-		ga := glowStrength * (1 - glowDist) * (1 - glowDist)
-		c = over(c, hexColor(110, 149, 255, ga))
+	mark := hexColor(0x32, 0x36, 0x39, 1)
+	segments := [][4]float64{
+		{54, 33, 54, 45},
+		{54, 50, 32, 72},
+		{54, 50, 76, 72},
+		{32, 72, 32, 80},
+		{76, 72, 76, 80},
 	}
-
-	// Crisp 1-physical-pixel specular rim stroke (omitted at <=24px so outer edge stays razor-sharp)
-	if size >= 32 {
-		pxUnit := 108.0 / float64(size)
-		rimHalf := half - pxUnit*0.5
-		rimRx := math.Max(1, rx-pxUnit*0.5)
-		rimSdf := roundedRectSDF(u, v, 54, 54, rimHalf, rimHalf, rimRx)
-		if math.Abs(rimSdf) <= pxUnit*0.55 {
-			rt := clamp01((v - margin) / (2 * half))
-			rimA := 0.05
-			if rt <= 0.45 {
-				rimA = lerp(0.24, 0.05, rt/0.45)
-			}
-			c = over(c, rgba{1, 1, 1, rimA})
+	for _, segment := range segments {
+		distance := distanceToSegment(u, v, segment[0], segment[1], segment[2], segment[3])
+		if distance <= lineWidth/2 {
+			c = over(c, mark)
 		}
 	}
 
-	// 2. Outer Sculpted Crescent C — optically tuned stroke weight & contrast by target pixel size
-	rIn, rOut := 17.5, 30.5
-	arc1 := hexColor(0xFF, 0xFF, 0xFF, 1)
-	arc2 := hexColor(0xE8, 0xED, 0xF7, 1)
-	arc3 := hexColor(0xB6, 0xC1, 0xD6, 1)
-	switch {
-	case size <= 24:
-		rIn, rOut = 16.5, 34.5
-		arc2 = hexColor(0xF5, 0xF7, 0xFC, 1)
-		arc3 = hexColor(0xDE, 0xE5, 0xF4, 1)
-	case size <= 48:
-		rIn, rOut = 17.0, 32.5
-		arc2 = hexColor(0xF1, 0xF4, 0xFA, 1)
-		arc3 = hexColor(0xD2, 0xDB, 0xEC, 1)
-	case size <= 64:
-		rIn, rOut = 17.2, 31.5
-		arc2 = hexColor(0xEE, 0xF2, 0xFA, 1)
-		arc3 = hexColor(0xC8, 0xD2, 0xE6, 1)
+	// Lead node: a rounded square; worker nodes: two matching leaf nodes. The canvas stays transparent.
+	if roundedRectSDF(u, v, 54, 26, nodeRadius, nodeRadius, nodeRadius*0.34) <= 0 {
+		c = over(c, mark)
+	}
+	if math.Hypot(u-32, v-80) <= nodeRadius || math.Hypot(u-76, v-80) <= nodeRadius {
+		c = over(c, mark)
 	}
 
-	dx, dy := u-54.0, v-54.0
-	r := math.Hypot(dx, dy)
-	ang := math.Atan2(dy, dx)
-	const openAngle = math.Pi / 4.0 // 45 deg exact
-	if r >= rIn && r <= rOut && math.Abs(ang) >= openAngle {
-		at := linGradT(u, v, 22, 18, 88, 96)
-		var ac rgba
-		if at <= 0.55 {
-			ac = lerpColor(arc1, arc2, at/0.55)
-		} else {
-			ac = lerpColor(arc2, arc3, (at-0.55)/0.45)
-		}
-		c = over(c, ac)
-	}
-
-	// 3. Precision Inner Harbor Echo Arc — only at large sizes (>=96px) so small icons stay crystal clear
-	if size >= 96 {
-		if math.Abs(r-12.5) <= 0.8 && dx <= 0 && dy <= 0 {
-			c = over(c, rgba{1, 1, 1, 0.22})
-		} else if math.Hypot(u-41.5, v-54.0) <= 0.8 || math.Hypot(u-54.0, v-41.5) <= 0.8 {
-			c = over(c, rgba{1, 1, 1, 0.22})
-		}
-	}
-
-	// 4. Calm Harbor 4-Point Star Beacon (optically boosted slightly at small sizes)
-	su, sv := u, v
-	if size <= 32 {
-		// Scale star 1.22x around its center (63.5, 54) for crisp legibility at 16–32px
-		su = 62.5 + (u-64.0)/1.22
-		sv = 54.0 + (v-54.0)/1.22
-	} else if size <= 48 {
-		su = 62.5 + (u-63.2)/1.12
-		sv = 54.0 + (v-54.0)/1.12
-	}
-	if pointInPolygon(su, sv, starPoly) {
-		st := linGradT(u, v, 56, 42, 72, 70)
-		sc := lerpColor(hexColor(0xBC, 0xD2, 0xFF, 1), hexColor(0x74, 0x9B, 0xFF, 1), st)
-		c = over(c, sc)
+	// Shared orchestration hub.
+	hub := hexColor(0x9B, 0xCA, 0xAE, 1)
+	if math.Hypot(u-54, v-50) <= centerRadius {
+		c = over(c, hub)
 	}
 
 	return c
@@ -242,7 +124,7 @@ func renderImage(size int) *image.NRGBA {
 				for sx := 0; sx < ss; sx++ {
 					u := (float64(px) + (float64(sx)+0.5)*invSS) * scale
 					v := (float64(py) + (float64(sy)+0.5)*invSS) * scale
-					s := sampleProposalA(u, v, size)
+					s := sampleWorktreeMark(u, v, size)
 					sumR += s.r * s.a
 					sumG += s.g * s.a
 					sumB += s.b * s.a
@@ -286,17 +168,17 @@ func encodeBMPDIB(img *image.NRGBA) []byte {
 
 	var buf bytes.Buffer
 	// BITMAPINFOHEADER (40 bytes)
-	_ = binary.Write(&buf, binary.LittleEndian, uint32(40))               // biSize
-	_ = binary.Write(&buf, binary.LittleEndian, int32(w))                 // biWidth
-	_ = binary.Write(&buf, binary.LittleEndian, int32(h*2))               // biHeight (XOR + AND)
-	_ = binary.Write(&buf, binary.LittleEndian, uint16(1))                // biPlanes
-	_ = binary.Write(&buf, binary.LittleEndian, uint16(32))               // biBitCount
-	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))                // biCompression (BI_RGB)
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(40))                // biSize
+	_ = binary.Write(&buf, binary.LittleEndian, int32(w))                  // biWidth
+	_ = binary.Write(&buf, binary.LittleEndian, int32(h*2))                // biHeight (XOR + AND)
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(1))                 // biPlanes
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(32))                // biBitCount
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))                 // biCompression (BI_RGB)
 	_ = binary.Write(&buf, binary.LittleEndian, uint32(xorBytes+andBytes)) // biSizeImage
-	_ = binary.Write(&buf, binary.LittleEndian, int32(0))                 // biXPelsPerMeter
-	_ = binary.Write(&buf, binary.LittleEndian, int32(0))                 // biYPelsPerMeter
-	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))                // biClrUsed
-	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))                // biClrImportant
+	_ = binary.Write(&buf, binary.LittleEndian, int32(0))                  // biXPelsPerMeter
+	_ = binary.Write(&buf, binary.LittleEndian, int32(0))                  // biYPelsPerMeter
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))                 // biClrUsed
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))                 // biClrImportant
 
 	// XOR mask: bottom-up BGRA
 	for y := h - 1; y >= 0; y-- {
@@ -343,12 +225,12 @@ func buildICO(entries []iconEntry) []byte {
 		if e.size >= 256 {
 			dim = 0
 		}
-		buf.WriteByte(dim)                                          // width
-		buf.WriteByte(dim)                                          // height
-		buf.WriteByte(0)                                            // color count
-		buf.WriteByte(0)                                            // reserved
-		_ = binary.Write(&buf, binary.LittleEndian, uint16(1))      // planes
-		_ = binary.Write(&buf, binary.LittleEndian, uint16(32))     // bpp
+		buf.WriteByte(dim)                                      // width
+		buf.WriteByte(dim)                                      // height
+		buf.WriteByte(0)                                        // color count
+		buf.WriteByte(0)                                        // reserved
+		_ = binary.Write(&buf, binary.LittleEndian, uint16(1))  // planes
+		_ = binary.Write(&buf, binary.LittleEndian, uint16(32)) // bpp
 		_ = binary.Write(&buf, binary.LittleEndian, uint32(len(e.png)))
 		_ = binary.Write(&buf, binary.LittleEndian, offset)
 		offset += uint32(len(e.png))
@@ -509,15 +391,15 @@ func buildRsrcSysoAMD64(entries []iconEntry) []byte {
 	var name [8]byte
 	copy(name[:], ".rsrc")
 	coff.Write(name[:])
-	_ = binary.Write(&coff, binary.LittleEndian, uint32(0))                  // VirtualSize
-	_ = binary.Write(&coff, binary.LittleEndian, uint32(0))                  // VirtualAddress
-	_ = binary.Write(&coff, binary.LittleEndian, uint32(len(rsrcBytes)))     // SizeOfRawData
-	_ = binary.Write(&coff, binary.LittleEndian, ptrRaw)                     // PointerToRawData
-	_ = binary.Write(&coff, binary.LittleEndian, ptrReloc)                   // PointerToRelocations
-	_ = binary.Write(&coff, binary.LittleEndian, uint32(0))                  // PointerToLinenumbers
-	_ = binary.Write(&coff, binary.LittleEndian, uint16(len(relocAddrs)))    // NumberOfRelocations
-	_ = binary.Write(&coff, binary.LittleEndian, uint16(0))                  // NumberOfLinenumbers
-	_ = binary.Write(&coff, binary.LittleEndian, uint32(0x40000040))         // Initialized | Read
+	_ = binary.Write(&coff, binary.LittleEndian, uint32(0))               // VirtualSize
+	_ = binary.Write(&coff, binary.LittleEndian, uint32(0))               // VirtualAddress
+	_ = binary.Write(&coff, binary.LittleEndian, uint32(len(rsrcBytes)))  // SizeOfRawData
+	_ = binary.Write(&coff, binary.LittleEndian, ptrRaw)                  // PointerToRawData
+	_ = binary.Write(&coff, binary.LittleEndian, ptrReloc)                // PointerToRelocations
+	_ = binary.Write(&coff, binary.LittleEndian, uint32(0))               // PointerToLinenumbers
+	_ = binary.Write(&coff, binary.LittleEndian, uint16(len(relocAddrs))) // NumberOfRelocations
+	_ = binary.Write(&coff, binary.LittleEndian, uint16(0))               // NumberOfLinenumbers
+	_ = binary.Write(&coff, binary.LittleEndian, uint32(0x40000040))      // Initialized | Read
 
 	// Section data
 	coff.Write(rsrcBytes)
@@ -560,21 +442,21 @@ func main() {
 			payload = encodeBMPDIB(img)
 		}
 		entries = append(entries, iconEntry{size: s, png: payload})
-		fmt.Printf("Rendered ICO %dx%d (%d bytes)\n", s, s, len(payload))
+		fmt.Printf("Rendered worktree ICO %dx%d (%d bytes)\n", s, s, len(payload))
 	}
 	for _, s := range []int{192, 512} {
 		img := renderImage(s)
 		pngBySize[s] = encodePNG(img)
-		fmt.Printf("Rendered Web PNG %dx%d (%d bytes)\n", s, s, len(pngBySize[s]))
+		fmt.Printf("Rendered worktree web PNG %dx%d (%d bytes)\n", s, s, len(pngBySize[s]))
 	}
 
 	icoBytes := buildICO(entries)
 
-	outDir := filepath.Join("cmd", "cove")
-	if err := os.WriteFile(filepath.Join(outDir, "cove_tray_icon.png"), pngBySize[256], 0o644); err != nil {
+	outDir := filepath.Join("cmd", "marc")
+	if err := os.WriteFile(filepath.Join(outDir, "marc_tray_icon.png"), pngBySize[256], 0o644); err != nil {
 		panic(err)
 	}
-	if err := os.WriteFile(filepath.Join(outDir, "cove.ico"), icoBytes, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(outDir, "marc.ico"), icoBytes, 0o644); err != nil {
 		panic(err)
 	}
 	if err := os.WriteFile(filepath.Join(outDir, "rsrc_windows_amd64.syso"), buildRsrcSysoAMD64(entries), 0o644); err != nil {
@@ -596,11 +478,11 @@ func main() {
 	}
 
 	manifest := `{
-  "name": "Cove",
-  "short_name": "Cove",
+  "name": "MArc",
+  "short_name": "MArc",
   "display": "standalone",
-  "background_color": "#0b0c10",
-  "theme_color": "#111319",
+  "background_color": "#FFFFFF",
+  "theme_color": "#FFFFFF",
   "icons": [
     { "src": "/icon-48.png", "sizes": "48x48", "type": "image/png" },
     { "src": "/icon-64.png", "sizes": "64x64", "type": "image/png" },
@@ -618,5 +500,5 @@ func main() {
 	if len(os.Args) > 1 {
 		_ = os.WriteFile(os.Args[1], pngBySize[256], 0o644)
 	}
-	fmt.Println("Successfully generated crisp HiDPI cmd/cove/* and web/public/* icons")
+	fmt.Println("Successfully generated crisp HiDPI worktree icons for cmd/marc/* and web/public/*")
 }

@@ -91,13 +91,6 @@ const PERMISSION_OPTIONS: {
   color: string;
 }[] = [
   {
-    value: 'plan',
-    label: '只读规划',
-    tag: 'Plan',
-    desc: '仅读取分析代码，不修改文件也不执行命令',
-    color: 'var(--accent)',
-  },
-  {
     value: 'default',
     label: '默认询问',
     tag: 'Default',
@@ -110,6 +103,13 @@ const PERMISSION_OPTIONS: {
     tag: 'AcceptEdits',
     desc: '自动放行文件编辑，拦截危险命令',
     color: 'var(--status-ok)',
+  },
+  {
+    value: 'plan',
+    label: '只读规划',
+    tag: 'Plan',
+    desc: '仅读取分析代码，不修改文件也不执行命令',
+    color: 'var(--accent)',
   },
   {
     value: 'bypassPermissions',
@@ -361,7 +361,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   const prevSessionIdRef = useRef<string>(session.id);
   const prevMediaIdsRef = useRef<string[]>([]);
 
-  const permMode: PermissionMode = session.permissionMode || 'bypassPermissions';
+  const permMode: PermissionMode = session.permissionMode || 'default';
   const effort: EffortLevel = session.effort || 'medium';
   const isLead = session.role === 'lead';
 
@@ -486,8 +486,18 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
         setContextOpen(false);
       }
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      setPlusOpen(false);
+      setPermOpen(false);
+      setContextOpen(false);
+    };
     document.addEventListener('mousedown', onMouseDown);
-    return () => document.removeEventListener('mousedown', onMouseDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
   }, [plusOpen, permOpen, contextOpen]);
 
   // Fetch workspace files whenever @mention query changes
@@ -1452,7 +1462,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                 setPermOpen(false);
                 setModelOpen(false);
               }}
-              className="h-8 px-1.5 rounded-lg inline-flex items-center gap-1.5 hover:bg-[var(--bg-hover)] transition-colors cursor-pointer select-none"
+              className="h-8 px-1.5 rounded-md inline-flex items-center gap-1.5 hover:bg-[var(--bg-hover)] transition-colors cursor-pointer select-none"
               title={`上下文占用 ${formatTokens(usageStats.activeTokens)} / ${formatTokens(usageStats.effectiveWindow)} (${usageStats.pct}%) · 点击调整上下文窗口`}
               aria-label="上下文占用与窗口大小"
             >
@@ -1489,7 +1499,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
 
             {contextOpen && (
               <div
-                className="cove-pop absolute bottom-[calc(100%+8px)] right-0 z-40 w-[286px] rounded-2xl p-3 space-y-3"
+                className="cove-pop absolute bottom-[calc(100%+8px)] right-0 z-40 w-[296px] rounded-xl p-3 space-y-2.5"
                 style={{
                   background: 'var(--bg-elevated)',
                   boxShadow: 'var(--shadow-popover)',
@@ -1520,16 +1530,16 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
 
                   {/* Token breakdown */}
                   <div
-                    className="grid grid-cols-3 gap-1.5 pt-1 text-[11px] font-mono"
+                    className="grid grid-cols-3 gap-2 pt-1 text-[11px] font-mono"
                     style={{ color: 'var(--text-secondary)' }}
                   >
-                    <div className="rounded-lg px-2 py-1.5" style={{ background: 'var(--bg-surface)' }}>
+                    <div className="px-1 py-1">
                       <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
                         Input
                       </div>
                       <div className="font-semibold">{formatTokens(usageStats.lastInput)}</div>
                     </div>
-                    <div className="rounded-lg px-2 py-1.5" style={{ background: 'var(--bg-surface)' }}>
+                    <div className="px-1 py-1">
                       <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
                         Cache
                       </div>
@@ -1537,7 +1547,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                         {formatTokens(usageStats.lastCacheRead + usageStats.lastCacheCreate)}
                       </div>
                     </div>
-                    <div className="rounded-lg px-2 py-1.5" style={{ background: 'var(--bg-surface)' }}>
+                    <div className="px-1 py-1">
                       <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
                         Output
                       </div>
@@ -1547,7 +1557,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                 </div>
 
                 {/* Context Window Size Selector */}
-                <div className="border-t pt-2.5 space-y-1.5" style={{ borderColor: 'var(--border)' }}>
+                <div className="border-t pt-2.5 space-y-1.5" style={{ borderColor: 'var(--border-subtle)' }}>
                   <div className="flex items-center justify-between text-[11px]">
                     <span className="font-semibold uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
                       上下文窗口大小
@@ -1564,11 +1574,11 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                           key={preset.value}
                           type="button"
                           onClick={() => onContextWindowChange(preset.value)}
-                          className="py-1.5 rounded-lg border text-[12px] font-mono font-medium cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+                          className="py-1.5 rounded-md text-[12px] font-mono font-medium cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
                           style={{
                             background: active ? 'var(--accent-soft)' : 'var(--bg-surface)',
-                            borderColor: active ? 'var(--accent)' : 'var(--border)',
                             color: active ? 'var(--accent)' : 'var(--text-primary)',
+                            boxShadow: active ? 'inset 0 0 0 1px var(--accent-border)' : 'none',
                           }}
                         >
                           {preset.label}
@@ -1580,7 +1590,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
 
                 {/* Context Compact & Lead Memory Actions */}
                 {(onCompactContext || (isLead && onOpenLeadMemory)) && (
-                  <div className="border-t pt-2.5 space-y-1.5" style={{ borderColor: 'var(--border)' }}>
+                  <div className="border-t pt-2.5 space-y-1.5" style={{ borderColor: 'var(--border-subtle)' }}>
                     {onCompactContext && (
                       <button
                         type="button"
@@ -1589,10 +1599,9 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                           setContextOpen(false);
                           onCompactContext();
                         }}
-                        className="w-full px-2.5 py-1.5 rounded-lg border text-[12px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer hover:bg-[var(--bg-hover)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                        className="w-full px-2.5 py-1.5 rounded-lg text-[12px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer hover:bg-[var(--bg-hover)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
                         style={{
                           background: 'var(--bg-surface)',
-                          borderColor: 'var(--border-strong)',
                           color: 'var(--text-primary)',
                         }}
                       >
@@ -1613,10 +1622,9 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                           setContextOpen(false);
                           onOpenLeadMemory();
                         }}
-                        className="w-full px-2.5 py-1.5 rounded-lg border text-[12px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer hover:bg-[var(--bg-hover)] transition-colors"
+                        className="w-full px-2.5 py-1.5 rounded-lg text-[12px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer hover:bg-[var(--bg-hover)] transition-colors"
                         style={{
                           background: 'transparent',
-                          borderColor: 'var(--border)',
                           color: 'var(--text-secondary)',
                         }}
                       >

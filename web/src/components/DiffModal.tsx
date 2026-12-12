@@ -9,18 +9,21 @@ import {
   Check,
   FileCode2,
   FileDiff,
+  GitMerge,
   Folder,
   FolderOpen,
   PanelLeftClose,
   PanelLeftOpen,
+  Play,
   RefreshCw,
+  RotateCcw,
   Rows3,
   Search,
   WrapText,
   X,
 } from 'lucide-react';
 import { api } from '../api';
-import type { DiffResult, FileChange } from '../types';
+import type { DiffResult, FileChange, MergeReadiness } from '../types';
 
 interface DiffModalProps {
   worktreeId: string | null;
@@ -33,6 +36,9 @@ interface DiffModalProps {
   loading: boolean;
   onRefresh: () => void;
   onOpenRawFile?: (relPath: string) => void;
+  onRestoreFile?: (relPath: string) => void;
+  onMergeBranch?: (targetBranch: string, sourceBranch: string) => void;
+  onRunChecks?: () => void;
   onClose: () => void;
 }
 
@@ -217,11 +223,16 @@ export const DiffModal: React.FC<DiffModalProps> = ({
   loading,
   onRefresh,
   onOpenRawFile,
+  onRestoreFile,
+  onMergeBranch,
+  onRunChecks,
   onClose,
 }) => {
   const [scope, setScope] = useState<DiffScope>('working');
   const [branchFiles, setBranchFiles] = useState<FileChange[]>([]);
   const [branchLoading, setBranchLoading] = useState(false);
+  const [mergeStatus, setMergeStatus] = useState<MergeReadiness | null>(null);
+  const [mergeStatusLoading, setMergeStatusLoading] = useState(false);
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [treeOpen, setTreeOpen] = useState(true);
@@ -261,9 +272,20 @@ export const DiffModal: React.FC<DiffModalProps> = ({
       .finally(() => setBranchLoading(false));
   };
 
+  const loadMergeStatus = () => {
+    if (!worktreeId) return;
+    setMergeStatusLoading(true);
+    api
+      .getMergeStatus(worktreeId)
+      .then(setMergeStatus)
+      .catch((err: any) => setMergeStatus({ canMerge: false, sourceBranch: '', targetBranch: '', reason: err?.message || '无法检查合并条件' }))
+      .finally(() => setMergeStatusLoading(false));
+  };
+
   useEffect(() => {
     if (scope !== 'branch' || !worktreeId) return;
     loadBranchFiles();
+    if (!isLead) loadMergeStatus();
   }, [scope, worktreeId]);
 
   const totals = useMemo(() => {
@@ -676,6 +698,35 @@ export const DiffModal: React.FC<DiffModalProps> = ({
             >
               <RefreshCw size={14} className={activeLoading ? 'animate-spin' : ''} />
             </button>
+            {scope === 'branch' && !isLead && (
+              <button
+                type="button"
+                disabled={mergeStatusLoading || !mergeStatus?.canMerge}
+                onClick={() => {
+                  if (mergeStatus?.canMerge) {
+                    onMergeBranch?.(mergeStatus.targetBranch, mergeStatus.sourceBranch);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11.5px] font-medium cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                style={{ background: 'var(--ink-bg)', color: 'var(--ink-fg)' }}
+                title={mergeStatus?.canMerge ? `将 ${mergeStatus.sourceBranch} 快进合并到 ${mergeStatus.targetBranch}` : mergeStatus?.reason || '正在检查合并条件'}
+              >
+                <GitMerge size={13} />
+                <span>{mergeStatusLoading ? '检查中…' : `合并到 ${mergeStatus?.targetBranch || '项目分支'}`}</span>
+              </button>
+            )}
+            {onRunChecks && (
+              <button
+                type="button"
+                onClick={onRunChecks}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[11.5px] font-medium cursor-pointer hover:bg-[var(--bg-hover)]"
+                style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
+                title="请当前 Agent 按项目配置运行检查，并在对话里展示命令和结果"
+              >
+                <Play size={12.5} />
+                <span>运行检查</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={onClose}
@@ -687,6 +738,15 @@ export const DiffModal: React.FC<DiffModalProps> = ({
             </button>
           </div>
         </div>
+
+        {scope === 'branch' && !isLead && !mergeStatusLoading && !mergeStatus?.canMerge && mergeStatus?.reason && (
+          <div
+            className="px-4 py-1.5 text-[11px] border-b shrink-0"
+            style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)', color: 'var(--text-muted)' }}
+          >
+            当前不能合并：{mergeStatus.reason}
+          </div>
+        )}
 
         {/* Main Split: Collapsible Left File Tree + Wide Right Diff Canvas */}
         <div className="flex-1 min-h-0 flex overflow-hidden">
@@ -817,6 +877,18 @@ export const DiffModal: React.FC<DiffModalProps> = ({
                 </div>
 
                 <div className="flex items-center gap-1.5 shrink-0">
+                  {scope === 'working' && selectedMeta && onRestoreFile && (
+                    <button
+                      type="button"
+                      onClick={() => onRestoreFile(selectedFile)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11.5px] cursor-pointer hover:bg-[var(--status-err-bg)]"
+                      style={{ borderColor: 'var(--border)', color: 'var(--status-err)' }}
+                      title="还原此文件的全部暂存与未暂存改动"
+                    >
+                      <RotateCcw size={12} />
+                      <span>还原文件</span>
+                    </button>
+                  )}
                   {fileHunkCount > 1 && (
                     <div
                       className="inline-flex items-center rounded-md border overflow-hidden"

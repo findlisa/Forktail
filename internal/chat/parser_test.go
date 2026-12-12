@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"cove/internal/adapter"
-	"cove/internal/config"
-	"cove/internal/store"
+	"marc/internal/adapter"
+	"marc/internal/config"
+	"marc/internal/store"
 )
 
 func TestStreamParserClaudeEvents(t *testing.T) {
@@ -124,17 +124,14 @@ func TestExtractChoiceActions(t *testing.T) {
 3. **切到原始终端手动运行**：在 ConPTY 终端里自行调试。`
 
 	actions := ExtractChoiceActions(sample)
-	if len(actions) != 3 {
-		t.Fatalf("expected 3 choice actions, got %d: %+v", len(actions), actions)
+	if len(actions) != 2 {
+		t.Fatalf("expected terminal choice to be omitted, got %d actions: %+v", len(actions), actions)
 	}
 	if actions[0].Kind != "set_permission_and_reply" || actions[0].PermissionMode != "bypassPermissions" {
 		t.Fatalf("expected option 1 to unlock bypassPermissions, got %+v", actions[0])
 	}
 	if actions[1].Kind != "reply" {
 		t.Fatalf("expected option 2 to be reply, got %+v", actions[1])
-	}
-	if actions[2].Kind != "switch_terminal" {
-		t.Fatalf("expected option 3 to be switch_terminal, got %+v", actions[2])
 	}
 }
 
@@ -427,7 +424,7 @@ func TestLeadBuildTurnSpecOrchestrationGuardrailsAndEnv(t *testing.T) {
 	}
 
 	// Sub-worker session must NOT disable tools and MUST run in worktree.Path.
-	workerWt := store.Worktree{ID: "wt_worker_1", RepoID: "repo_abc", Name: "fix-auth", Branch: "cove/fix-auth", Path: workerWtPath}
+	workerWt := store.Worktree{ID: "wt_worker_1", RepoID: "repo_abc", Name: "fix-auth", Branch: "marc/fix-auth", Path: workerWtPath}
 	workerSess := store.Session{
 		ID:              "sess_worker_1",
 		WorktreeID:      workerWt.ID,
@@ -488,7 +485,7 @@ func TestSubWorkerCompletionCallbackAndConcurrentLeadTurn(t *testing.T) {
 	repo := store.Repo{ID: "repo_1", Name: "demo", RootPath: tmp, DefaultBranch: "main"}
 	_ = st.CreateRepo(ctx, repo)
 	leadWt := store.Worktree{ID: "wt_lead", RepoID: "repo_1", Name: "主控 Agent", Branch: "main", Path: tmp, IsLead: true}
-	workerWt := store.Worktree{ID: "wt_worker", RepoID: "repo_1", Name: "fix-auth", Branch: "cove/fix-auth", Path: filepath.Join(tmp, "wt_worker")}
+	workerWt := store.Worktree{ID: "wt_worker", RepoID: "repo_1", Name: "fix-auth", Branch: "marc/fix-auth", Path: filepath.Join(tmp, "wt_worker")}
 	_ = st.CreateWorktree(ctx, leadWt)
 	_ = st.CreateWorktree(ctx, workerWt)
 
@@ -557,8 +554,8 @@ func TestSubWorkerCompletionCallbackAndConcurrentLeadTurn(t *testing.T) {
 	})
 	defer runner.CloseAll()
 
-	runner.SetDiffStatsProvider(func(_ context.Context, _ string) (int, int, int) {
-		return 2, 42, 7
+	runner.SetDiffStatsProvider(func(_ context.Context, _ string) (int, int, int, []string) {
+		return 2, 42, 7, nil
 	})
 
 	shellAd := config.DefaultAdapters()["shell"]
@@ -607,7 +604,7 @@ func TestSubWorkerCompletionCallbackAndConcurrentLeadTurn(t *testing.T) {
 	if ev == nil {
 		t.Fatal("expected worker.completed payload")
 	}
-	if ev["parentSessionId"] != leadSess.ID || ev["branch"] != "cove/fix-auth" || ev["outcome"] != "succeeded" {
+	if ev["parentSessionId"] != leadSess.ID || ev["branch"] != "marc/fix-auth" || ev["outcome"] != "succeeded" {
 		t.Fatalf("unexpected worker.completed payload: %+v", ev)
 	}
 	if ev["changedFiles"] != 2 || ev["additions"] != 42 || ev["deletions"] != 7 {
@@ -629,7 +626,7 @@ func TestSubWorkerCompletionCallbackAndConcurrentLeadTurn(t *testing.T) {
 		}
 		if m.Model == "worker-report" {
 			sawWorkerReport = true
-			if !strings.Contains(m.Content, "cove/fix-auth") || !strings.Contains(m.Content, "SUBWORKER_COMPLETE_MARKER") {
+			if !strings.Contains(m.Content, "marc/fix-auth") || !strings.Contains(m.Content, "SUBWORKER_COMPLETE_MARKER") {
 				t.Fatalf("unexpected worker-report content: %s", m.Content)
 			}
 			var acts []Action
@@ -773,7 +770,7 @@ func TestWorkerDoneAutoWakeupQueuesWhenLeadBusy(t *testing.T) {
 		t.Fatalf("CreateRepo: %v", err)
 	}
 	leadWt := store.Worktree{ID: "wt_lead_wake", RepoID: repo.ID, Name: "主控 Agent", Branch: "main", Path: tmp, IsLead: true}
-	workerWt := store.Worktree{ID: "wt_worker_wake", RepoID: repo.ID, Name: "fix-bug", Branch: "cove/fix-bug", Path: workerDir}
+	workerWt := store.Worktree{ID: "wt_worker_wake", RepoID: repo.ID, Name: "fix-bug", Branch: "marc/fix-bug", Path: workerDir}
 	if err := st.CreateWorktree(ctx, leadWt); err != nil {
 		t.Fatalf("CreateWorktree lead: %v", err)
 	}
@@ -811,11 +808,11 @@ func TestWorkerDoneAutoWakeupQueuesWhenLeadBusy(t *testing.T) {
 	}
 
 	var (
-		mu             sync.Mutex
-		leadDoneOrder  []string
-		leadRunningCh  = make(chan struct{})
-		twoLeadDoneCh  = make(chan struct{})
-		workerEventCh  = make(chan struct{})
+		mu            sync.Mutex
+		leadDoneOrder []string
+		leadRunningCh = make(chan struct{})
+		twoLeadDoneCh = make(chan struct{})
+		workerEventCh = make(chan struct{})
 	)
 
 	runner := NewRunner(st, func(ev string, payload any) {
@@ -857,8 +854,8 @@ func TestWorkerDoneAutoWakeupQueuesWhenLeadBusy(t *testing.T) {
 	defer runner.CloseAll()
 	runner.SetDataDir(dataDir)
 	runner.SetConfigProvider(func() config.Config { return cfg })
-	runner.SetDiffStatsProvider(func(_ context.Context, _ string) (int, int, int) {
-		return 3, 25, 4
+	runner.SetDiffStatsProvider(func(_ context.Context, _ string) (int, int, int, []string) {
+		return 3, 25, 4, nil
 	})
 
 	// 1. Start a slow user turn on Lead.
@@ -928,7 +925,7 @@ func TestWorkerDoneAutoWakeupQueuesWhenLeadBusy(t *testing.T) {
 		}
 		if m.Role == "system" && m.Model == "worker-done" {
 			sysCount++
-			if !strings.Contains(m.Content, "fix-bug") || !strings.Contains(m.Content, "cove/fix-bug") {
+			if !strings.Contains(m.Content, "fix-bug") || !strings.Contains(m.Content, "marc/fix-bug") {
 				t.Fatalf("unexpected system worker-done content: %q", m.Content)
 			}
 			var acts []Action

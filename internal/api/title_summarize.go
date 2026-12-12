@@ -11,10 +11,10 @@ import (
 	"strings"
 	"time"
 
-	"cove/internal/adapter"
-	"cove/internal/chat"
-	"cove/internal/config"
-	"cove/internal/store"
+	"marc/internal/adapter"
+	"marc/internal/chat"
+	"marc/internal/config"
+	"marc/internal/store"
 )
 
 func (s *Server) handleSummarizeSessionTitle(w http.ResponseWriter, r *http.Request) {

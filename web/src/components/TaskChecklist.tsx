@@ -25,7 +25,7 @@ export const TaskChecklist: React.FC<TaskChecklistProps> = ({ todos, open, onTog
 
   return (
     <div
-      className="max-w-[760px] mx-auto mb-2 rounded-xl overflow-hidden transition-all"
+      className="max-w-[900px] mx-auto mb-2 rounded-xl overflow-hidden transition-all"
       style={{
         background: 'var(--bg-surface)',
         boxShadow: 'inset 0 0 0 1px var(--border)',
@@ -37,7 +37,7 @@ export const TaskChecklist: React.FC<TaskChecklistProps> = ({ todos, open, onTog
         className="w-full px-3.5 py-2 flex items-center justify-between gap-2 text-left cursor-pointer hover:bg-[var(--bg-hover)] transition-colors"
       >
         <span className="text-[12px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-          执行清单
+          任务总览
         </span>
 
         <div className="flex items-center gap-2 shrink-0" style={{ color: 'var(--text-muted)' }}>

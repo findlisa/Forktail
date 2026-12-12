@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"cove/internal/config"
+	"marc/internal/config"
 )
 
 // AdapterStatus enriches AdapterConfig with runtime detection and discovered models.

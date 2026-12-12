@@ -11,7 +11,7 @@ import (
 )
 
 // JobObject wraps a Windows Job Object configured with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-// so closing the handle or exiting cove.exe terminates the entire child process tree.
+// so closing the handle or exiting MArc.exe terminates the entire child process tree.
 type JobObject struct {
 	mu     sync.Mutex
 	handle windows.Handle

@@ -63,7 +63,7 @@ func runWorkerCLI(args []string, getenv func(string) string, stdout, stderr io.W
 }
 
 func printWorkerUsage(w io.Writer) {
-	fmt.Fprintln(w, `Usage: cove worker <subcommand> [options]
+	fmt.Fprintln(w, `Usage: marc worker <subcommand> [options]
 
 Subcommands:
   start  --name <name> [--agent <adapterId>] [--model <model>] [--base <branch>] --prompt "<task>"
@@ -72,8 +72,8 @@ Subcommands:
   send   <sessionId> --prompt "<msg>"
 
 Environment:
-  COVE_URL                Cove server base URL (e.g. http://127.0.0.1:54321)
-  COVE_TOKEN              Cove auth token (sent via X-Cove-Token)
+  COVE_URL                MArc server base URL (e.g. http://127.0.0.1:54321)
+  COVE_TOKEN              MArc auth token (sent via legacy X-枝合-Token header)
   COVE_REPO_ID            Default repository ID
   COVE_PARENT_SESSION_ID  Default Lead Agent parent session ID`)
 }
@@ -93,7 +93,7 @@ func (c workerCLIConfig) doJSON(method, path string, payload any) (int, []byte, 
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if c.Token != "" {
-		req.Header.Set("X-Cove-Token", c.Token)
+		req.Header.Set("X-枝合-Token", c.Token)
 	}
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
@@ -217,6 +217,14 @@ func runWorkerList(cfg workerCLIConfig, args []string, stdout, stderr io.Writer)
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	if cfg.RepoID != "" && repoID != cfg.RepoID {
+		fmt.Fprintln(stderr, "error: --repo cannot change the project bound to this Lead session")
+		return 2
+	}
+	if cfg.ParentSessionID != "" && parentID != cfg.ParentSessionID {
+		fmt.Fprintln(stderr, "error: --parent cannot change the Lead session bound to this process")
+		return 2
+	}
 
 	params := url.Values{}
 	if repoID != "" {
@@ -315,8 +323,18 @@ func runWorkerRead(cfg workerCLIConfig, args []string, stdout, stderr io.Writer)
 	}
 
 	readPath := "/api/orchestration/workers/" + url.PathEscape(sessionID)
+	readQuery := url.Values{}
 	if tail > 0 {
-		readPath += "?tail=" + strconv.Itoa(tail)
+		readQuery.Set("tail", strconv.Itoa(tail))
+	}
+	if cfg.RepoID != "" {
+		readQuery.Set("repoId", cfg.RepoID)
+	}
+	if cfg.ParentSessionID != "" {
+		readQuery.Set("parentSessionId", cfg.ParentSessionID)
+	}
+	if encoded := readQuery.Encode(); encoded != "" {
+		readPath += "?" + encoded
 	}
 	status, raw, err := cfg.doJSON(http.MethodGet, readPath, nil)
 	if err != nil {
@@ -417,9 +435,11 @@ func runWorkerSend(cfg workerCLIConfig, args []string, stdout, stderr io.Writer)
 	}
 
 	reqBody := map[string]any{
-		"prompt":         prompt,
-		"model":          model,
-		"permissionMode": permMode,
+		"prompt":          prompt,
+		"model":           model,
+		"permissionMode":  permMode,
+		"repoId":          cfg.RepoID,
+		"parentSessionId": cfg.ParentSessionID,
 	}
 
 	status, raw, err := cfg.doJSON(http.MethodPost, "/api/orchestration/workers/"+url.PathEscape(sessionID)+"/send", reqBody)

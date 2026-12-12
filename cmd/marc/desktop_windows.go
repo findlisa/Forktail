@@ -6,15 +6,13 @@ import (
 	_ "embed"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"sync"
 	"syscall"
-	"time"
 	"unsafe"
 
+	mullion "github.com/Burakuslendera/mullion/host"
 	"golang.org/x/sys/windows"
 )
 
@@ -32,48 +30,42 @@ func init() {
 	}
 }
 
-//go:embed cove_tray_icon.png
-var coveTrayIconPNG []byte
+//go:embed marc_tray_icon.png
+var marcTrayIconPNG []byte
 
 var (
-	user32DLL                    = windows.NewLazySystemDLL("user32.dll")
-	shell32DLL                   = windows.NewLazySystemDLL("shell32.dll")
-	kernel32DLL                  = windows.NewLazySystemDLL("kernel32.dll")
-	procRegisterClassExW         = user32DLL.NewProc("RegisterClassExW")
-	procCreateWindowExW          = user32DLL.NewProc("CreateWindowExW")
-	procDefWindowProcW           = user32DLL.NewProc("DefWindowProcW")
-	procDestroyWindow            = user32DLL.NewProc("DestroyWindow")
-	procPostQuitMessage          = user32DLL.NewProc("PostQuitMessage")
-	procPostMessageW             = user32DLL.NewProc("PostMessageW")
-	procGetMessageW              = user32DLL.NewProc("GetMessageW")
-	procTranslateMessage         = user32DLL.NewProc("TranslateMessage")
-	procDispatchMessageW         = user32DLL.NewProc("DispatchMessageW")
-	procCreatePopupMenu          = user32DLL.NewProc("CreatePopupMenu")
-	procAppendMenuW              = user32DLL.NewProc("AppendMenuW")
-	procTrackPopupMenu           = user32DLL.NewProc("TrackPopupMenu")
-	procDestroyMenu              = user32DLL.NewProc("DestroyMenu")
-	procSetForegroundWindow      = user32DLL.NewProc("SetForegroundWindow")
-	procGetCursorPos             = user32DLL.NewProc("GetCursorPos")
+	user32DLL                         = windows.NewLazySystemDLL("user32.dll")
+	shell32DLL                        = windows.NewLazySystemDLL("shell32.dll")
+	kernel32DLL                       = windows.NewLazySystemDLL("kernel32.dll")
+	procRegisterClassExW              = user32DLL.NewProc("RegisterClassExW")
+	procCreateWindowExW               = user32DLL.NewProc("CreateWindowExW")
+	procDefWindowProcW                = user32DLL.NewProc("DefWindowProcW")
+	procDestroyWindow                 = user32DLL.NewProc("DestroyWindow")
+	procPostQuitMessage               = user32DLL.NewProc("PostQuitMessage")
+	procPostMessageW                  = user32DLL.NewProc("PostMessageW")
+	procGetMessageW                   = user32DLL.NewProc("GetMessageW")
+	procTranslateMessage              = user32DLL.NewProc("TranslateMessage")
+	procDispatchMessageW              = user32DLL.NewProc("DispatchMessageW")
+	procCreatePopupMenu               = user32DLL.NewProc("CreatePopupMenu")
+	procAppendMenuW                   = user32DLL.NewProc("AppendMenuW")
+	procTrackPopupMenu                = user32DLL.NewProc("TrackPopupMenu")
+	procDestroyMenu                   = user32DLL.NewProc("DestroyMenu")
+	procSetForegroundWindow           = user32DLL.NewProc("SetForegroundWindow")
+	procGetCursorPos                  = user32DLL.NewProc("GetCursorPos")
 	procLoadIconW                     = user32DLL.NewProc("LoadIconW")
 	procLoadImageW                    = user32DLL.NewProc("LoadImageW")
 	procGetSystemMetrics              = user32DLL.NewProc("GetSystemMetrics")
 	procSetProcessDpiAwarenessContext = user32DLL.NewProc("SetProcessDpiAwarenessContext")
 	procSetProcessDPIAware            = user32DLL.NewProc("SetProcessDPIAware")
-	procEnumWindows                   = user32DLL.NewProc("EnumWindows")
-	procIsWindowVisible               = user32DLL.NewProc("IsWindowVisible")
-	procGetWindowTextW                = user32DLL.NewProc("GetWindowTextW")
-	procGetClassNameW                 = user32DLL.NewProc("GetClassNameW")
-	procSendMessageTimeoutW           = user32DLL.NewProc("SendMessageTimeoutW")
 	procCreateIconFromResourceEx      = user32DLL.NewProc("CreateIconFromResourceEx")
 	procDestroyIcon                   = user32DLL.NewProc("DestroyIcon")
-	procMessageBoxW              = user32DLL.NewProc("MessageBoxW")
-	procShellNotifyIconW         = shell32DLL.NewProc("Shell_NotifyIconW")
-	procGetModuleHandleW         = kernel32DLL.NewProc("GetModuleHandleW")
+	procMessageBoxW                   = user32DLL.NewProc("MessageBoxW")
+	procShellNotifyIconW              = shell32DLL.NewProc("Shell_NotifyIconW")
+	procGetModuleHandleW              = kernel32DLL.NewProc("GetModuleHandleW")
 )
 
 const (
 	wmDestroy     = 0x0002
-	wmSetIcon     = 0x0080
 	wmCommand     = 0x0111
 	wmApp         = 0x8000
 	wmTrayEvent   = wmApp + 1
@@ -82,20 +74,15 @@ const (
 	wmRButtonUp   = 0x0205
 	wmContextMenu = 0x007B
 
-	iconSmall = 0
-	iconBig   = 1
-
-	imageIcon       = 1
-	lrDefaultColor  = 0x00000000
-	lrShared        = 0x00008000
-	smCxIcon        = 11
-	smCyIcon        = 12
-	smCxSmIcon      = 49
-	smCySmIcon      = 50
-	smtoAbortIfHung = 0x0002
-
-	nimAdd    = 0x00000000
-	nimDelete = 0x00000002
+	imageIcon      = 1
+	lrDefaultColor = 0x00000000
+	lrShared       = 0x00008000
+	smCxIcon       = 11
+	smCyIcon       = 12
+	smCxSmIcon     = 49
+	smCySmIcon     = 50
+	nimAdd         = 0x00000000
+	nimDelete      = 0x00000002
 
 	nifMessage = 0x00000001
 	nifIcon    = 0x00000002
@@ -167,10 +154,10 @@ type notifyIconDataW struct {
 
 func showFatalError(mode, msg string) {
 	if mode == "cli" {
-		fmt.Fprintf(os.Stderr, "Cove 启动失败: %s\n", msg)
+		fmt.Fprintf(os.Stderr, "MArc 启动失败: %s\n", msg)
 		return
 	}
-	titlePtr, _ := windows.UTF16PtrFromString("Cove 启动失败")
+	titlePtr, _ := windows.UTF16PtrFromString("MArc 启动失败")
 	msgPtr, _ := windows.UTF16PtrFromString(msg)
 	_, _, _ = procMessageBoxW.Call(0, uintptr(unsafe.Pointer(msgPtr)), uintptr(unsafe.Pointer(titlePtr)), mbOK|mbIconError)
 }
@@ -193,91 +180,55 @@ func openURLInDefaultBrowser(rawURL string) {
 	_ = windows.ShellExecute(0, verb, target, nil, nil, windows.SW_SHOWNORMAL)
 }
 
-// findDesktopBrowser locates pre-installed Microsoft Edge (or Chrome fallback) on Windows
-// for zero-install portable standalone desktop app mode (`--app=...`).
-func findDesktopBrowser() (string, string) {
-	candidates := []struct {
-		name string
-		path string
-	}{
-		{"edge", filepath.Join(os.Getenv("ProgramFiles(x86)"), "Microsoft", "Edge", "Application", "msedge.exe")},
-		{"edge", filepath.Join(os.Getenv("ProgramFiles"), "Microsoft", "Edge", "Application", "msedge.exe")},
-		{"edge", filepath.Join(os.Getenv("LocalAppData"), "Microsoft", "Edge", "Application", "msedge.exe")},
-		{"chrome", filepath.Join(os.Getenv("ProgramFiles"), "Google", "Chrome", "Application", "chrome.exe")},
-		{"chrome", filepath.Join(os.Getenv("ProgramFiles(x86)"), "Google", "Chrome", "Application", "chrome.exe")},
-		{"chrome", filepath.Join(os.Getenv("LocalAppData"), "Google", "Chrome", "Application", "chrome.exe")},
-	}
-	for _, c := range candidates {
-		if c.path == "" {
-			continue
-		}
-		if fi, err := os.Stat(c.path); err == nil && !fi.IsDir() {
-			return c.path, c.name
-		}
-	}
-	for _, bin := range []struct {
-		exe  string
-		name string
-	}{
-		{"msedge.exe", "edge"},
-		{"chrome.exe", "chrome"},
-	} {
-		if p, err := exec.LookPath(bin.exe); err == nil {
-			return p, bin.name
-		}
-	}
-	return "", ""
+var desktopWindowHost struct {
+	sync.Mutex
+	host *mullion.Host
 }
 
-// launchDesktopApp opens Cove in a dedicated frameless standalone desktop window using Edge/Chrome --app
-// with a portable isolated --user-data-dir inside <dataDir>/app-profile (zero AppData/Registry pollution).
-// When the standalone window closes cleanly (after running >= 2s), onClosed is invoked to shut down the local server.
+// launchDesktopApp hosts the existing local UI in a native frameless WebView2
+// window so the frontend title bar and the Windows caption controls share one row.
 func launchDesktopApp(launchURL, profileDir string, onClosed func()) {
-	browserExe, kind := findDesktopBrowser()
-	if browserExe == "" {
-		// Graceful fallback to default browser if neither Edge nor Chrome is present.
-		openBrowser(launchURL)
-		return
-	}
-
+	userDataFolder := ""
 	if profileDir != "" {
 		_ = os.MkdirAll(profileDir, 0o755)
+		userDataFolder = filepath.Clean(profileDir)
 	}
 
-	args := []string{
-		"--app=" + launchURL,
-		"--window-size=1360,860",
-		"--no-first-run",
-		"--no-default-browser-check",
-		"--new-window",
-	}
-	if profileDir != "" {
-		args = append(args, "--user-data-dir="+filepath.Clean(profileDir))
-	}
-	if kind == "edge" {
-		args = append(args, "--disable-features=msEdgeSidebarV2")
-	}
-
-	cmd := exec.Command(browserExe, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: false}
-	startedAt := time.Now()
-	if err := cmd.Start(); err != nil {
-		openBrowser(launchURL)
+	desktopWindowHost.Lock()
+	if active := desktopWindowHost.host; active != nil {
+		desktopWindowHost.Unlock()
+		_ = active.Show()
 		return
 	}
+	h := mullion.New(mullion.Config{
+		URL:                   launchURL,
+		Title:                 "MArc",
+		Width:                 1360,
+		Height:                860,
+		TitlebarHeight:        44,
+		CaptionControlsWidth:  138,
+		ResizeBorder:          8,
+		BackgroundColour:      mullion.Colour{R: 247, G: 247, B: 248, A: 255},
+		UserDataFolder:        userDataFolder,
+		PinNavigationToOrigin: true,
+		DragSelector:          "[data-mullion-drag]",
+	})
+	desktopWindowHost.host = h
+	desktopWindowHost.Unlock()
 
-	// Reinforce crisp native HiDPI taskbar & titlebar icons on the Edge/Chrome --app window
-	// from our embedded multi-resolution Win32 icon resource (16/20/24/32/40/48/64/256px).
-	go applyCrispAppWindowIcon()
-
-	go func() {
-		_ = cmd.Wait()
-		// If the browser process stayed alive for >= 2s, this was the active Cove app window closing.
-		// If it returned almost immediately (delegated to an existing profile window), stay alive in tray.
-		if time.Since(startedAt) >= 2*time.Second && onClosed != nil {
-			onClosed()
-		}
-	}()
+	err := h.Run()
+	desktopWindowHost.Lock()
+	if desktopWindowHost.host == h {
+		desktopWindowHost.host = nil
+	}
+	desktopWindowHost.Unlock()
+	if err != nil {
+		openBrowser(desktopBrowserFallbackURL(launchURL))
+		return
+	}
+	if onClosed != nil {
+		onClosed()
+	}
 }
 
 // trayController manages a pure-Go Win32 notification area icon without CGO or external DLLs.
@@ -332,7 +283,7 @@ func (t *trayController) runLoop() {
 	hInstRet, _, _ := procGetModuleHandleW.Call(0)
 	hInst := windows.Handle(hInstRet)
 
-	className, _ := windows.UTF16PtrFromString("CoveTrayHiddenWindowClass")
+	className, _ := windows.UTF16PtrFromString("MArcTrayHiddenWindowClass")
 	wndProc := syscall.NewCallback(trayWndProc)
 
 	wc := wndClassExW{
@@ -367,7 +318,7 @@ func (t *trayController) runLoop() {
 	t.hwnd = hwnd
 	t.mu.Unlock()
 
-	hIcon, customIcon := createCoveTrayIcon()
+	hIcon, customIcon := createMArcTrayIcon()
 	defer func() {
 		if customIcon && hIcon != 0 {
 			_, _, _ = procDestroyIcon.Call(uintptr(hIcon))
@@ -453,9 +404,9 @@ func showTrayContextMenu(hwnd windows.Handle) {
 	}
 	defer procDestroyMenu.Call(menuRet)
 
-	openLabel, _ := windows.UTF16PtrFromString("打开 Cove 工作台")
+	openLabel, _ := windows.UTF16PtrFromString("打开 MArc 工作台")
 	dirLabel, _ := windows.UTF16PtrFromString("打开数据目录")
-	quitLabel, _ := windows.UTF16PtrFromString("退出 Cove")
+	quitLabel, _ := windows.UTF16PtrFromString("退出 MArc")
 
 	_, _, _ = procAppendMenuW.Call(menuRet, mfString, menuIDOpenUI, uintptr(unsafe.Pointer(openLabel)))
 	_, _, _ = procAppendMenuW.Call(menuRet, mfString, menuIDOpenDataDir, uintptr(unsafe.Pointer(dirLabel)))
@@ -468,10 +419,10 @@ func showTrayContextMenu(hwnd windows.Handle) {
 	_, _, _ = procTrackPopupMenu.Call(menuRet, tpmLeftAlign|tpmBottomAlign|tpmRightButton, uintptr(pt.X), uintptr(pt.Y), 0, uintptr(hwnd), 0)
 }
 
-// loadCoveResourceIcon loads the exact physical-DPI icon from our embedded Win32 RT_GROUP_ICON
+// loadMArcResourceIcon loads the exact physical-DPI icon from our embedded Win32 RT_GROUP_ICON
 // resource (16/20/24/32/40/48/64/96/128/256px) so Windows never blurry-scales the tray or taskbar icon.
 // Returns (handle, shouldDestroy).
-func loadCoveResourceIcon(small bool, shared bool) (windows.Handle, bool) {
+func loadMArcResourceIcon(small bool, shared bool) (windows.Handle, bool) {
 	cxMetric, cyMetric := uintptr(smCxIcon), uintptr(smCyIcon)
 	if small {
 		cxMetric, cyMetric = uintptr(smCxSmIcon), uintptr(smCySmIcon)
@@ -500,10 +451,10 @@ func loadCoveResourceIcon(small bool, shared bool) (windows.Handle, bool) {
 	}
 
 	// Fallback (e.g. `go run` without .syso): decode the embedded 256x256 PNG directly at exact cx x cy.
-	if len(coveTrayIconPNG) > 0 {
+	if len(marcTrayIconPNG) > 0 {
 		hRet, _, _ := procCreateIconFromResourceEx.Call(
-			uintptr(unsafe.Pointer(&coveTrayIconPNG[0])),
-			uintptr(len(coveTrayIconPNG)),
+			uintptr(unsafe.Pointer(&marcTrayIconPNG[0])),
+			uintptr(len(marcTrayIconPNG)),
 			1,
 			0x00030000,
 			cx,
@@ -519,67 +470,7 @@ func loadCoveResourceIcon(small bool, shared bool) (windows.Handle, bool) {
 	return windows.Handle(defRet), false
 }
 
-// createCoveTrayIcon loads a crisp exact-DPI HICON for the Windows 11 notification area.
-func createCoveTrayIcon() (windows.Handle, bool) {
-	return loadCoveResourceIcon(true, false)
-}
-
-// applyCrispAppWindowIcon finds the newly opened Cove Edge/Chrome --app top-level window
-// and assigns our native multi-resolution Win32 HICONs (ICON_BIG & ICON_SMALL) so the
-// Windows 11 taskbar and titlebar stay razor sharp regardless of browser favicon caching.
-func applyCrispAppWindowIcon() {
-	bigIcon, _ := loadCoveResourceIcon(false, true)
-	smallIcon, _ := loadCoveResourceIcon(true, true)
-	if bigIcon == 0 && smallIcon == 0 {
-		return
-	}
-
-	applyOnce := func() bool {
-		found := false
-		cb := syscall.NewCallback(func(hwnd windows.Handle, _ uintptr) uintptr {
-			vis, _, _ := procIsWindowVisible.Call(uintptr(hwnd))
-			if vis == 0 {
-				return 1
-			}
-			var clsBuf [64]uint16
-			cLen, _, _ := procGetClassNameW.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&clsBuf[0])), uintptr(len(clsBuf)))
-			if cLen == 0 {
-				return 1
-			}
-			cls := windows.UTF16ToString(clsBuf[:cLen])
-			if !strings.HasPrefix(cls, "Chrome_WidgetWin_") {
-				return 1
-			}
-			var titleBuf [256]uint16
-			tLen, _, _ := procGetWindowTextW.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&titleBuf[0])), uintptr(len(titleBuf)))
-			if tLen == 0 {
-				return 1
-			}
-			title := strings.TrimSpace(windows.UTF16ToString(titleBuf[:tLen]))
-			if title == "Cove" || strings.HasPrefix(title, "Cove ") || strings.HasPrefix(title, "● (") && strings.HasSuffix(title, ") Cove") {
-				var res uintptr
-				if bigIcon != 0 {
-					_, _, _ = procSendMessageTimeoutW.Call(uintptr(hwnd), wmSetIcon, iconBig, uintptr(bigIcon), smtoAbortIfHung, 400, uintptr(unsafe.Pointer(&res)))
-				}
-				if smallIcon != 0 {
-					_, _, _ = procSendMessageTimeoutW.Call(uintptr(hwnd), wmSetIcon, iconSmall, uintptr(smallIcon), smtoAbortIfHung, 400, uintptr(unsafe.Pointer(&res)))
-				}
-				found = true
-			}
-			return 1
-		})
-		_, _, _ = procEnumWindows.Call(cb, 0)
-		return found
-	}
-
-	// Poll briefly as Edge spawns and again right after initial page load finishes.
-	for i := 0; i < 12; i++ {
-		time.Sleep(350 * time.Millisecond)
-		if applyOnce() {
-			// Re-apply once more after favicon settling in case Edge swaps it during initial navigation.
-			time.Sleep(1200 * time.Millisecond)
-			_ = applyOnce()
-			return
-		}
-	}
+// createMArcTrayIcon loads a crisp exact-DPI HICON for the Windows 11 notification area.
+func createMArcTrayIcon() (windows.Handle, bool) {
+	return loadMArcResourceIcon(true, false)
 }

@@ -292,10 +292,19 @@ export const LeadWorkersStrip: React.FC<LeadWorkersStripProps> = ({
                     </div>
 
                     {w.latestSummary && (
-                      <div className="text-[12px] truncate" style={{ color: 'var(--text-secondary)' }}>
-                        {w.latestSummary}
+                      <div className="text-[11px] truncate" style={{ color: 'var(--text-muted)' }}>
+                        Worker 自述：{w.latestSummary}
                       </div>
                     )}
+                    {w.changedPaths?.length ? (
+                      <div className="text-[11px] truncate" style={{ color: 'var(--text-secondary)' }} title={w.changedPaths.join('\n')}>
+                        Git 确认未提交：{w.changedPaths.slice(0, 3).join('、')}{w.changedPaths.length > 3 ? ` 等 ${w.changedPaths.length} 个文件` : ''}
+                      </div>
+                    ) : !running ? (
+                      <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                        {w.gitStatusAvailable ? 'Git 状态：没有未提交改动' : 'Git 状态：未取得，无法核实改动'}
+                      </div>
+                    ) : null}
                   </div>
 
                   <button

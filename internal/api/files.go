@@ -737,11 +737,11 @@ func (s *Server) readFileFromGitBranches(ctx context.Context, repoRoot, normRel 
 	if err != nil || len(branches) == 0 {
 		return WorkspaceFileContent{}, false
 	}
-	// Prioritize cove/* and feature/* branches first.
+	// Prioritize current and legacy product branches, then feature branches.
 	sort.SliceStable(branches, func(i, j int) bool {
 		score := func(b string) int {
 			switch {
-			case strings.HasPrefix(b, "cove/"):
+			case strings.HasPrefix(b, "marc/") || strings.HasPrefix(b, "cove/"):
 				return 0
 			case strings.HasPrefix(b, "feature/") || strings.HasPrefix(b, "feat/"):
 				return 1

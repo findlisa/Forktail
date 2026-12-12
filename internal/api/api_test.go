@@ -18,11 +18,11 @@ import (
 
 	"github.com/coder/websocket"
 
-	"cove/internal/chat"
-	"cove/internal/config"
-	"cove/internal/git"
-	"cove/internal/pty"
-	"cove/internal/store"
+	"marc/internal/chat"
+	"marc/internal/config"
+	"marc/internal/git"
+	"marc/internal/pty"
+	"marc/internal/store"
 )
 
 func setupTestServer(t *testing.T) (*httptest.Server, string, func()) {

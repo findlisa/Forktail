@@ -1,8 +1,9 @@
-module cove
+module marc
 
 go 1.27.5
 
 require (
+	github.com/Burakuslendera/mullion v0.0.3 // indirect
 	github.com/coder/websocket v1.8.16 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect

@@ -1,4 +1,4 @@
-//go:build !cove_web && !cove_app
+//go:build !marc_web && !marc_app
 
 package main
 

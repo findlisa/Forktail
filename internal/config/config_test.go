@@ -33,8 +33,8 @@ func TestManagerDefaultsAndPersistence(t *testing.T) {
 	if !cfg.AutoOpenBrowser {
 		t.Fatalf("expected autoOpenBrowser=true")
 	}
-	if cfg.DefaultPermissionMode != "bypassPermissions" {
-		t.Fatalf("expected defaultPermissionMode=bypassPermissions, got %q", cfg.DefaultPermissionMode)
+	if cfg.DefaultPermissionMode != "default" {
+		t.Fatalf("expected defaultPermissionMode=default, got %q", cfg.DefaultPermissionMode)
 	}
 	if !cfg.LeadStrictOrchestration {
 		t.Fatalf("expected leadStrictOrchestration=true by default")
@@ -133,8 +133,8 @@ func TestConfigLegacyUpgradeAndLeadStrictToggle(t *testing.T) {
 		t.Fatalf("NewManager legacy: %v", err)
 	}
 	cfg := mgr.Get()
-	if cfg.DefaultPermissionMode != "bypassPermissions" {
-		t.Fatalf("expected legacy defaultPermissionMode=bypassPermissions, got %q", cfg.DefaultPermissionMode)
+	if cfg.DefaultPermissionMode != "default" {
+		t.Fatalf("expected legacy defaultPermissionMode=default, got %q", cfg.DefaultPermissionMode)
 	}
 	if !cfg.LeadStrictOrchestration {
 		t.Fatalf("expected legacy leadStrictOrchestration=true")

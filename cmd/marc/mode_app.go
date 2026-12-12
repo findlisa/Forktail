@@ -1,4 +1,4 @@
-//go:build cove_app
+//go:build marc_app
 
 package main
 

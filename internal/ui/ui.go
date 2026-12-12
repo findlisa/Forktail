@@ -14,24 +14,24 @@ var embeddedFS embed.FS
 // explicitContentTypes maps static web asset extensions to standard MIME types so
 // broken Windows Registry mappings (e.g., .js -> text/plain) can never block ES modules.
 var explicitContentTypes = map[string]string{
-	".js":    "application/javascript; charset=utf-8",
-	".mjs":   "application/javascript; charset=utf-8",
-	".css":   "text/css; charset=utf-8",
-	".html":  "text/html; charset=utf-8",
-	".htm":   "text/html; charset=utf-8",
-	".svg":   "image/svg+xml",
+	".js":          "application/javascript; charset=utf-8",
+	".mjs":         "application/javascript; charset=utf-8",
+	".css":         "text/css; charset=utf-8",
+	".html":        "text/html; charset=utf-8",
+	".htm":         "text/html; charset=utf-8",
+	".svg":         "image/svg+xml",
 	".json":        "application/json; charset=utf-8",
 	".webmanifest": "application/manifest+json; charset=utf-8",
 	".map":         "application/json; charset=utf-8",
-	".wasm":  "application/wasm",
-	".png":   "image/png",
-	".jpg":   "image/jpeg",
-	".jpeg":  "image/jpeg",
-	".webp":  "image/webp",
-	".gif":   "image/gif",
-	".ico":   "image/x-icon",
-	".woff2": "font/woff2",
-	".woff":  "font/woff",
+	".wasm":        "application/wasm",
+	".png":         "image/png",
+	".jpg":         "image/jpeg",
+	".jpeg":        "image/jpeg",
+	".webp":        "image/webp",
+	".gif":         "image/gif",
+	".ico":         "image/x-icon",
+	".woff2":       "font/woff2",
+	".woff":        "font/woff",
 }
 
 // ContentTypeForPath returns the canonical Content-Type for known web asset extensions.
@@ -89,7 +89,7 @@ func HandlerWithFS(sub fs.FS) http.Handler {
 		if err != nil {
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = w.Write([]byte("Cove UI bundle is not built yet. Run scripts/build-win.ps1 or pnpm --dir web build."))
+			_, _ = w.Write([]byte("MArc 界面资源尚未构建。请运行 scripts/build-win.ps1 或 pnpm --dir web build。"))
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")

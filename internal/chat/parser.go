@@ -27,7 +27,7 @@ type Action struct {
 	Label           string `json:"label"`
 	Description     string `json:"description,omitempty"`
 	Style           string `json:"style"` // primary | secondary | ghost
-	Kind            string `json:"kind"`  // set_permission_and_reply | reply | switch_terminal | open_worker
+	Kind            string `json:"kind"`  // set_permission_and_reply | reply | open_worker
 	PermissionMode  string `json:"permissionMode,omitempty"`
 	ReplyText       string `json:"replyText,omitempty"`
 	WorkerSessionID string `json:"workerSessionId,omitempty"`
@@ -163,18 +163,18 @@ type ParseResult struct {
 
 // StreamParser incrementally parses CLI JSON-lines or plain text lines into Chat cards.
 type StreamParser struct {
-	kind                  string
-	stepSeq               int
-	taskSeq               int
-	seenTextStream        bool
-	seenThinkingStream    bool
-	needsParagraphBreak   bool
-	activeThinkingStepID  string
-	thinkingBuf           strings.Builder
-	codexItemText         map[string]string
-	codexReasoningText    map[string]string
-	codexMessageStarted   bool
-	todos                 []TodoItem
+	kind                 string
+	stepSeq              int
+	taskSeq              int
+	seenTextStream       bool
+	seenThinkingStream   bool
+	needsParagraphBreak  bool
+	activeThinkingStepID string
+	thinkingBuf          strings.Builder
+	codexItemText        map[string]string
+	codexReasoningText   map[string]string
+	codexMessageStarted  bool
+	todos                []TodoItem
 }
 
 // NewStreamParser creates a line parser for the given adapter kind.
@@ -1079,12 +1079,6 @@ func PermissionDenialActions() []Action {
 			PermissionMode: "acceptEdits",
 			ReplyText:      "已允许编辑文件，请继续（暂不执行危险命令）。",
 		},
-		{
-			ID:    "open-terminal",
-			Label: "切到原始终端手动运行",
-			Style: "ghost",
-			Kind:  "switch_terminal",
-		},
 	}
 }
 
@@ -1146,14 +1140,14 @@ func DetectPermissionDeniedText(content, stderr, currentPermissionMode string) b
 }
 
 var (
-	choiceCueRe       = regexp.MustCompile(`(?i)(需要你操作|任选其一|请选择|你可以选择|请确认|选择以下|以下方案|以下选项|供你选择|你希望|你想让我|choose one|select one|pick one|please choose|please select|which option|how would you like to proceed|next step.*choose|options\s*[:：])`)
-	nextStepCueRe     = regexp.MustCompile(`(?i)(下一步可选|下一步建议|下一步可以|下一步方向|下一步\s*[:：]|接下来可以|接下来可选|接下来建议|可选方向|可选下一步|建议下一步|后续可选|可继续推进|next steps?\s*[:：]|suggested next|you can also)`)
-	numberedRe        = regexp.MustCompile(`^(?:(\d+)[.)、]|([①②③④⑤⑥])|[（(](\d+)[）)]|([A-Fa-f])[.)、])\s*(.+)$`)
-	inlineCircledRe   = regexp.MustCompile(`[①②③④⑤⑥]`)
-	inlineParenNumRe  = regexp.MustCompile(`[（(]([1-6])[）)]`)
+	choiceCueRe        = regexp.MustCompile(`(?i)(需要你操作|任选其一|请选择|你可以选择|请确认|选择以下|以下方案|以下选项|供你选择|你希望|你想让我|choose one|select one|pick one|please choose|please select|which option|how would you like to proceed|next step.*choose|options\s*[:：])`)
+	nextStepCueRe      = regexp.MustCompile(`(?i)(下一步可选|下一步建议|下一步可以|下一步方向|下一步\s*[:：]|接下来可以|接下来可选|接下来建议|可选方向|可选下一步|建议下一步|后续可选|可继续推进|next steps?\s*[:：]|suggested next|you can also)`)
+	numberedRe         = regexp.MustCompile(`^(?:(\d+)[.)、]|([①②③④⑤⑥])|[（(](\d+)[）)]|([A-Fa-f])[.)、])\s*(.+)$`)
+	inlineCircledRe    = regexp.MustCompile(`[①②③④⑤⑥]`)
+	inlineParenNumRe   = regexp.MustCompile(`[（(]([1-6])[）)]`)
 	inlineDigitParenRe = regexp.MustCompile(`(?:^|[\s；;，,])([1-6])[.)]\s+`)
-	inlineLetterRe    = regexp.MustCompile(`(?:^|[\s；;，,])([A-Fa-f])[.)、]\s+`)
-	markdownBold      = regexp.MustCompile(`\*\*([^*]+)\*\*`)
+	inlineLetterRe     = regexp.MustCompile(`(?:^|[\s；;，,])([A-Fa-f])[.)、]\s+`)
+	markdownBold       = regexp.MustCompile(`\*\*([^*]+)\*\*`)
 )
 
 func circledDigitValue(s string) int {
@@ -1418,10 +1412,7 @@ func ExtractChoiceActions(content string) []Action {
 			NonBlocking: isNonBlocking,
 		}
 		if strings.Contains(lower, "原始终端") || (strings.Contains(lower, "终端") && strings.Contains(lower, "手动")) || strings.Contains(lower, "run manually") {
-			act.Kind = "switch_terminal"
-			act.Style = "ghost"
-			act.ReplyText = ""
-			act.NonBlocking = false
+			continue
 		} else if (strings.Contains(lower, "允许") || strings.Contains(lower, "授予") || strings.Contains(lower, "放行") || strings.Contains(lower, "allow")) &&
 			(strings.Contains(lower, "bash") || strings.Contains(lower, "命令") || strings.Contains(lower, "权限") || strings.Contains(lower, "bypass")) {
 			act.Kind = "set_permission_and_reply"

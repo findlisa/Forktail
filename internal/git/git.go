@@ -57,6 +57,14 @@ type DiffResult struct {
 	Untracked bool   `json:"untracked"`
 }
 
+// MergeReadiness is a non-mutating assessment for merging a worktree branch into the repo root.
+type MergeReadiness struct {
+	CanMerge     bool   `json:"canMerge"`
+	SourceBranch string `json:"sourceBranch"`
+	TargetBranch string `json:"targetBranch"`
+	Reason       string `json:"reason,omitempty"`
+}
+
 // Manager invokes git via exec.CommandContext with explicit argument slices.
 type Manager struct {
 	gitPathFunc func() string
@@ -357,6 +365,160 @@ func (m *Manager) RemoveWorktree(ctx context.Context, repoRoot, worktreePath str
 	}
 	_, _, _ = m.run(ctx, repoRoot, "worktree", "prune")
 	return nil
+}
+
+// safeRelativeFile resolves a user-provided path without allowing it to escape a worktree.
+func safeRelativeFile(worktreePath, relPath string) (string, string, error) {
+	relPath = strings.TrimSpace(strings.ReplaceAll(relPath, "\\", "/"))
+	if relPath == "" || filepath.IsAbs(filepath.FromSlash(relPath)) || filepath.VolumeName(filepath.FromSlash(relPath)) != "" {
+		return "", "", errors.New("file path must be relative to the worktree")
+	}
+	clean := filepath.Clean(filepath.FromSlash(relPath))
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
+		return "", "", errors.New("file path escapes worktree directory")
+	}
+	absRoot, err := filepath.Abs(worktreePath)
+	if err != nil {
+		return "", "", err
+	}
+	absPath, err := filepath.Abs(filepath.Join(absRoot, clean))
+	if err != nil {
+		return "", "", err
+	}
+	relCheck, err := filepath.Rel(absRoot, absPath)
+	if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(os.PathSeparator)) || filepath.IsAbs(relCheck) {
+		return "", "", errors.New("file path escapes worktree directory")
+	}
+	return filepath.ToSlash(clean), absPath, nil
+}
+
+// RestoreFile discards a single file's staged and unstaged changes from HEAD. Untracked files are removed.
+func (m *Manager) RestoreFile(ctx context.Context, worktreePath, relPath string) error {
+	cleanRel, absPath, err := safeRelativeFile(worktreePath, relPath)
+	if err != nil {
+		return err
+	}
+	changes, err := m.ListChanges(ctx, worktreePath)
+	if err != nil {
+		return err
+	}
+	var selected *FileChange
+	for i := range changes {
+		if filepath.ToSlash(changes[i].Path) == cleanRel {
+			selected = &changes[i]
+			break
+		}
+	}
+	if selected == nil {
+		return fmt.Errorf("%q is not currently changed", cleanRel)
+	}
+	if selected.Untracked {
+		// Do not follow symlinks in parent components when deleting untracked files.
+		root, err := filepath.Abs(worktreePath)
+		if err != nil {
+			return err
+		}
+		parts := strings.Split(cleanRel, "/")
+		current := root
+		for _, part := range parts[:len(parts)-1] {
+			current = filepath.Join(current, part)
+			info, statErr := os.Lstat(current)
+			if statErr != nil {
+				return statErr
+			}
+			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+				return errors.New("refusing to remove a file through a symlink or non-directory parent")
+			}
+		}
+		info, statErr := os.Lstat(absPath)
+		if statErr != nil {
+			return statErr
+		}
+		if info.IsDir() {
+			return errors.New("refusing to remove a directory as a file")
+		}
+		return os.Remove(absPath)
+	}
+	_, stderr, err := m.run(ctx, worktreePath, "restore", "--source=HEAD", "--staged", "--worktree", "--", ":(literal)"+cleanRel)
+	if err != nil {
+		return fmt.Errorf("git restore failed: %s", strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// AssessMerge checks whether a worktree branch can be safely fast-forwarded into the repo root.
+func (m *Manager) AssessMerge(ctx context.Context, repoRoot, worktreePath string) MergeReadiness {
+	result := MergeReadiness{}
+	rootStatus, _, err := m.run(ctx, repoRoot, "status", "--porcelain=v1", "-uall")
+	if err != nil {
+		result.Reason = "无法读取项目目录的 Git 状态"
+		return result
+	}
+	if strings.TrimSpace(rootStatus) != "" {
+		result.Reason = "项目目录有未提交改动，请先处理后再合并"
+		return result
+	}
+	worktreeStatus, _, err := m.run(ctx, worktreePath, "status", "--porcelain=v1", "-uall")
+	if err != nil {
+		result.Reason = "无法读取 Worktree 的 Git 状态"
+		return result
+	}
+	if strings.TrimSpace(worktreeStatus) != "" {
+		result.Reason = "Worktree 有未提交改动；请先提交这些改动或保留分支单独处理"
+		return result
+	}
+	if branch, _, branchErr := m.run(ctx, repoRoot, "rev-parse", "--abbrev-ref", "HEAD"); branchErr == nil {
+		result.TargetBranch = strings.TrimSpace(branch)
+	}
+	if branch, _, branchErr := m.run(ctx, worktreePath, "rev-parse", "--abbrev-ref", "HEAD"); branchErr == nil {
+		result.SourceBranch = strings.TrimSpace(branch)
+	}
+	if result.TargetBranch == "" || result.TargetBranch == "HEAD" {
+		result.Reason = "项目目录当前处于 detached HEAD，无法合并"
+		return result
+	}
+	if result.SourceBranch == "" || result.SourceBranch == "HEAD" {
+		result.Reason = "Worktree 当前处于 detached HEAD，无法合并"
+		return result
+	}
+	if result.SourceBranch == result.TargetBranch {
+		result.Reason = "源分支与项目当前分支相同"
+		return result
+	}
+	rootHead, _, err := m.run(ctx, repoRoot, "rev-parse", "HEAD")
+	if err != nil {
+		result.Reason = "无法读取项目目录当前提交"
+		return result
+	}
+	sourceHead, _, err := m.run(ctx, worktreePath, "rev-parse", "HEAD")
+	if err != nil {
+		result.Reason = "无法读取 Worktree 当前提交"
+		return result
+	}
+	if strings.TrimSpace(rootHead) == strings.TrimSpace(sourceHead) {
+		result.Reason = "Worktree 没有可合并的新提交"
+		return result
+	}
+	base, _, err := m.run(ctx, repoRoot, "merge-base", strings.TrimSpace(rootHead), strings.TrimSpace(sourceHead))
+	if err != nil || strings.TrimSpace(base) != strings.TrimSpace(rootHead) {
+		result.Reason = "两个分支已经分叉，当前只能安全快进的合并方式不适用"
+		return result
+	}
+	result.CanMerge = true
+	return result
+}
+
+// MergeFastForward merges the worktree branch into the currently checked out project branch.
+func (m *Manager) MergeFastForward(ctx context.Context, repoRoot, worktreePath string) (MergeReadiness, error) {
+	readiness := m.AssessMerge(ctx, repoRoot, worktreePath)
+	if !readiness.CanMerge {
+		return readiness, errors.New(readiness.Reason)
+	}
+	_, stderr, err := m.run(ctx, repoRoot, "merge", "--ff-only", readiness.SourceBranch)
+	if err != nil {
+		return readiness, fmt.Errorf("git 快进合并失败：%s", strings.TrimSpace(stderr))
+	}
+	return readiness, nil
 }
 
 // PruneWorktrees removes stale administrative metadata for deleted worktree directories.
