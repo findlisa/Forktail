@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import {
   AlertCircle,
   ArrowUpRight,
+  BookOpen,
   Check,
   ChevronDown,
   ChevronRight,
@@ -10,12 +11,16 @@ import {
   Eye,
   FileCode2,
   FileText,
+  GitBranch,
+  Globe,
   Image as ImageIcon,
   Lightbulb,
   Loader2,
+  Minimize2,
   PenLine,
   Search,
   ShieldCheck,
+  SquareTerminal,
   Terminal as TermIcon,
   Undo2,
   Wrench,
@@ -32,6 +37,7 @@ import type {
   MessageUsage,
   Session,
   Step,
+  TimelineStyle,
 } from '../types';
 import { MarkdownView } from './MarkdownView';
 import { LinkifiedText } from './LinkText';
@@ -39,6 +45,7 @@ import { ModelIcon } from './ModelIcon';
 import { parseLeadingSlashCommand } from './slashCommands';
 
 interface ChatPaneProps {
+  timelineStyle?: TimelineStyle;
   session: Session;
   adapter?: AdapterStatus;
   messages: ChatMessage[];
@@ -92,6 +99,7 @@ function deduplicateVisibleSteps(rawSteps: Step[]): Step[] {
       const nextElapsed = Math.max(cur.elapsedSeconds || 0, raw.elapsedSeconds || 0);
       out[idx] = {
         ...cur,
+        textOffset: cur.textOffset ?? raw.textOffset,
         name: cur.name || raw.name,
         input: cur.input || raw.input,
         output: cur.output || raw.output,
@@ -103,7 +111,7 @@ function deduplicateVisibleSteps(rawSteps: Step[]): Step[] {
     }
 
     // 2. Drop legacy heartbeat / bare running duplicates when a matching step with the same tool name already exists.
-    if (isHeartbeatId || isBareRunning) {
+    if (isHeartbeatId || (isBareRunning && raw.textOffset == null)) {
       let matchIdx = -1;
       if (nameLower) {
         for (let i = out.length - 1; i >= 0; i--) {
@@ -308,23 +316,37 @@ function formatStepInput(st: Step): FormattedStepInput | null {
   return { raw: decodeHtmlUnicodeEscapes(st.input) };
 }
 
-type SemanticStepKind = 'thought' | 'read' | 'search' | 'edit' | 'command' | 'worker' | 'tool';
+type SemanticStepKind = 'compact' | 'thought' | 'read' | 'web_search' | 'search' | 'edit' | 'command' | 'worker' | 'tool';
 
 function classifyStepKind(st: Step, formatted: FormattedStepInput | null): SemanticStepKind {
   const nameLower = (st.name || '').trim().toLowerCase();
   const kindLower = (st.kind || '').trim().toLowerCase();
+  if (kindLower === 'compact' || nameLower === 'compact' || nameLower === 'context_compaction') {
+    return 'compact';
+  }
   if (kindLower === 'thought' || nameLower === 'thinking' || nameLower === 'reasoning' || nameLower === 'thought') {
     return 'thought';
   }
   const cmd = formatted?.command || '';
   if (
-    /\bcove(?:\.exe)?\s+worker\s+spawn\b/i.test(cmd) ||
+    /\b(?:marc|cove)(?:\.exe)?["\x27]?\s+worker\s+(?:spawn|start)\b/i.test(cmd) ||
     nameLower.includes('spawn_worker') ||
     nameLower === 'subagent' ||
     nameLower === 'agent' ||
     nameLower === 'task'
   ) {
     return 'worker';
+  }
+  if (
+    nameLower === 'web_search' ||
+    nameLower === 'websearch' ||
+    nameLower === 'search_web' ||
+    nameLower === 'webfetch' ||
+    nameLower === 'web_fetch' ||
+    nameLower === 'fetch_url' ||
+    nameLower === 'google_search'
+  ) {
+    return 'web_search';
   }
   if (
     nameLower === 'read' ||
@@ -340,8 +362,6 @@ function classifyStepKind(st: Step, formatted: FormattedStepInput | null): Seman
     nameLower === 'glob' ||
     nameLower === 'find' ||
     nameLower === 'search' ||
-    nameLower === 'search_web' ||
-    nameLower === 'websearch' ||
     nameLower === 'ripgrep'
   ) {
     return 'search';
@@ -378,6 +398,269 @@ function extractWorkerSpawnLabel(cmd?: string, fallback?: string): string {
     if (found) return found;
   }
   return fallback || '子 Worker';
+}
+
+const ACTION_ICON_PRIORITY: Record<SemanticStepKind, number> = {
+  edit: 1,
+  worker: 2,
+  command: 3,
+  read: 4,
+  web_search: 5,
+  search: 6,
+  tool: 7,
+  thought: 8,
+  compact: 9,
+};
+
+function actionVerbLabel(kind: SemanticStepKind, live: boolean): string {
+  if (live) {
+    switch (kind) {
+      case 'edit':
+        return '正在编辑文件';
+      case 'worker':
+        return '正在运行子 Worker';
+      case 'command':
+        return '正在运行命令';
+      case 'read':
+        return '正在读取文件';
+      case 'web_search':
+        return '正在搜索网页';
+      case 'search':
+        return '正在检索代码';
+      case 'thought':
+        return '正在思考';
+      case 'compact':
+        return '正在压缩上下文';
+      default:
+        return '正在执行工具';
+    }
+  }
+  switch (kind) {
+    case 'edit':
+      return '编辑了文件';
+    case 'worker':
+      return '派发了子 Worker';
+    case 'command':
+      return '运行了命令';
+    case 'read':
+      return '已读取文件';
+    case 'web_search':
+      return '已搜索网页';
+    case 'search':
+      return '检索了代码';
+    case 'thought':
+      return '已思考';
+    case 'compact':
+      return '上下文已自动压缩';
+    default:
+      return '调用了工具';
+  }
+}
+
+interface ActionGroupMeta {
+  label: string;
+  dominantKind: SemanticStepKind;
+  hasError: boolean;
+  hasRunning: boolean;
+  activeStep: Step | null;
+}
+
+const shortAction: Record<SemanticStepKind, string> = {
+  read: '读取', edit: '编辑', search: '检索', web_search: '搜索网页',
+  command: '运行', worker: '派发', thought: '思考', tool: '调用工具', compact: '压缩',
+};
+
+function summarizeActionGroup(steps: Step[], isLiveGroup: boolean, style: TimelineStyle): ActionGroupMeta {
+  const counts = new Map<SemanticStepKind, number>();
+  const runningKinds = new Set<SemanticStepKind>();
+  let dominantKind: SemanticStepKind = 'tool';
+  let bestPriority = 999;
+  let hasError = false;
+  let hasCommandError = false;
+  let hasRunning = false;
+  let activeStep: Step | null = null;
+
+  for (const st of steps) {
+    const k = classifyStepKind(st, formatStepInput(st));
+    counts.set(k, (counts.get(k) ?? 0) + 1);
+    const p = ACTION_ICON_PRIORITY[k] ?? 99;
+    if (p < bestPriority) {
+      bestPriority = p;
+      dominantKind = k;
+    }
+    if (st.status === 'error') {
+      hasError = true;
+      if (k === 'command') hasCommandError = true;
+    }
+    if (st.status === 'running') {
+      hasRunning = true;
+      runningKinds.add(k);
+      activeStep = st;
+    }
+  }
+
+  // Prefer concrete actions over thinking when both occur in a group.
+  const seenKinds = [...counts.keys()];
+  const nonThoughtKinds = seenKinds.filter((k) => k !== 'thought');
+  const displayKinds = nonThoughtKinds.length > 0 ? nonThoughtKinds : seenKinds;
+
+  let phrases: string[];
+  if (isLiveGroup && hasRunning && !hasError) {
+    phrases = [...runningKinds].map((k) => actionVerbLabel(k, true));
+  } else {
+    phrases = displayKinds.map((k) => {
+      if (k === 'command' && hasCommandError) {
+        return '命令执行失败';
+      }
+      if (style === 'compact') return shortAction[k];
+      if (style === 'counts') return shortAction[k] + ' ' + counts.get(k) + ' 次';
+      return actionVerbLabel(k, false);
+    });
+    if (hasError && !hasCommandError) {
+      phrases.push('执行出错');
+    }
+  }
+
+  return {
+    label: phrases.length > 0 ? phrases.join(' · ') : `执行了 ${steps.length} 个步骤`,
+    dominantKind,
+    hasError,
+    hasRunning,
+    activeStep,
+  };
+}
+
+function renderActionGroupIcon(kind: SemanticStepKind, hasError: boolean): React.ReactNode {
+  const iconProps = { size: 15, strokeWidth: 1.65, className: 'shrink-0' };
+  if (hasError) {
+    return <AlertCircle {...iconProps} style={{ color: 'var(--status-err)' }} />;
+  }
+  switch (kind) {
+    case 'edit':
+      return <PenLine {...iconProps} />;
+    case 'worker':
+      return <GitBranch {...iconProps} />;
+    case 'command':
+      return <SquareTerminal {...iconProps} />;
+    case 'read':
+      return <BookOpen {...iconProps} />;
+    case 'web_search':
+      return <Globe {...iconProps} />;
+    case 'search':
+      return <Search {...iconProps} />;
+    case 'thought':
+      return <Lightbulb {...iconProps} />;
+    case 'compact':
+      return <Minimize2 {...iconProps} />;
+    default:
+      return <Wrench {...iconProps} />;
+  }
+}
+
+function formatLiveStepHint(st: Step): string {
+  const formatted = formatStepInput(st);
+  const k = classifyStepKind(st, formatted);
+  if (k === 'read' && formatted?.filePath) return `读取 ${formatted.filePath}`;
+  if (k === 'edit' && formatted?.filePath) return `编辑 ${formatted.filePath}`;
+  if (k === 'worker') return `派发子 Worker ${extractWorkerSpawnLabel(formatted?.command, formatted?.subtitle || st.name)}`;
+  if (k === 'command') {
+    const cmd = (formatted?.command || formatted?.raw || st.name || '').replace(/\s+/g, ' ').trim();
+    return cmd ? `$ ${cmd}` : '正在执行命令…';
+  }
+  if (k === 'web_search' || k === 'search') {
+    const q = formatted?.pattern || formatted?.raw || st.name;
+    return `搜索 ${q}`;
+  }
+  if (k === 'thought') return '思考中…';
+  return formatted?.subtitle || formatted?.raw || st.name || '执行中…';
+}
+
+function CompactionRow({ summary, running, createdAt }: {
+  summary: string;
+  running?: boolean;
+  createdAt?: number;
+}) {
+  const [open, setOpen] = useState(false);
+  const hasSummary = Boolean(summary?.trim());
+  return (
+    <div>
+      <button
+        type="button"
+        disabled={!hasSummary}
+        onClick={() => setOpen((prev) => !prev)}
+        aria-expanded={hasSummary ? open : undefined}
+        className="marc-action-row inline-flex items-center gap-2 px-2 py-1 -ml-2 rounded-lg text-[13.5px] text-left max-w-full enabled:cursor-pointer"
+      >
+        {running ? <Loader2 size={15} className="animate-spin shrink-0" /> : <Minimize2 size={15} strokeWidth={1.65} />}
+        <span>{running ? '正在压缩上下文…' : '上下文已压缩'}</span>
+        {hasSummary && (
+          <span className="marc-action-hint inline-flex items-center gap-1 text-[12px] shrink-0">
+            {createdAt != null && createdAt > 0 && <span>{formatTimestamp(createdAt)} ·</span>}
+            <span>{open ? '收起摘要' : '查看摘要'}</span>
+            <ChevronRight size={12.5} className="marc-action-chevron" />
+          </span>
+        )}
+      </button>
+      {open && hasSummary && (
+        <div
+          className="mt-1.5 ml-[7px] pl-4 border-l py-1 text-[12.5px] leading-relaxed"
+          style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
+        >
+          <MarkdownView content={summary} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+type TimelineBlock =
+  | { kind: 'narrative'; key: string; content: string }
+  | { kind: 'compact'; key: string; step: Step }
+  | { kind: 'action_group'; key: string; steps: Step[] };
+
+function buildTimelineBlocks(cleanContent: string, visibleSteps: Step[]): TimelineBlock[] {
+  const blocks: TimelineBlock[] = [];
+  let blockSeq = 0;
+  if (!visibleSteps.length) {
+    return cleanContent.trim() ? [{ kind: 'narrative', key: 'nar-0', content: cleanContent }] : [];
+  }
+
+  // Older messages lack offsets, so their steps stay together before the prose.
+  const runes = Array.from(cleanContent);
+  const totalRunes = runes.length;
+  let cursor = 0;
+  let pending: Step[] = [];
+
+  const flushPending = () => {
+    if (pending.length === 0) return;
+    blocks.push({ kind: 'action_group', key: `grp-${pending[0].id || blockSeq++}`, steps: pending });
+    pending = [];
+  };
+
+  const emitTextUpTo = (targetOffset: number) => {
+    const clamped = Math.max(cursor, Math.min(totalRunes, targetOffset));
+    if (clamped <= cursor) return;
+    const seg = runes.slice(cursor, clamped).join('');
+    cursor = clamped;
+    if (!seg.trim()) return;
+    flushPending();
+    blocks.push({ kind: 'narrative', key: `nar-${blockSeq++}`, content: seg });
+  };
+
+  for (const st of visibleSteps) {
+    const off = typeof st.textOffset === 'number' ? st.textOffset : cursor;
+    emitTextUpTo(off);
+    if (classifyStepKind(st, null) === 'compact') {
+      flushPending();
+      blocks.push({ kind: 'compact', key: `cmp-${st.id || blockSeq++}`, step: st });
+    } else {
+      pending.push(st);
+    }
+  }
+
+  emitTextUpTo(totalRunes);
+  flushPending();
+  return blocks;
 }
 
 function isRelativeWorkspacePath(p: string): boolean {
@@ -624,6 +907,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   messages,
   diffFiles,
   streamingMessageId,
+  timelineStyle = 'verbs',
   liveProgress,
   leadDisplayName = 'Lead',
   onActionClick,
@@ -1110,25 +1394,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
               if (isSystem) {
                 if (msg.model === 'context-compact') {
-                  return (
-                    <div key={msg.id} className="flex justify-center">
-                      <div
-                        className="w-full max-w-[900px] mx-auto px-1 py-1 space-y-2 text-[12.5px]" style={{ color: 'var(--text-secondary)' }}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span
-                            className="inline-flex items-center gap-1.5 font-medium" style={{ color: 'var(--text-muted)' }}><Check size={13} /><span>上下文已自动压缩</span>
-                          </span>
-                          {msg.createdAt > 0 && (
-                            <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                              {formatTimestamp(msg.createdAt)}
-                            </span>
-                          )}
-                        </div>
-                        <div className="pl-5 text-[12px] leading-[1.65]"><MarkdownView content={msg.content} /></div>
-                      </div>
-                    </div>
-                  );
+                  return <CompactionRow key={msg.id} summary={msg.content} createdAt={msg.createdAt} />;
                 }
                 const openWorkerAction = actions.find((a) => a.kind === 'open_worker');
                 const isFailed = msg.content.includes('执行失败');
@@ -1336,7 +1602,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                 );
               }
 
-              const cleanContent = sanitizeLegacyStreamNoise(msg.content || '');
+              const cleanContent = steps.some((step) => step?.textOffset != null)
+                ? msg.content || ''
+                : sanitizeLegacyStreamNoise(msg.content || '');
               let workerReportWtId = actions.find((a) => a.kind === 'open_worker' && a.worktreeId)?.worktreeId;
               // For auto-woken Lead summaries, inherit the worktreeId from the immediately preceding system worker-done card.
               if (!workerReportWtId && isLead) {
@@ -1363,15 +1631,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
               const totalHunks = turnChanges.reduce((acc, f) => acc + (f.hunks || 0), 0);
               const diffBarOpen = !!expandedDiffTurn[msg.id];
               const visibleSteps = deduplicateVisibleSteps(steps);
-              // Show a short activity trace by default and keep the complete tool details expandable.
-              const stepsOpen = expandedSteps[msg.id] ?? false;
-              const processSteps: { step: Step; index: number }[] = stepsOpen
-                ? visibleSteps.map((step, index) => ({ step, index }))
-                : visibleSteps
-                    .map((step, index) => ({ step, index }))
-                    .filter(({ step }) => classifyStepKind(step, formatStepInput(step)) !== 'thought')
-                    .slice(-4);
-              const hasHiddenSteps = !stepsOpen && processSteps.length < visibleSteps.length;
+              const timelineBlocks = buildTimelineBlocks(cleanContent, visibleSteps);
               const activeRunningStep = (() => {
                 for (let i = visibleSteps.length - 1; i >= 0; i--) {
                   if (visibleSteps[i].status === 'running') return visibleSteps[i];
@@ -1386,14 +1646,14 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                 Math.floor(activeRunningStep?.elapsedSeconds || 0),
               );
               const activeToolName = liveProgress?.toolName || activeRunningStep?.name || '';
-              const activeStatusText =
-                activeToolName && !/^(thinking|reasoning)$/i.test(activeToolName)
-                  ? `正在执行 ${activeToolName}`
-                  : '正在思考...';
+              const hasHeartbeat = Boolean(liveProgress?.heartbeat || activeRunningStep?.heartbeat);
+              const runningMetaParts: string[] = [];
+              if (hasHeartbeat) runningMetaParts.push('心跳正常');
+              runningMetaParts.push(`已运行 ${formatElapsedSeconds(effectiveElapsedSec)}`);
               const diffByPathLower = new Map(diffFiles.map((f) => [f.path.toLowerCase(), f]));
 
               return (
-                <article key={msg.id} className="w-full space-y-3">
+                <article key={msg.id} className="w-full space-y-4">
                   {/* Compact subtle header only for Sub-Worker Report cards (zero avatar clutter for normal turns) */}
                   {isWorkerReport && (
                     <div className="flex items-center gap-2 text-[12px]">
@@ -1407,21 +1667,148 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                     </div>
                   )}
 
-                  <div className="space-y-3">
-                    {/* Codex-style conversation activity rows */}
-                    {(isLastStreaming || visibleSteps.length > 0) && (
-                      <div className="w-full">
-                        {processSteps.length > 0 && (
+                  {timelineBlocks.length === 0 && isLastStreaming && (
+                    <div className="py-1 flex items-center gap-2">
+                      <span
+                        className="w-2 h-2 rounded-full animate-pulse-dot shrink-0"
+                        style={{ background: 'var(--accent)' }}
+                      />
+                      <span className="text-[13.5px] cove-shimmer" style={{ color: 'var(--text-secondary)' }}>
+                        {activeToolName ? `正在执行 ${activeToolName}` : '正在思考与规划…'}
+                      </span>
+                      <span className="text-[12px] font-mono" style={{ color: 'var(--text-muted)' }}>
+                        {runningMetaParts.join(' · ')}
+                      </span>
+                    </div>
+                  )}
+
+                  {timelineBlocks.map((block, bIdx) => {
+                    if (block.kind === 'compact') {
+                      return (
+                        <CompactionRow
+                          key={block.key}
+                          running={isLastStreaming && block.step.status === 'running'}
+                          summary={decodeHtmlUnicodeEscapes(block.step.output || '')}
+                        />
+                      );
+                    }
+
+                    if (block.kind === 'narrative') {
+                      const showLiveSpeed = isLastStreaming && bIdx === timelineBlocks.length - 1;
+                      return (
+                        <div key={`${msg.id}:${block.key}`} className="px-0.5">
+                          <MarkdownView content={block.content} />
+                          {showLiveSpeed && (() => {
+                            if (!streamFirstTextRef.current || streamFirstTextRef.current.msgId !== msg.id) {
+                              streamFirstTextRef.current = { msgId: msg.id, startedAt: Date.now() };
+                            }
+                            const estTok = estimateOutputTokens(cleanContent);
+                            const genSec = Math.max(0.25, (nowMs - streamFirstTextRef.current.startedAt) / 1000);
+                            const liveTps = estTok / genSec;
+                            return (
+                              <div
+                                className="mt-2 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[11px] font-mono tabular-nums"
+                                style={{
+                                  background: 'var(--bg-surface)',
+                                  borderColor: 'var(--border)',
+                                  color: 'var(--text-muted)',
+                                }}
+                              >
+                                <Zap size={11} style={{ color: 'var(--accent)' }} />
+                                <span style={{ color: 'var(--accent)' }}>~{liveTps.toFixed(1)} tok/s</span>
+                                <span>·</span>
+                                <span>~{estTok} tok</span>
+                                <span>·</span>
+                                <span>{genSec.toFixed(1)}s</span>
+                              </div>
+                            );
+                          })()}
+                        </div>
+                      );
+                    }
+
+                    // block.kind === 'action_group'
+                    const groupKey = `${msg.id}:${block.key}`;
+                    const isTailBlock = bIdx === timelineBlocks.length - 1;
+                    const groupMeta = summarizeActionGroup(block.steps, isLastStreaming && isTailBlock, timelineStyle);
+                    const isLiveGroup = isLastStreaming && isTailBlock && groupMeta.hasRunning && !groupMeta.hasError;
+                    // Failed groups open automatically unless explicitly toggled.
+                    const groupOpen = expandedSteps[groupKey] ?? groupMeta.hasError;
+                    const liveStepTarget = groupMeta.activeStep;
+                    const liveHint = isLiveGroup && !groupOpen && liveStepTarget ? formatLiveStepHint(liveStepTarget) : '';
+
+                    return (
+                      <div key={groupKey} className="w-full">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedSteps((prev) => ({
+                              ...prev,
+                              [groupKey]: !groupOpen,
+                            }))
+                          }
+                          aria-expanded={groupOpen}
+                          title={groupMeta.label}
+                          data-testid="steps-summary-bar"
+                          className="marc-action-row inline-flex items-center gap-2 px-2 py-1 -ml-2 rounded-lg text-[13.5px] leading-[1.5] cursor-pointer select-none text-left max-w-full"
+                          style={
+                            groupMeta.hasError
+                              ? { color: 'var(--status-err)' }
+                              : isLiveGroup
+                                ? { color: 'var(--text-secondary)' }
+                                : undefined
+                          }
+                        >
+                          {isLiveGroup ? (
+                            <>
+                              <span
+                                className="w-2 h-2 rounded-full animate-pulse-dot shrink-0"
+                                style={{ background: 'var(--accent)' }}
+                              />
+                              <span className="cove-shimmer truncate">{groupMeta.label}</span>
+                              <span className="text-[12px] font-mono shrink-0" style={{ color: 'var(--text-muted)' }}>
+                                {runningMetaParts.join(' · ')}
+                              </span>
+                            </>
+                          ) : (
+                            <>
+                              {renderActionGroupIcon(groupMeta.dominantKind, groupMeta.hasError)}
+                              <span className="truncate">{groupMeta.label}</span>
+                            </>
+                          )}
+                          <span className="marc-action-hint inline-flex items-center gap-1 text-[12px] shrink-0">
+                            <span>{block.steps.length} 步</span>
+                            <ChevronRight size={12.5} className="marc-action-chevron" />
+                          </span>
+                        </button>
+
+                        {/* Quiet 1-line live step hint while running and folded */}
+                        {liveHint && (
                           <div
-                            className={stepsOpen ? 'mt-1.5 ml-1 pl-3 border-l space-y-2' : 'mt-1 space-y-1.5'}
-                            style={stepsOpen ? { borderColor: 'var(--border)' } : undefined}
+                            className="mt-1 ml-[7px] pl-4 border-l text-[12px] font-mono truncate py-0.5"
+                            style={{
+                              borderColor: 'var(--border-strong)',
+                              color: 'var(--text-muted)',
+                            }}
                           >
-                            {processSteps.map(({ step: st, index: sIdx }) => {
+                            {liveHint}
+                          </div>
+                        )}
+
+                        {/* Expanded inline hairline step rail */}
+                        {groupOpen && (
+                          <div
+                            className="mt-1.5 ml-[7px] pl-4 border-l space-y-2 py-0.5"
+                            style={{
+                              borderColor: groupMeta.hasError ? 'var(--status-err)' : 'var(--border-strong)',
+                            }}
+                          >
+                            {block.steps.map((st, sIdx) => {
                               const formatted = formatStepInput(st);
                               const semKind = classifyStepKind(st, formatted);
                               const decodedOutput = st.output ? decodeHtmlUnicodeEscapes(st.output).trim() : '';
-                              const subKey = `${msg.id}:${st.id || sIdx}`;
-                              const isRunningStep = st.status === 'running';
+                              const subKey = `${msg.id}:${st.id || block.key + '-' + sIdx}`;
+                              const isRunningStep = isLastStreaming && st.status === 'running';
                               const isErrorStep = st.status === 'error';
 
                               // 1. Thinking / Reasoning node
@@ -1510,7 +1897,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                               }
 
                               // 3. Search / Grep / Glob node (single clean inline row)
-                              if (semKind === 'search') {
+                              if (semKind === 'search' || semKind === 'web_search') {
                                 return (
                                   <div
                                     key={subKey}
@@ -1523,7 +1910,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                                       <Search size={13} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
                                     )}
                                     <span className="shrink-0" style={{ color: 'var(--text-muted)' }}>
-                                      搜索
+                                      {semKind === 'web_search' ? '搜索网页' : '搜索'}
                                     </span>
                                     <span
                                       className="font-mono text-[11.5px] truncate max-w-[320px]"
@@ -1653,11 +2040,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                               // 6. Terminal / Command node (Codex-style event row; command details stay collapsed)
                               if (semKind === 'command') {
                                 const cmdText = (formatted?.command || formatted?.raw || st.name || '').trim();
-                                const cmdLabel = formatted?.subtitle?.trim() || '运行了命令';
-                                const cmdOpen =
-                                  expandedSubSteps[subKey] !== undefined
-                                    ? expandedSubSteps[subKey]
-                                    : isErrorStep && !!decodedOutput;
+                                const cmdLabel = isErrorStep ? '命令执行失败' : formatted?.subtitle?.trim() || (isRunningStep ? '正在运行命令' : '运行了命令');
+                                const cmdOpen = expandedSubSteps[subKey] ?? isErrorStep;
                                 const canExpand = !!cmdText || !!decodedOutput;
                                 return (
                                   <div key={subKey} className="space-y-1">
@@ -1772,74 +2156,19 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                                 </div>
                               );
                             })}
-
-                          </div>
-                        )}
-                        {(isLastStreaming || stepsOpen || hasHiddenSteps) && (
-                          <div className={`flex items-center gap-2 px-1 text-[12px] ${processSteps.length > 0 ? 'mt-1.5' : 'py-1'}`}>
-                            {isLastStreaming && (
-                              <>
-                                <span
-                                  className="w-2 h-2 rounded-full animate-pulse-dot shrink-0"
-                                  style={{ background: 'var(--accent)' }}
-                                />
-                                <span className="font-medium" style={{ color: 'var(--text-secondary)' }}>
-                                  {activeStatusText}
-                                </span>
-                                <span className="font-mono" style={{ color: 'var(--text-muted)' }}>
-                                  已运行 {formatElapsedSeconds(effectiveElapsedSec)}
-                                </span>
-                              </>
-                            )}
-                            {(stepsOpen || hasHiddenSteps) && (
-                              <button
-                                type="button"
-                                onClick={() => setExpandedSteps((prev) => ({ ...prev, [msg.id]: !stepsOpen }))}
-                                aria-expanded={stepsOpen}
-                                data-testid="steps-summary-bar"
-                                className="ml-auto inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 cursor-pointer hover:bg-[var(--bg-hover)] transition-colors"
-                                style={{ color: 'var(--text-muted)' }}
-                              >
-                                <span>{stepsOpen ? '收起' : `查看全部 ${visibleSteps.length} 步`}</span>
-                                {stepsOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                              </button>
-                            )}
                           </div>
                         )}
                       </div>
-                    )}
+                    );
+                  })}
 
-                  {/* Clean, borderless assistant prose directly on the canvas */}
-                  {cleanContent ? (
-                    <div className="px-0.5">
-                      <MarkdownView content={cleanContent} />
-                      {isLastStreaming && (() => {
-                        if (!streamFirstTextRef.current || streamFirstTextRef.current.msgId !== msg.id) {
-                          streamFirstTextRef.current = { msgId: msg.id, startedAt: Date.now() };
-                        }
-                        const estTok = estimateOutputTokens(cleanContent);
-                        const genSec = Math.max(0.25, (nowMs - streamFirstTextRef.current.startedAt) / 1000);
-                        const liveTps = estTok / genSec;
-                        return (
-                          <div
-                            className="mt-2 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[11px] font-mono tabular-nums"
-                            style={{
-                              background: 'var(--bg-surface)',
-                              borderColor: 'var(--border)',
-                              color: 'var(--text-muted)',
-                            }}
-                          >
-                            <Zap size={11} style={{ color: 'var(--accent)' }} />
-                            <span style={{ color: 'var(--accent)' }}>~{liveTps.toFixed(1)} tok/s</span>
-                            <span>·</span>
-                            <span>~{estTok} tok</span>
-                            <span>·</span>
-                            <span>{genSec.toFixed(1)}s</span>
-                          </div>
-                        );
-                      })()}
+                  {isLastStreaming && timelineBlocks.at(-1)?.kind === 'action_group' && !activeRunningStep && (
+                    <div className="flex items-center gap-2 text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                      <Loader2 size={13} className="animate-spin shrink-0" />
+                      <span>正在生成回复…</span>
+                      <span className="font-mono">{runningMetaParts.join(' · ')}</span>
                     </div>
-                  ) : null}
+                  )}
 
                   {/* Document / Markdown Cards */}
                   {docCards.length > 0 && (
@@ -2118,7 +2447,6 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                       </div>
                     );
                   })()}
-                  </div>
                 </article>
               );
             })}

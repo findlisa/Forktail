@@ -987,6 +987,36 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       })}
                     </div>
 
+                    <div className="border-t px-3.5 py-3" style={{ borderColor: 'var(--border-subtle)' }}>
+                      <div className="text-[13px] font-medium mb-2">对话中的操作摘要</div>
+                      <div role="group" aria-label="操作摘要样式" className="grid grid-cols-3 gap-2">
+                        {([
+                          ['verbs', '自然', '已读取文件 · 运行了命令'],
+                          ['compact', '简洁', '读取 · 运行'],
+                          ['counts', '计数', '读取 2 次 · 运行 1 次'],
+                        ] as const).map(([id, label, example]) => {
+                          const active = (cfg.timelineStyle ?? 'verbs') === id;
+                          return (
+                            <button
+                              key={id}
+                              type="button"
+                              aria-pressed={active}
+                              disabled={saving}
+                              onClick={() => void persistPatch({ timelineStyle: id }, '已更新操作摘要样式')}
+                              className="rounded-lg px-2.5 py-2 text-left cursor-pointer hover:bg-[var(--bg-hover)]"
+                              style={{
+                                background: active ? 'var(--accent-soft)' : undefined,
+                                boxShadow: active ? 'inset 0 0 0 1px var(--accent)' : 'inset 0 0 0 1px var(--border)',
+                              }}
+                            >
+                              <span className="block text-[12.5px] font-medium">{label}</span>
+                              <span className="block mt-1 text-[11px]" style={{ color: 'var(--text-secondary)' }}>{example}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
                     <details className="group border-t" style={{ borderColor: 'var(--border-subtle)' }}>
                       <summary
                         className="px-3.5 py-3 flex items-center justify-between gap-3 cursor-pointer list-none text-[12.5px] font-medium"

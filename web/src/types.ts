@@ -1,6 +1,7 @@
 export type ViewMode = 'chat' | 'terminal';
 export type ThemeMode = 'light' | 'dark';
 export type FontPreset = 'modern' | 'clean' | 'serif' | 'system';
+export type TimelineStyle = 'verbs' | 'compact' | 'counts';
 export type AccentPreset = 'indigo' | 'teal' | 'clay';
 export type PermissionMode = 'plan' | 'default' | 'acceptEdits' | 'bypassPermissions';
 export type EffortLevel = 'low' | 'medium' | 'high';
@@ -67,6 +68,7 @@ export interface CoveConfig {
   userAvatar?: string;
   workerAvatar?: string;
   fontPreset?: FontPreset;
+  timelineStyle?: TimelineStyle;
   accentPreset?: AccentPreset;
   notifyDesktop?: boolean;
   notifySound?: boolean;
@@ -159,8 +161,10 @@ export interface Session {
 }
 
 export interface Step {
+  /** Position in the assistant text, counted in Unicode code points. */
+  textOffset?: number;
   id: string;
-  kind: 'tool' | 'thought' | 'command' | 'info' | 'error' | string;
+  kind: 'tool' | 'thought' | 'command' | 'info' | 'error' | 'compact' | string;
   name: string;
   input?: string;
   output?: string;

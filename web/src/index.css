@@ -484,3 +484,37 @@ textarea::placeholder {
   app-region: no-drag;
   -webkit-app-region: no-drag;
 }
+
+/* Quiet Interleaved Timeline Action / Compaction Row */
+.marc-action-row {
+  color: var(--text-muted);
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+.marc-action-row:hover,
+.marc-action-row:focus-visible,
+.marc-action-row[aria-expanded="true"] {
+  color: var(--text-secondary);
+  background-color: var(--bg-hover);
+}
+
+.marc-action-row .marc-action-hint {
+  opacity: 0;
+  transform: translateX(-2px);
+  transition: opacity 0.14s ease, transform 0.14s ease;
+}
+
+.marc-action-row:hover .marc-action-hint,
+.marc-action-row:focus-visible .marc-action-hint,
+.marc-action-row[aria-expanded="true"] .marc-action-hint {
+  opacity: 1;
+  transform: translateX(0);
+}
+
+.marc-action-row .marc-action-chevron {
+  transition: transform 0.16s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.marc-action-row[aria-expanded="true"] .marc-action-chevron {
+  transform: rotate(90deg);
+}

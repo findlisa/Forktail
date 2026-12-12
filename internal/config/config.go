@@ -48,8 +48,9 @@ type Config struct {
 	LeadAvatar                  string                   `json:"leadAvatar"`
 	UserAvatar                  string                   `json:"userAvatar"`
 	WorkerAvatar                string                   `json:"workerAvatar"`
-	FontPreset                  string                   `json:"fontPreset"`   // modern | clean | serif | system
-	AccentPreset                string                   `json:"accentPreset"` // indigo | teal | clay
+	FontPreset                  string                   `json:"fontPreset"`    // modern | clean | serif | system
+	TimelineStyle               string                   `json:"timelineStyle"` // verbs | compact | counts
+	AccentPreset                string                   `json:"accentPreset"`  // indigo | teal | clay
 	NotifyDesktop               bool                     `json:"notifyDesktop"`
 	NotifySound                 bool                     `json:"notifySound"`
 	NotifyWorkerDone            bool                     `json:"notifyWorkerDone"`
@@ -221,6 +222,7 @@ func DefaultConfig() Config {
 		UserAvatar:              "preset:developer",
 		WorkerAvatar:            "preset:bot",
 		FontPreset:              "modern",
+		TimelineStyle:           "verbs",
 		AccentPreset:            "indigo",
 		NotifyDesktop:           true,
 		NotifySound:             false,
@@ -402,6 +404,11 @@ func normalizeConfig(in Config) Config {
 		in.FontPreset = strings.ToLower(strings.TrimSpace(in.FontPreset))
 	default:
 		in.FontPreset = def.FontPreset
+	}
+	switch in.TimelineStyle {
+	case "verbs", "compact", "counts":
+	default:
+		in.TimelineStyle = def.TimelineStyle
 	}
 	switch strings.ToLower(strings.TrimSpace(in.AccentPreset)) {
 	case "indigo", "teal", "clay":

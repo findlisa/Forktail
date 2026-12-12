@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -1081,6 +1082,7 @@ func (r *Runner) executeTurn(
 	var (
 		mu               sync.Mutex
 		contentBuf       strings.Builder
+		contentRunes     int
 		stderrBuf        strings.Builder
 		steps            []Step
 		cliSessID        string
@@ -1117,6 +1119,23 @@ func (r *Runner) executeTurn(
 	}
 	_ = flushDirty
 
+	appendTextDelta := func(delta string) {
+		if delta == "" {
+			return
+		}
+		mu.Lock()
+		contentBuf.WriteString(delta)
+		contentRunes += utf8.RuneCountInString(delta)
+		mu.Unlock()
+
+		syncLiveState(nil, false)
+		r.emit("chat.delta", map[string]any{
+			"sessionId": sess.ID,
+			"messageId": assistantMsg.ID,
+			"delta":     delta,
+		})
+	}
+
 	upsertStep := func(st Step) {
 		mu.Lock()
 		var snapshot []Step
@@ -1149,6 +1168,12 @@ func (r *Runner) executeTurn(
 			if st.Name == "" {
 				st.Name = "Step"
 			}
+			// Updates keep the position of the first event, even after more text arrives.
+			off := contentRunes
+			if st.TextOffset != nil {
+				off += *st.TextOffset
+			}
+			st.TextOffset = &off
 			steps = append(steps, st)
 		}
 		snapshot = append([]Step(nil), steps...)
@@ -1252,17 +1277,7 @@ func (r *Runner) executeTurn(
 						_, _ = logFile.WriteString("[acp] " + line)
 					}
 				},
-				OnTextDelta: func(delta string) {
-					mu.Lock()
-					contentBuf.WriteString(delta)
-					mu.Unlock()
-					syncLiveState(nil, false)
-					r.emit("chat.delta", map[string]any{
-						"sessionId": sess.ID,
-						"messageId": assistantMsg.ID,
-						"delta":     delta,
-					})
-				},
+				OnTextDelta:   appendTextDelta,
 				OnStepUpsert:  upsertStep,
 				OnTodosUpdate: updateTodos,
 				OnUsage:       recordUsage,
@@ -1401,30 +1416,13 @@ func (r *Runner) executeTurn(
 							"heartbeat":       parsed.Progress.Heartbeat,
 						})
 					}
-					if parsed.TextDelta != "" {
-						mu.Lock()
-						contentBuf.WriteString(parsed.TextDelta)
-						mu.Unlock()
-						syncLiveState(nil, false)
-						r.emit("chat.delta", map[string]any{
-							"sessionId": sess.ID,
-							"messageId": assistantMsg.ID,
-							"delta":     parsed.TextDelta,
-						})
-					}
+					appendTextDelta(parsed.TextDelta)
 					if parsed.ReplaceText != "" {
 						mu.Lock()
-						if strings.TrimSpace(contentBuf.String()) == "" {
-							contentBuf.WriteString(parsed.ReplaceText)
-							mu.Unlock()
-							syncLiveState(nil, false)
-							r.emit("chat.delta", map[string]any{
-								"sessionId": sess.ID,
-								"messageId": assistantMsg.ID,
-								"delta":     parsed.ReplaceText,
-							})
-						} else {
-							mu.Unlock()
+						isEmpty := strings.TrimSpace(contentBuf.String()) == ""
+						mu.Unlock()
+						if isEmpty {
+							appendTextDelta(parsed.ReplaceText)
 						}
 					}
 				}
@@ -1463,9 +1461,9 @@ func (r *Runner) executeTurn(
 	durationMs := time.Since(startedAt).Milliseconds()
 
 	mu.Lock()
-	finalContent := strings.TrimSpace(contentBuf.String())
+	rawContent := contentBuf.String()
 	errText := strings.TrimSpace(stderrBuf.String())
-	finalSteps := append([]Step(nil), steps...)
+	rawSteps := append([]Step(nil), steps...)
 	finalCLISess := cliSessID
 	note := usageNote
 	finalUsage := lastUsage
@@ -1473,6 +1471,7 @@ func (r *Runner) executeTurn(
 	finalActions := append([]Action(nil), streamActions...)
 	mu.Unlock()
 
+	finalContent, finalSteps := NormalizeStepTextOffsets(rawContent, rawSteps)
 	if spec.Kind == "shell" {
 		var sb strings.Builder
 		if finalContent != "" {
@@ -1507,12 +1506,14 @@ func (r *Runner) executeTurn(
 					finalContent = fmt.Sprintf("**Command failed:** %v", waitErr)
 				}
 			} else if errText != "" {
+				endOff := utf8.RuneCountInString(finalContent)
 				finalSteps = append(finalSteps, Step{
-					ID:     "stderr",
-					Kind:   "error",
-					Name:   "stderr",
-					Output: truncateStr(errText, 2000),
-					Status: "error",
+					ID:         "stderr",
+					Kind:       "error",
+					Name:       "stderr",
+					Output:     truncateStr(errText, 2000),
+					Status:     "error",
+					TextOffset: &endOff,
 				})
 			}
 		} else if finalContent == "" && errText != "" {

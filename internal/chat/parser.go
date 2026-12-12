@@ -7,18 +7,43 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
-// Step represents a collapsible tool invocation or execution step inside an assistant message.
+// Step represents a collapsible tool invocation, compaction boundary, or execution step inside an assistant message.
 type Step struct {
 	ID             string  `json:"id"`
-	Kind           string  `json:"kind"` // tool | thought | command | info | error
+	Kind           string  `json:"kind"` // tool | thought | command | info | error | compact
 	Name           string  `json:"name"`
 	Input          string  `json:"input,omitempty"`
 	Output         string  `json:"output,omitempty"`
 	Status         string  `json:"status"` // running | done | error
 	ElapsedSeconds float64 `json:"elapsedSeconds,omitempty"`
 	Heartbeat      bool    `json:"heartbeat,omitempty"`
+	TextOffset     *int    `json:"textOffset,omitempty"` // Rune offset within the event, then within the message once stored.
+}
+
+// NormalizeStepTextOffsets trims leading/trailing whitespace from rawContent and shifts every
+// non-nil Step.TextOffset (measured in Unicode code points / runes) so offsets stay aligned.
+func NormalizeStepTextOffsets(rawContent string, steps []Step) (string, []Step) {
+	trimmedLeft := strings.TrimLeftFunc(rawContent, unicode.IsSpace)
+	leadingRunes := utf8.RuneCountInString(rawContent[:len(rawContent)-len(trimmedLeft)])
+	finalContent := strings.TrimRightFunc(trimmedLeft, unicode.IsSpace)
+	finalRunes := utf8.RuneCountInString(finalContent)
+
+	if len(steps) == 0 {
+		return finalContent, steps
+	}
+	out := make([]Step, len(steps))
+	for i, st := range steps {
+		if st.TextOffset != nil {
+			v := min(finalRunes, max(0, *st.TextOffset-leadingRunes))
+			st.TextOffset = &v
+		}
+		out[i] = st
+	}
+	return finalContent, out
 }
 
 // Action represents a clickable option or permission-approval card attached to an assistant message.
@@ -248,7 +273,25 @@ func (p *StreamParser) parseJSONEvent(obj map[string]any) (ParseResult, bool) {
 	}
 
 	switch evType {
-	case "system", "init", "thread.started", "step_start":
+	case "system", "compact_boundary", "context_compacted", "thread.compacted", "session.compacted", "compaction", "context_compaction":
+		if evType == "system" {
+			switch strings.ToLower(strings.TrimSpace(firstNonEmptyStr(obj, "subtype", "event"))) {
+			case "compact_boundary", "compaction", "context_compacted", "auto_compact", "compact":
+			default:
+				return res, true
+			}
+		}
+		p.stepSeq++
+		p.addStep(&res, Step{
+			ID:     fmt.Sprintf("compact-%d", p.stepSeq),
+			Kind:   "compact",
+			Name:   "上下文已压缩",
+			Output: buildCompactionSummary(obj),
+			Status: "done",
+		})
+		return res, true
+
+	case "init", "thread.started", "step_start":
 		return res, true
 
 	case "stream_event":
@@ -475,26 +518,30 @@ func (p *StreamParser) parseJSONEvent(obj map[string]any) (ParseResult, bool) {
 		}
 		content, _ := msg["content"].([]any)
 		var textParts []string
+		textRunes := 0
 		for _, item := range content {
 			blk, ok := item.(map[string]any)
 			if !ok {
 				continue
 			}
+			offset := textRunes
 			bt, _ := blk["type"].(string)
 			switch bt {
 			case "text":
-				if txt, _ := blk["text"].(string); txt != "" {
+				if txt, _ := blk["text"].(string); txt != "" && !p.seenTextStream {
 					textParts = append(textParts, txt)
+					textRunes += utf8.RuneCountInString(txt) + 1 // newline between blocks
 				}
 			case "thinking":
 				if th, _ := blk["thinking"].(string); th != "" && !p.seenThinkingStream {
 					p.stepSeq++
 					p.addStep(&res, Step{
-						ID:     fmt.Sprintf("thought-%d", p.stepSeq),
-						Kind:   "thought",
-						Name:   "Thinking",
-						Output: truncateStr(th, 2000),
-						Status: "done",
+						TextOffset: &offset,
+						ID:         fmt.Sprintf("thought-%d", p.stepSeq),
+						Kind:       "thought",
+						Name:       "Thinking",
+						Output:     truncateStr(th, 2000),
+						Status:     "done",
 					})
 				}
 			case "tool_use":
@@ -510,16 +557,17 @@ func (p *StreamParser) parseJSONEvent(obj map[string]any) (ParseResult, bool) {
 				inputAny := blk["input"]
 				inputStr := summarizeAny(inputAny, 1000)
 				p.addStep(&res, Step{
-					ID:     id,
-					Kind:   "tool",
-					Name:   name,
-					Input:  inputStr,
-					Status: "running",
+					TextOffset: &offset,
+					ID:         id,
+					Kind:       "tool",
+					Name:       name,
+					Input:      inputStr,
+					Status:     "running",
 				})
 				p.handleToolUseSpecial(name, inputAny, &res)
 			}
 		}
-		if len(textParts) > 0 && !p.seenTextStream {
+		if len(textParts) > 0 {
 			res.TextDelta = strings.Join(textParts, "\n") + "\n"
 		}
 		return res, true
@@ -762,7 +810,8 @@ func (p *StreamParser) parseJSONEvent(obj map[string]any) (ParseResult, bool) {
 			st := "running"
 			if evType == "item.completed" {
 				st = "done"
-				if code, ok := item["exit_code"].(float64); ok && code != 0 {
+				status := firstNonEmptyStr(item, "status")
+				if code, _ := item["exit_code"].(float64); code != 0 || status == "failed" || status == "error" {
 					st = "error"
 				}
 			}
@@ -823,6 +872,18 @@ func (p *StreamParser) parseJSONEvent(obj map[string]any) (ParseResult, bool) {
 				Name:   name,
 				Input:  summarizeAny(item["arguments"], 800),
 				Output: summarizeAny(item["result"], 1500),
+				Status: st,
+			})
+		case "context_compaction", "compaction":
+			st := "running"
+			if evType == "item.completed" {
+				st = "done"
+			}
+			p.addStep(&res, Step{
+				ID:     itemID,
+				Kind:   "compact",
+				Name:   "上下文已压缩",
+				Output: buildCompactionSummary(item),
 				Status: st,
 			})
 		case "todo_list":
@@ -1873,4 +1934,35 @@ func extractCodexItemText(item map[string]any) string {
 		}
 	}
 	return ""
+}
+
+// buildCompactionSummary includes token counts only when reported by the CLI.
+func buildCompactionSummary(obj map[string]any) string {
+	meta, ok := obj["compact_metadata"].(map[string]any)
+	if !ok {
+		meta = obj
+	}
+	var parts []string
+	pre := firstIntFromMap(meta, "pre_tokens", "preTokens", "before_tokens")
+	post := firstIntFromMap(meta, "post_tokens", "postTokens", "after_tokens")
+	if pre > 0 && post > 0 {
+		parts = append(parts, fmt.Sprintf("%d → %d tokens", pre, post))
+	} else if pre > 0 {
+		parts = append(parts, fmt.Sprintf("压缩前 %d tokens", pre))
+	}
+	switch strings.ToLower(firstNonEmptyStr(meta, "trigger", "reason")) {
+	case "manual":
+		parts = append(parts, "手动触发")
+	case "auto":
+		parts = append(parts, "自动触发")
+	}
+	body := firstRawStr(obj, "summary", "message", "text")
+	if body == "" {
+		body = extractCodexItemText(obj)
+	}
+	summary := strings.TrimSpace(strings.Join(parts, " · ") + "\n\n" + body)
+	if utf8.RuneCountInString(summary) > 2000 {
+		return string([]rune(summary)[:2000]) + "…"
+	}
+	return summary
 }
