@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="286" viewBox="0 0 1120 286" role="img" aria-labelledby="title desc">
+  <title id="title">Forktail 工作流程</title>
+  <desc id="desc">选择本地项目，交给 Lead 规划，Worker 在独立 Worktree 执行，最后查看 Diff 并审查结果。</desc>
+  <rect width="1120" height="286" rx="24" fill="#f8f7f5"/>
+  <text x="40" y="55" fill="#20242b" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-size="22" font-weight="700">一个窗口，推进多个编程任务</text>
+  <text x="40" y="85" fill="#717781" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-size="14">从本地项目到代码审查，任务和改动始终清晰可见</text>
+  <g font-family="Segoe UI, Microsoft YaHei, sans-serif" text-anchor="middle">
+    <rect x="40" y="123" width="215" height="112" rx="18" fill="#ffffff" stroke="#e7e7e7"/>
+    <circle cx="78" cy="160" r="16" fill="#eaf0ff"/>
+    <text x="78" y="166" fill="#3c65ce" font-size="18">1</text>
+    <text x="150" y="165" fill="#20242b" font-size="18" font-weight="700">选择本地项目</text>
+    <text x="147" y="198" fill="#717781" font-size="13">沿用现有 Git 仓库</text>
+    <path d="M266 179h45" stroke="#aeb4bd" stroke-width="2"/>
+    <path d="m304 172 9 7-9 7" fill="none" stroke="#aeb4bd" stroke-width="2"/>
+    <rect x="324" y="123" width="215" height="112" rx="18" fill="#ffffff" stroke="#e7e7e7"/>
+    <circle cx="362" cy="160" r="16" fill="#eaf0ff"/>
+    <text x="362" y="166" fill="#3c65ce" font-size="18">2</text>
+    <text x="434" y="165" fill="#20242b" font-size="18" font-weight="700">Lead 规划任务</text>
+    <text x="431" y="198" fill="#717781" font-size="13">拆解并分派工作</text>
+    <path d="M550 179h45" stroke="#aeb4bd" stroke-width="2"/>
+    <path d="m588 172 9 7-9 7" fill="none" stroke="#aeb4bd" stroke-width="2"/>
+    <rect x="608" y="123" width="215" height="112" rx="18" fill="#ffffff" stroke="#e7e7e7"/>
+    <circle cx="646" cy="160" r="16" fill="#eaf0ff"/>
+    <text x="646" y="166" fill="#3c65ce" font-size="18">3</text>
+    <text x="717" y="165" fill="#20242b" font-size="18" font-weight="700">Worker 并行执行</text>
+    <text x="715" y="198" fill="#717781" font-size="13">独立 Worktree 隔离改动</text>
+    <path d="M834 179h45" stroke="#aeb4bd" stroke-width="2"/>
+    <path d="m872 172 9 7-9 7" fill="none" stroke="#aeb4bd" stroke-width="2"/>
+    <rect x="892" y="123" width="188" height="112" rx="18" fill="#ffffff" stroke="#e7e7e7"/>
+    <circle cx="930" cy="160" r="16" fill="#eaf0ff"/>
+    <text x="930" y="166" fill="#3c65ce" font-size="18">4</text>
+    <text x="998" y="165" fill="#20242b" font-size="18" font-weight="700">查看 Diff</text>
+    <text x="988" y="198" fill="#717781" font-size="13">审查并决定下一步</text>
+  </g>
+</svg>
