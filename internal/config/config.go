@@ -41,7 +41,7 @@ type Config struct {
 	WorkerDefaultModel          string                   `json:"workerDefaultModel"`          // used when workerModelStrategy == "fixed" (empty = CLI/Lead default)
 	WorkerDefaultEffort         string                   `json:"workerDefaultEffort"`         // "" (inherit Lead) | low | medium | high
 	WorkerDefaultContextWindow  int                      `json:"workerDefaultContextWindow"`  // 0 = inherit Lead, -1 = CLI auto, >0 = explicit window tokens
-	WorkerDefaultPermissionMode string                   `json:"workerDefaultPermissionMode"` // "" (inherit Lead) | plan | default | acceptEdits | bypassPermissions
+	WorkerDefaultPermissionMode string                   `json:"workerDefaultPermissionMode"` // retained for compatibility with older settings
 	DisabledSkills              []string                 `json:"disabledSkills"`              // skill IDs explicitly disabled by user
 	OnboardingCompleted         bool                     `json:"onboardingCompleted"`         // whether first-run storage directory setup completed
 	LeadDisplayName             string                   `json:"leadDisplayName"`

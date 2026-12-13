@@ -808,7 +808,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
         }
       }}
       onDrop={handleDrop}
-      className="cove-composer-card max-w-[760px] mx-auto rounded-2xl relative"
+      className="cove-composer-card marc-chat-column rounded-[18px] relative"
       style={
         dragOver
           ? {
@@ -1109,11 +1109,8 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
         suppressContentEditableWarning
         role="textbox"
         aria-multiline="true"
-        data-placeholder={
-          isLead
-            ? `向 ${leadDisplayName} 下达任务，输入 / 选模式、@ 引用项目文件，或 Ctrl+V 粘贴截图...`
-            : `输入指令、/ 选模式（/goal /plan /grill-me）、@ 引用文件，或 Ctrl+V 粘贴截图...`
-        }
+        aria-label={isLead ? `给 ${leadDisplayName} 发消息` : '发送消息'}
+        data-placeholder={isLead ? `给 ${leadDisplayName} 发消息` : '输入消息'}
         onCompositionStart={() => {
           isComposingRef.current = true;
         }}
@@ -1227,12 +1224,12 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
             applyPromptWithCaret(nextText, cursor + 1);
           }
         }}
-        className="cove-rich-input w-full px-4 pt-3.5 pb-2 bg-transparent outline-none text-[14px] leading-[1.65] overflow-y-auto"
-        style={{ color: 'var(--text-primary)', minHeight: '78px', maxHeight: '240px' }}
+        className="cove-rich-input w-full px-4 pt-3 pb-2 bg-transparent outline-none text-[15px] leading-[1.6] overflow-y-auto"
+        style={{ color: 'var(--text-primary)', minHeight: '54px', maxHeight: '240px' }}
       />
 
       {/* Bottom minimalist toolbar */}
-      <div className="px-2.5 pb-2.5 pt-1 flex items-center justify-between gap-2">
+      <div className="px-2.5 pb-2.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
         {/* Left side: + Popover (Screenshot / Upload / @FileRef) + Shield permission mode */}
         <div className="flex items-center gap-1 min-w-0">
           <div ref={plusRef} className="relative">

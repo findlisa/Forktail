@@ -99,7 +99,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({ dialog, onClose }) =
 
             {dialog.detail && (
               <div
-                className="mt-2.5 px-3 py-2 rounded-lg border text-[11.5px] font-mono break-words max-h-28 overflow-y-auto"
+                className="mt-2.5 px-3 py-2 rounded-lg border text-[11.5px] font-mono whitespace-pre-wrap break-words max-h-28 overflow-y-auto"
                 style={{
                   background: 'var(--bg-surface)',
                   borderColor: 'var(--border)',

@@ -51,6 +51,18 @@ func (s *Server) resolveAdapterForLead(preferredID string) (config.AdapterConfig
 	return config.AdapterConfig{}, false
 }
 
+func (s *Server) projectLeadSession(ctx context.Context, repoID string) *store.Session {
+	wt, err := s.store.FindLeadWorktree(ctx, repoID)
+	if err != nil {
+		return nil
+	}
+	lead, err := s.store.FindLeadSession(ctx, wt.ID)
+	if err != nil {
+		return nil
+	}
+	return &lead
+}
+
 func (s *Server) handlePatchRepo(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var body struct {
@@ -454,13 +466,9 @@ func (s *Server) handleCreateWorker(w http.ResponseWriter, r *http.Request) {
 	// Resolve inheritance source: explicit parentSess first, otherwise the repo's Lead session.
 	inheritSess := parentSess
 	if inheritSess == nil {
-		if leadWt, lErr := s.store.FindLeadWorktree(r.Context(), repo.ID); lErr == nil {
-			if ls, sErr := s.store.FindLeadSession(r.Context(), leadWt.ID); sErr == nil {
-				inheritSess = &ls
-				if parentSessionID == "" {
-					parentSessionID = ls.ID
-				}
-			}
+		inheritSess = s.projectLeadSession(r.Context(), repo.ID)
+		if inheritSess != nil && parentSessionID == "" {
+			parentSessionID = inheritSess.ID
 		}
 	}
 
@@ -506,15 +514,13 @@ func (s *Server) handleCreateWorker(w http.ResponseWriter, r *http.Request) {
 		model = ad.DefaultModel
 	}
 
-	// Permission mode: explicit body > fixed worker default > project default > Lead session > global default > default
+	// Worker permissions follow the Lead unless this task supplies a mode.
 	permMode := strings.TrimSpace(body.PermissionMode)
 	if !store.IsValidPermissionMode(permMode) {
-		if isFixed && store.IsValidPermissionMode(cfg.WorkerDefaultPermissionMode) {
-			permMode = cfg.WorkerDefaultPermissionMode
+		if inheritSess != nil && store.IsValidPermissionMode(inheritSess.PermissionMode) {
+			permMode = inheritSess.PermissionMode
 		} else if store.IsValidPermissionMode(repo.PermissionMode) {
 			permMode = repo.PermissionMode
-		} else if inheritSess != nil && store.IsValidPermissionMode(inheritSess.PermissionMode) {
-			permMode = inheritSess.PermissionMode
 		} else if store.IsValidPermissionMode(cfg.DefaultPermissionMode) {
 			permMode = cfg.DefaultPermissionMode
 		} else {

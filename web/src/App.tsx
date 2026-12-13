@@ -8,15 +8,12 @@ import {
   Folder,
   FolderGit2,
   GitBranch,
-  ListChecks,
   Minus,
-  Moon,
   PanelLeftClose,
   PanelLeftOpen,
   Search,
   Settings,
   Square,
-  Sun,
   X,
 } from 'lucide-react';
 import { api, bootstrapAuth, wsURL } from './api';
@@ -51,13 +48,13 @@ import { ChatPane } from './components/ChatPane';
 import { ChatComposer } from './components/ChatComposer';
 import { TaskChecklist } from './components/TaskChecklist';
 import { FilePreviewDrawer } from './components/FilePreviewDrawer';
-import { DiffModal } from './components/DiffModal';
+import { DiffModal, type DiffScope } from './components/DiffModal';
 import { NewTaskHome, type LaunchTaskPayload } from './components/NewTaskHome';
 import { MAX_CONTEXT_WINDOW } from './components/ModelPickerPopover';
 import { ConfirmModal, type ConfirmDialogState } from './components/ConfirmModal';
 import { NotificationBell } from './components/NotificationBell';
 import { SettingsModal, type SettingsSection } from './components/SettingsModal';
-import { OpenInEditorButton, editorActionLabel } from './components/OpenInEditorButton';
+import { OpenInEditorButton } from './components/OpenInEditorButton';
 import { FirstRunModal } from './components/FirstRunModal';
 import { LeadMemoryModal } from './components/LeadMemoryModal';
 import { CommandPalette } from './components/CommandPalette';
@@ -102,7 +99,7 @@ export const App: React.FC = () => {
   const [newTaskRepoId, setNewTaskRepoId] = useState<string | null>(null);
   const [diffOpen, setDiffOpen] = useState(false);
   const [diffInitialFile, setDiffInitialFile] = useState<string | null>(null);
-  const [todosOpen, setTodosOpen] = useState(true);
+  const [diffInitialScope, setDiffInitialScope] = useState<DiffScope>();
   const [chatScrolledUp, setChatScrolledUp] = useState(false);
   const [scrollToBottomSignal, setScrollToBottomSignal] = useState(0);
   const [previewFilePath, setPreviewFilePath] = useState<string | null>(null);
@@ -115,7 +112,10 @@ export const App: React.FC = () => {
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
 
   // Diff & Lead sub-workers state
-  const [diffFiles, setDiffFiles] = useState<FileChange[]>([]);
+  const [worktreeDiff, setWorktreeDiff] = useState<{ worktreeId: string; files: FileChange[] } | null>(null);
+  const [branchDiff, setBranchDiff] = useState<{ worktreeId: string; files: FileChange[] } | null>(null);
+  const branchDiffFiles = useMemo(() => branchDiff?.worktreeId === activeWorktreeId ? branchDiff.files : [], [branchDiff, activeWorktreeId]);
+  const diffFiles = useMemo(() => worktreeDiff?.worktreeId === activeWorktreeId ? worktreeDiff.files : [], [worktreeDiff, activeWorktreeId]);
   const [diffLoading, setDiffLoading] = useState(false);
   const [changeCounts, setChangeCounts] = useState<Record<string, number>>({});
   const [leadWorkers, setLeadWorkers] = useState<WorkerSummary[]>([]);
@@ -140,6 +140,8 @@ export const App: React.FC = () => {
 
   const textareaRef = useRef<HTMLDivElement>(null);
   const activeRepoIdRef = useRef<string | null>(null);
+  const activeWorktreeIdRef = useRef<string | null>(null);
+  const diffRequestRef = useRef(0);
   const activeSessionIdRef = useRef<string | null>(null);
   const activeSessionRoleRef = useRef<string | undefined>(undefined);
   const navigationIntentRef = useRef(0);
@@ -163,10 +165,17 @@ export const App: React.FC = () => {
   configRef.current = configRes?.config ?? null;
   leadDisplayNameRef.current = leadDisplayName;
   activeSessionIdRef.current = activeSessionId;
+  activeWorktreeIdRef.current = activeWorktreeId;
 
-  const openDiffModal = useCallback((initialFile?: string) => {
+  const openDiffModal = useCallback((initialFile?: string, initialScope?: DiffScope) => {
     setDiffInitialFile(initialFile || null);
+    setDiffInitialScope(initialScope);
     setDiffOpen(true);
+  }, []);
+  const toggleDiffModal = useCallback(() => {
+    setDiffInitialFile(null);
+    setDiffInitialScope(undefined);
+    setDiffOpen((open) => !open);
   }, []);
 
   const showToast = useCallback((msg: string, action?: { label: string; onClick: () => void }) => {
@@ -314,6 +323,17 @@ export const App: React.FC = () => {
     () => (activeWorktree ? repos.find((r) => r.id === activeWorktree.repoId) ?? null : null),
     [repos, activeWorktree],
   );
+  const leadPermissions = useMemo(() => {
+    const repoByLeadWorktree = new Map(worktrees.filter((wt) => wt.isLead).map((wt) => [wt.id, wt.repoId]));
+    const permissions: Record<string, PermissionMode> = {};
+    for (const session of sessions) {
+      const repoId = repoByLeadWorktree.get(session.worktreeId);
+      if (repoId && session.role === 'lead' && session.permissionMode) {
+        permissions[repoId] = session.permissionMode;
+      }
+    }
+    return permissions;
+  }, [sessions, worktrees]);
 
   // External editor options. The API reports IDEA/VS Code/Explorer; missing
   // entries render as "未检测" and Explorer stays available as the fallback.
@@ -870,32 +890,53 @@ export const App: React.FC = () => {
   // Refresh git diff for active worktree
   const refreshDiff = useCallback(
     async (wtId?: string | null) => {
-      const id = wtId ?? activeWorktreeId;
+      const id = wtId ?? activeWorktreeIdRef.current;
       if (!id) {
-        setDiffFiles([]);
+        setWorktreeDiff(null);
         return;
       }
+      if (id !== activeWorktreeIdRef.current) return;
+      const requestId = ++diffRequestRef.current;
+      const isCurrent = () => id === activeWorktreeIdRef.current && requestId === diffRequestRef.current;
       setDiffLoading(true);
       try {
         const files = await api.listChanges(id);
-        setDiffFiles(files);
+        if (!isCurrent()) return;
+        setWorktreeDiff({ worktreeId: id, files });
         setChangeCounts((prev) => ({ ...prev, [id]: files.length }));
       } catch {
-        setDiffFiles([]);
+        if (isCurrent()) setWorktreeDiff(null);
       } finally {
-        setDiffLoading(false);
+        if (isCurrent()) setDiffLoading(false);
       }
     },
-    [activeWorktreeId],
+    [],
   );
 
+  const activeSessionBusy = activeSession?.status === 'running' || activeSession?.status === 'starting';
+  const isWorkerWorktree = Boolean(activeWorktree && !activeWorktree.isLead);
   useEffect(() => {
     if (activeWorktreeId) {
       refreshDiff(activeWorktreeId);
     } else {
-      setDiffFiles([]);
+      setWorktreeDiff(null);
+      setDiffLoading(false);
     }
-  }, [activeWorktreeId, refreshDiff]);
+  }, [activeWorktreeId, activeSessionBusy, refreshDiff]);
+
+  useEffect(() => {
+    if (!activeWorktreeId || !isWorkerWorktree) {
+      setBranchDiff(null);
+      return;
+    }
+    let cancelled = false;
+    const id = activeWorktreeId;
+    api.listChanges(id, 'branch').then(
+      (files) => { if (!cancelled) setBranchDiff({ worktreeId: id, files }); },
+      () => { if (!cancelled) setBranchDiff(null); },
+    );
+    return () => { cancelled = true; };
+  }, [activeWorktreeId, activeSessionBusy, isWorkerWorktree]);
 
   // Drag-resize sidebar width
   useEffect(() => {
@@ -1175,7 +1216,7 @@ export const App: React.FC = () => {
         title: payload.customName || taskTitle,
         mode: 'chat',
         model: payload.model,
-        permissionMode: payload.permissionMode,
+        permissionMode: payload.inheritPermission ? undefined : payload.permissionMode,
         effort: payload.effort,
         contextWindow: payload.contextWindow,
       });
@@ -1352,29 +1393,47 @@ export const App: React.FC = () => {
     }
   };
 
-  const confirmRestoreWorktreeFile = (worktreeId: string, file: string) => {
-    const fileChange = diffFiles.find((change) => change.path === file);
+  const confirmRestoreWorktreeFiles = (worktreeId: string, paths: string[]) => {
+    const files = [...new Set(paths)];
+    if (files.length === 0) return;
+    const bulk = files.length > 1;
+    const hasUntracked = diffFiles.some((change) => files.includes(change.path) && change.untracked);
     setConfirmDialog({
-      title: `还原文件「${file.split(/[\\/]/).pop() || file}」`,
-      description: fileChange?.untracked
-        ? '此文件尚未纳入 Git，将从 Worktree 中删除。'
-        : '这会丢弃此文件全部已暂存和未暂存改动，并恢复到当前分支的 HEAD。',
-      detail: file,
-      confirmLabel: fileChange?.untracked ? '删除未跟踪文件' : '还原文件',
+      title: bulk ? '还原 ' + files.length + ' 个文件' : '还原文件',
+      description: '会丢弃下列文件已暂存和未暂存的改动，并恢复到当前分支的 HEAD。' +
+        (hasUntracked ? '其中未跟踪的文件会被删除。' : ''),
+      detail: files.join('\n'),
+      confirmLabel: bulk ? '还原全部所列文件' : (hasUntracked ? '删除未跟踪文件' : '还原文件'),
       tone: 'danger',
       onConfirm: async () => {
-        try {
-          await api.restoreWorktreeFile(worktreeId, file);
-          await refreshDiff(worktreeId);
-          setConfirmDialog(null);
-          showToast(`已还原 ${file}`);
-        } catch (err: any) {
-          setConfirmDialog(null);
-          showToast(`还原失败：${err?.message || '未知错误'}`);
+        const failed: { path: string; reason: string }[] = [];
+        for (const path of files) {
+          try {
+            await api.restoreWorktreeFile(worktreeId, path);
+          } catch (error) {
+            failed.push({ path, reason: error instanceof Error ? error.message : String(error) });
+          }
         }
+        await refreshDiff(worktreeId);
+        if (failed.length === 0) {
+          setConfirmDialog(null);
+          showToast(bulk ? '已还原 ' + files.length + ' 个文件' : '已还原 ' + files[0]);
+          return;
+        }
+        setConfirmDialog({
+          title: '还原结果',
+          description: '已还原 ' + (files.length - failed.length) + ' 个文件，' + failed.length + ' 个失败。',
+          detail: failed.map(({ path, reason }) => path + ' · ' + reason).join('\n'),
+          tone: 'warning',
+          confirmLabel: '知道了',
+          onConfirm: () => setConfirmDialog(null),
+        });
       },
     });
   };
+
+  const confirmRestoreWorktreeFile = (worktreeId: string, file: string) =>
+    confirmRestoreWorktreeFiles(worktreeId, [file]);
 
   const confirmMergeWorktree = (worktreeId: string, targetBranch: string, sourceBranch: string) => {
     const worktreeName = worktrees.find((wt) => wt.id === worktreeId)?.name || sourceBranch;
@@ -1760,7 +1819,7 @@ export const App: React.FC = () => {
         setSidebarOpen((v) => !v);
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'd') {
         e.preventDefault();
-        setDiffOpen((v) => !v);
+        toggleDiffModal();
       } else if (e.ctrlKey && e.key === 'Tab' && worktreeSessions.length > 1) {
         e.preventDefault();
         const curIdx = worktreeSessions.findIndex((s) => s.id === activeSessionId);
@@ -1771,13 +1830,9 @@ export const App: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [worktreeSessions, activeSessionId, openNewTaskHome]);
+  }, [worktreeSessions, activeSessionId, openNewTaskHome, toggleDiffModal]);
 
   // Derived floating pill stats (declared before any early return)
-  const completedTodos = useMemo(
-    () => activeTodos.filter((t) => t.status === 'completed').length,
-    [activeTodos],
-  );
   const diffTotals = useMemo(() => {
     let add = 0;
     let del = 0;
@@ -1862,13 +1917,12 @@ export const App: React.FC = () => {
 
   const activeAdapter = activeSession ? adapterMap.get(activeSession.adapterId) : undefined;
   const activeRunning = activeSession?.status === 'running' || activeSession?.status === 'starting';
-  const showFloatingPills =
-    runningWorkers.length > 0 || activeTodos.length > 0 || diffFiles.length > 0;
-  const showFramelessChrome = isDesktopApp;
+  const worktreeBusy = sessions.some((session) => session.worktreeId === activeWorktreeId &&
+    (session.status === 'running' || session.status === 'starting'));
 
   return (
     <div className="h-full flex flex-col overflow-hidden" style={{ background: 'var(--bg-canvas)' }}>
-      {showFramelessChrome && (
+      {isDesktopApp && (
         <div data-mullion-drag className="cove-window-drag-region h-11 shrink-0 flex select-none">
           <div
             data-mullion-no-drag
@@ -1945,7 +1999,7 @@ export const App: React.FC = () => {
         <>
           <Sidebar
             width={sidebarWidth}
-            desktopHeader={showFramelessChrome}
+            desktopHeader={isDesktopApp}
             repos={repos}
             worktrees={worktrees}
             sessions={sessions}
@@ -1973,18 +2027,6 @@ export const App: React.FC = () => {
             onOpenAddRepo={() => setShowAddRepo(true)}
             onOpenCleanupRepo={(repo) => setCleanupRepo(repo)}
             onOpenSettings={() => openSettings()}
-            defaultEditorId={effectiveEditorId}
-            editorActionText={editorActionLabel(effectiveEditorId)}
-            onOpenRepoInEditor={(repo, editorId) =>
-              openInEditor(editorId || effectiveEditorId, {
-                repoId: repo.id,
-                label: repo.name,
-                remember: editorId ? false : true,
-              })
-            }
-            onOpenWorktreeInEditor={(wt) =>
-              openInEditor(effectiveEditorId, { worktreeId: wt.id, label: wt.name })
-            }
             onDeleteRepo={handleDeleteRepo}
             onDeleteWorktree={handleDeleteWorktree}
             onDeleteSession={handleDeleteSession}
@@ -2006,7 +2048,7 @@ export const App: React.FC = () => {
           style={{ background: 'var(--bg-header-glass)', borderColor: 'var(--border-subtle)' }}
         >
           <div className="flex items-center gap-2 min-w-0">
-            {!sidebarOpen && !showFramelessChrome && (
+            {!sidebarOpen && !isDesktopApp && (
               <>
                 <button
                   type="button"
@@ -2042,23 +2084,9 @@ export const App: React.FC = () => {
                 </span>
                 <span style={{ color: 'var(--text-faint)' }}>/</span>
                 {activeWorktree.isLead && activeSession?.role === 'lead' ? (
-                  <>
-                    <span className="font-semibold shrink-0" style={{ color: 'var(--text-primary)' }}>
-                      {leadDisplayName}
-                    </span>
-                    {runningWorkers.length > 0 && (
-                      <span
-                        className="hidden sm:inline-flex items-center gap-1.5 px-2 py-[2px] rounded-full text-[11px] font-medium shrink-0"
-                        style={{ background: 'var(--status-ok-bg)', color: 'var(--status-ok)' }}
-                      >
-                        <span
-                          className="w-1.5 h-1.5 rounded-full"
-                          style={{ background: 'var(--status-ok-dot)' }}
-                        />
-                        <span>{runningWorkers.length} 个 Worker 并行</span>
-                      </span>
-                    )}
-                  </>
+                  <span className="font-semibold shrink-0" style={{ color: 'var(--text-primary)' }}>
+                    {leadDisplayName}
+                  </span>
                 ) : activeWorktree.isLead ? (
                   <>
                     <span className="font-medium truncate max-w-[180px]" style={{ color: 'var(--text-primary)' }}>
@@ -2100,7 +2128,7 @@ export const App: React.FC = () => {
             ) : null}
           </div>
 
-          {/* Right Controls: Contextual Diff | Search ⌘K | Notifications | Theme (+ Settings only when sidebar collapsed) */}
+          {/* Right Controls: Diff, editor, command palette, notifications and settings */}
           <div className="flex items-center gap-2.5 shrink-0">
             <div className="flex items-center gap-0.5">
             {!newTaskOpen && activeWorktree && (activeRepo?.isGit ?? !!activeRepo?.defaultBranch) && (
@@ -2136,8 +2164,6 @@ export const App: React.FC = () => {
                 editors={editorOptions}
                 defaultEditorId={effectiveEditorId}
                 targetPath={activeWorktree.path}
-                compact
-                compactClassName="!w-7 !h-7 rounded-md"
                 onOpen={(id) =>
                   openInEditor(id, {
                     worktreeId: activeWorktree.id,
@@ -2174,17 +2200,6 @@ export const App: React.FC = () => {
               onMarkAllRead={handleMarkAllNotificationsRead}
             />
 
-            <button
-              type="button"
-              onClick={toggleTheme}
-              className="cove-btn-ghost h-7 w-7 rounded-md inline-flex items-center justify-center cursor-pointer"
-              style={{ color: 'var(--text-secondary)' }}
-              title={theme === 'light' ? '切换到深色主题' : '切换到浅色主题'}
-              aria-label={theme === 'light' ? '切换到深色主题' : '切换到浅色主题'}
-            >
-              {theme === 'light' ? <Moon size={15} strokeWidth={1.8} /> : <Sun size={15} strokeWidth={1.8} />}
-            </button>
-
             {!sidebarOpen && (
               <button
                 type="button"
@@ -2210,6 +2225,7 @@ export const App: React.FC = () => {
               adapters={adapters}
               defaultAdapterId={pickDefaultAdapter()?.id || 'claude'}
               defaultPermissionMode={configRes?.config.defaultPermissionMode || 'default'}
+              leadPermissions={leadPermissions}
               leadDisplayName={leadDisplayName}
               onAddRepo={() => setShowAddRepo(true)}
               onLaunch={handleLaunchNewTask}
@@ -2321,6 +2337,8 @@ export const App: React.FC = () => {
                       adapter={activeAdapter}
                       messages={messagesBySession[activeSession.id] || []}
                       diffFiles={diffFiles}
+                      branchDiffFiles={branchDiffFiles}
+                      worktreePath={activeWorktree?.path}
                       streamingMessageId={streamingMsgBySession[activeSession.id] || null}
                       liveProgress={liveProgressBySession[activeSession.id] || null}
                       leadDisplayName={leadDisplayName}
@@ -2335,7 +2353,13 @@ export const App: React.FC = () => {
                         setPreviewFileWorktreeId(sourceWtId || null);
                         setPreviewFilePath(relPath);
                       }}
-                      onOpenDiff={(initialFile) => openDiffModal(initialFile)}
+                      onOpenDiff={openDiffModal}
+                      onRestoreFile={activeWorktreeId && !worktreeBusy
+                        ? (path) => confirmRestoreWorktreeFile(activeWorktreeId, path)
+                        : undefined}
+                      onRestoreFiles={activeWorktreeId && !worktreeBusy
+                        ? (paths) => confirmRestoreWorktreeFiles(activeWorktreeId, paths)
+                        : undefined}
                       onScrolledUpChange={setChatScrolledUp}
                       scrollToBottomSignal={scrollToBottomSignal}
                     />
@@ -2357,91 +2381,46 @@ export const App: React.FC = () => {
                     )}
                   </div>
 
-                  {/* Bottom Floating Pills + Collapsible Task Checklist + Composer */}
-                  <div className="px-4 sm:px-6 pt-1 pb-4 shrink-0" style={{ background: 'var(--bg-canvas)' }}>
-                    {showFloatingPills && (
-                      <div className="max-w-[760px] mx-auto mb-2 flex items-center justify-start gap-2">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          {runningWorkers.map((w) => (
-                            <button
-                              key={w.session.id}
-                              type="button"
-                              onClick={() => handleJumpToWorker(w)}
-                              className="h-7 px-2.5 rounded-full inline-flex items-center gap-1.5 text-[12px] font-medium cursor-pointer transition-all hover:opacity-90"
+                  <div className="marc-chat-gutter pt-2 pb-4 shrink-0" style={{ background: 'var(--bg-canvas)' }}>
+                    {runningWorkers.length > 0 && (
+                      <div className="marc-chat-column mb-2 flex flex-wrap items-center gap-1.5">
+                        {runningWorkers.map((w) => (
+                          <button
+                            key={w.session.id}
+                            type="button"
+                            onClick={() => handleJumpToWorker(w)}
+                            className="h-7 px-2.5 rounded-full inline-flex items-center gap-1.5 text-[12px] font-medium cursor-pointer transition-all hover:opacity-90"
+                            style={{
+                              background: 'var(--bg-elevated)',
+                              color: 'var(--text-primary)',
+                              boxShadow: 'var(--shadow-card)',
+                            }}
+                            title={`点击快捷进入子 Worker「${w.session.title || w.worktree.name}」(${w.branch})`}
+                          >
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                w.status === 'running' || w.status === 'starting' ? 'cove-pulse-ring' : ''
+                              }`}
                               style={{
-                                background: 'var(--bg-elevated)',
-                                color: 'var(--text-primary)',
-                                boxShadow: 'var(--shadow-card)',
+                                background:
+                                  w.status === 'waiting' ? 'var(--status-warn-dot)' : 'var(--status-ok-dot)',
+                                color:
+                                  w.status === 'waiting' ? 'var(--status-warn-dot)' : 'var(--status-ok-dot)',
                               }}
-                              title={`点击快捷进入子 Worker「${w.session.title || w.worktree.name}」(${w.branch})`}
-                            >
-                              <span
-                                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                                  w.status === 'running' || w.status === 'starting' ? 'cove-pulse-ring' : ''
-                                }`}
-                                style={{
-                                  background:
-                                    w.status === 'waiting' ? 'var(--status-warn-dot)' : 'var(--status-ok-dot)',
-                                  color:
-                                    w.status === 'waiting' ? 'var(--status-warn-dot)' : 'var(--status-ok-dot)',
-                                }}
-                              />
-                              <span className="max-w-[150px] truncate">{w.session.title || w.worktree.name}</span>
-                              <span className="text-[11px] hidden sm:inline" style={{ color: 'var(--text-muted)' }}>
-                                {w.status === 'waiting' ? '等待输入' : '运行中'}
-                              </span>
-                              <ArrowUpRight size={11.5} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
-                            </button>
-                          ))}
-
-                          {activeTodos.length > 0 && (
-                            <button
-                              type="button"
-                              onClick={() => setTodosOpen((v) => !v)}
-                              className="h-7 px-2.5 rounded-full inline-flex items-center gap-1.5 text-[12px] font-medium cursor-pointer transition-colors"
-                              style={{
-                                background: todosOpen ? 'var(--accent-soft)' : 'var(--bg-elevated)',
-                                color: todosOpen ? 'var(--accent)' : 'var(--text-secondary)',
-                                boxShadow: todosOpen ? 'inset 0 0 0 1px var(--accent-border)' : 'var(--shadow-card)',
-                              }}
-                            >
-                              <ListChecks size={12.5} />
-                              <span>
-                                {completedTodos === activeTodos.length ? '已完成' : '任务进度'} {completedTodos}/{activeTodos.length}
-                              </span>
-                            </button>
-                          )}
-
-                          {diffFiles.length > 0 && (activeRepo?.isGit ?? !!activeRepo?.defaultBranch) && (
-                            <button
-                              type="button"
-                              onClick={() => openDiffModal()}
-                              className="h-7 px-2.5 rounded-full inline-flex items-center gap-1.5 text-[12px] font-medium cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
-                              style={{
-                                background: diffOpen ? 'var(--accent-soft)' : 'var(--bg-elevated)',
-                                color: diffOpen ? 'var(--accent)' : 'var(--text-secondary)',
-                                boxShadow: diffOpen ? 'inset 0 0 0 1px var(--accent-border)' : 'var(--shadow-card)',
-                              }}
-                            >
-                              <span>{diffFiles.length} 个变更</span>
-                              {(diffTotals.add > 0 || diffTotals.del > 0) && (
-                                <span className="font-mono text-[11px] inline-flex items-center gap-1">
-                                  {diffTotals.add > 0 && <span style={{ color: 'var(--status-ok)' }}>+{diffTotals.add}</span>}
-                                  {diffTotals.del > 0 && <span style={{ color: 'var(--status-err)' }}>-{diffTotals.del}</span>}
-                                </span>
-                              )}
-                            </button>
-                          )}
-                        </div>
-
+                            />
+                            <span className="max-w-[150px] truncate">{w.session.title || w.worktree.name}</span>
+                            {w.status === 'waiting' && (
+                              <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>等待输入</span>
+                            )}
+                            <ArrowUpRight size={11.5} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
+                          </button>
+                        ))}
                       </div>
                     )}
 
-                    <TaskChecklist
-                      todos={activeTodos}
-                      open={todosOpen}
-                      onToggle={() => setTodosOpen((v) => !v)}
-                    />
+                    {activeTodos.some((item) => item.status !== 'completed') && (
+                      <TaskChecklist key={activeSession.id} todos={activeTodos} />
+                    )}
 
                     <ChatComposer
                       session={activeSession}
@@ -2552,6 +2531,7 @@ export const App: React.FC = () => {
       {/* Spacious IDE-Style Git Diff Review Modal */}
       {diffOpen && (
         <DiffModal
+          key={activeWorktreeId + ':' + (diffInitialScope || 'auto') + ':' + (diffInitialFile || '')}
           worktreeId={activeWorktreeId}
           branch={activeWorktree?.branch}
           baseBranch={activeRepo?.defaultBranch}
@@ -2559,6 +2539,7 @@ export const App: React.FC = () => {
           repoName={activeRepo?.name}
           files={diffFiles}
           initialFile={diffInitialFile}
+          initialScope={diffInitialScope ?? (!diffFiles.length && branchDiffFiles.length ? 'branch' : 'working')}
           loading={diffLoading}
           onRefresh={() => refreshDiff(activeWorktreeId)}
           onOpenRawFile={(relPath) => {
@@ -2566,7 +2547,9 @@ export const App: React.FC = () => {
             setPreviewFileWorktreeId(null);
             setPreviewFilePath(relPath);
           }}
-          onRestoreFile={(relPath) => activeWorktreeId && confirmRestoreWorktreeFile(activeWorktreeId, relPath)}
+          onRestoreFile={activeWorktreeId && !worktreeBusy
+            ? (path) => confirmRestoreWorktreeFile(activeWorktreeId, path)
+            : undefined}
           onMergeBranch={(targetBranch, sourceBranch) =>
             activeWorktreeId && confirmMergeWorktree(activeWorktreeId, targetBranch, sourceBranch)
           }
@@ -2665,7 +2648,7 @@ export const App: React.FC = () => {
             setNewTaskOpen(false);
           }}
           onSelectLead={handleSelectLead}
-          onToggleDiff={() => setDiffOpen((v) => !v)}
+          onToggleDiff={toggleDiffModal}
           onToggleTheme={toggleTheme}
           onOpenSettings={() => openSettings()}
           onOpenInEditor={(id) =>

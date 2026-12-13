@@ -319,9 +319,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [workerDefaultContextWindow, setWorkerDefaultContextWindow] = useState<number>(
     cfg.workerDefaultContextWindow ?? 0,
   );
-  const [workerDefaultPermissionMode, setWorkerDefaultPermissionMode] = useState<'' | PermissionMode>(
-    cfg.workerDefaultPermissionMode || '',
-  );
   const [notifyDesktop, setNotifyDesktop] = useState<boolean>(cfg.notifyDesktop ?? true);
   const [notifyWorkerDone, setNotifyWorkerDone] = useState<boolean>(cfg.notifyWorkerDone ?? false);
   const [gitPath, setGitPath] = useState(cfg.gitPath || '');
@@ -476,7 +473,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       workerDefaultModel: workerDefaultModel.trim(),
       workerDefaultEffort,
       workerDefaultContextWindow,
-      workerDefaultPermissionMode,
       notifyDesktop,
       notifyWorkerDone,
       gitPath: gitPath.trim(),
@@ -724,7 +720,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const workerStrategyDesc =
     workerModelStrategy === 'fixed'
-      ? '主控专注强模型规划，子 Worker 按下方独立参数运行'
+      ? '子 Worker 使用下方的模型参数，权限跟随主控'
       : '完整继承主控当前的 CLI、模型、上下文窗口与权限';
 
   const workerEngineOptions: SelectOption[] = [
@@ -743,14 +739,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       value: m.id,
       label: m.contextWindow ? `${m.id} (${Math.round(m.contextWindow / 1000)}K)` : m.id,
     })),
-  ];
-
-  const workerPermOptions: SelectOption[] = [
-    { value: '', label: '跟随主控' },
-    { value: 'bypassPermissions', label: '全部放行含 Bash' },
-    { value: 'acceptEdits', label: '允许改文件' },
-    { value: 'default', label: '默认询问' },
-    { value: 'plan', label: '只读规划' },
   ];
 
   const discoveredModelsList = useMemo(
@@ -1606,25 +1594,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           </div>
                         </div>
 
-                        <div
-                          className="flex items-center justify-between gap-3 px-3.5 py-2.5 border-t text-[12px]"
-                          style={{ borderColor: 'var(--border-subtle)' }}
-                        >
-                          <span className="font-medium" style={{ color: 'var(--text-secondary)' }}>
-                            Worker 权限
-                          </span>
-                          <CustomSelect
-                            openUp
-                            value={workerDefaultPermissionMode}
-                            options={workerPermOptions}
-                            onChange={(val) => {
-                              const pm = val as '' | PermissionMode;
-                              setWorkerDefaultPermissionMode(pm);
-                              const lbl = workerPermOptions.find((o) => o.value === val)?.label || val;
-                              persistPatch({ workerDefaultPermissionMode: pm }, `Worker 权限：${lbl}`);
-                            }}
-                          />
-                        </div>
                       </div>
                     )}
                   </div>

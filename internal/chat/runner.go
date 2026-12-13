@@ -28,7 +28,7 @@ import (
 // EventPublisher broadcasts real-time chat and session updates to WebSocket clients.
 type EventPublisher func(eventType string, payload any)
 
-// ConfigProvider returns the current global Cove configuration snapshot.
+// ConfigProvider returns the current global MArc configuration snapshot.
 type ConfigProvider func() config.Config
 
 // DiffStatsProvider returns working-tree diff counts and paths for a worktree path.
@@ -165,7 +165,7 @@ func NewRunner(st *store.Store, publish EventPublisher) *Runner {
 	}
 }
 
-// SetDataDir configures the Cove portable data directory used for isolated Lead coordinator homes
+// SetDataDir configures the MArc portable data directory used for isolated Lead coordinator homes
 // (<dataDir>/leads/<repoId>).
 func (r *Runner) SetDataDir(dir string) {
 	r.mu.Lock()
@@ -289,7 +289,7 @@ func BuildLeadSystemPromptWithContext(exePath, repoName, repoPath, leadHome stri
 func BuildLeadSystemPromptFull(exePath, repoName, repoPath, leadHome, lang, routingHint, memoryMD, skillsIndex string) string {
 	binHint := "marc"
 	if base := strings.TrimSpace(filepath.Base(exePath)); base != "" && !strings.EqualFold(base, "marc.exe") && !strings.EqualFold(base, "marc") {
-		binHint = fmt.Sprintf(`"$COVE_EXE" (binary: %s; plain "marc" also works if MArc.exe is on PATH)`, base)
+		binHint = fmt.Sprintf(`"$MARC_EXE" (binary: %s; plain "marc" also works if MArc.exe is on PATH)`, base)
 	}
 
 	var sb strings.Builder
@@ -305,12 +305,12 @@ func BuildLeadSystemPromptFull(exePath, repoName, repoPath, leadHome, lang, rout
 		sb.WriteString(`
 LEAD ROLE:
 1. Answer simple questions directly. For engineering work, understand, delegate, track, and summarize; use one Worker for a focused task and parallelize only independent tasks.
-2. You are outside the repository. Never edit, build, test, change branches, commit, merge, resolve conflicts, or review code yourself. In PowerShell, use & "$env:COVE_EXE" worker list, worker send <session-id> --prompt "...", and worker start --name <short-name> --prompt "...". MArc creates each Worker worktree automatically.
+2. You are outside the repository. Never edit, build, test, change branches, commit, merge, resolve conflicts, or review code yourself. Invoke & "$env:MARC_EXE" in PowerShell or "$MARC_EXE" in Bash, followed by worker list, worker send <session-id> --prompt "...", or worker start --name <short-name> --prompt "...". MArc creates each Worker worktree automatically.
 3. After dispatch, give one short sentence naming the Worker and goal, then stop. Do not poll; MArc wakes you on completion.
 4. On completion, use at most 2 short sentences. Credit changes to the Worker, never to yourself. List only paths confirmed by Git status. If status is unavailable, say it could not be verified; if status is available with no paths, say there are no uncommitted changes. Skip generic next steps unless there is a blocker or a user decision.
 5. Keep replies brief and use the requested language. Include known target files or symbols in the task you dispatch.
 `)
-		sb.WriteString(fmt.Sprintf("\nEnvironment variables COVE_EXE, COVE_URL, COVE_TOKEN, COVE_REPO_ID, COVE_REPO_NAME, COVE_REPO_PATH, and COVE_PARENT_SESSION_ID are pre-configured (CLI: %s).\n", binHint))
+		sb.WriteString(fmt.Sprintf("\nMArc has configured the Worker CLI for this project (CLI: %s). Refer to the app as MArc in replies.\n", binHint))
 	} else {
 		langLine := "5. 回复与派发给 Worker 的任务描述均使用简体中文（代码标识符、文件路径、命令与专有名词除外）。"
 		if lang == "auto" {
@@ -326,13 +326,13 @@ LEAD ROLE:
 		}
 		sb.WriteString(fmt.Sprintf(`
 主控职责：理解需求、直接回答简单问题；工程任务交给隔离 Worktree Worker，跟进其结果并向用户简要汇报。单点任务只派一个 Worker；只有互不依赖的工作才并行。
-1. 你运行在仓库外的隔离目录。严禁自己改文件、运行构建/测试、切换或提交 Git、解决冲突或审查代码。PowerShell 命令：& "$env:COVE_EXE" worker list；& "$env:COVE_EXE" worker send <session-id> --prompt "..."；& "$env:COVE_EXE" worker start --name <short-name> --prompt "..."。MArc 会自动创建 Worktree。
+1. 你运行在仓库外的隔离目录。严禁自己改文件、运行构建/测试、切换或提交 Git、解决冲突或审查代码。PowerShell 用 & "$env:MARC_EXE"，Bash 用 "$MARC_EXE"，后接 worker list、worker send <session-id> --prompt "..." 或 worker start --name <short-name> --prompt "..."。MArc 会自动创建 Worktree。
 2. 派发后只用一句话说明 Worker 和目标，然后结束本轮；不要轮询或等待，MArc 会在 Worker 完成后唤醒你。
 3. 收到完成通知后最多用 2 句汇报。明确说明工作由哪个 Worker 完成，不得说成主控自己修改。只有系统提供的 Git 状态路径才算已核实改动；Git 状态未取得时说明无法核实，状态已取得且没有路径时才说“当前没有未提交改动”。不要从 Worker 摘要猜测文件，也不要附加泛泛的下一步建议。遇到失败、阻塞或需要用户决定时再说明。
 %s
 4. 项目进度查询用 worker list。已知目标文件或符号时，直接写入派发任务，减少重复搜索。
 
-环境变量 COVE_EXE、COVE_URL、COVE_TOKEN、COVE_REPO_ID、COVE_REPO_NAME、COVE_REPO_PATH、COVE_PARENT_SESSION_ID 均已配置（CLI：%s）。
+MArc 已为本项目配置 Worker CLI（%s）。回复中使用产品名 MArc。
 `, langLine, binHint))
 	}
 
@@ -367,7 +367,7 @@ func BuildLeadResumeReminderWithLang(repoName, repoPath, lang string) string {
 	}
 	if lang == "en" {
 		return fmt.Sprintf(`[MArc Lead — Strict Mode | Repo: %s]
-Dispatch all engineering/doc/git/review tasks via "$COVE_EXE" worker start/send (1-2 sentence reply, never poll). Use English.
+Dispatch all engineering/doc/git/review tasks via the MArc CLI: & "$env:MARC_EXE" worker start/send in PowerShell, or "$MARC_EXE" worker start/send in Bash (1–2 sentences, never poll). Use English.
 
 [User Request]
 `, repoHint)
@@ -377,7 +377,7 @@ Dispatch all engineering/doc/git/review tasks via "$COVE_EXE" worker start/send 
 		langHint = "回复与派发语言跟随用户"
 	}
 	return fmt.Sprintf(`[MArc 总控严格模式 | 仓库：%s]
-所有开发/文档/Git/审查任务必须通过 "$COVE_EXE" worker start/send 异步派发，1–2 句回复后立即结束本轮（严禁轮询）；%s。
+所有开发/文档/Git/审查任务必须通过 MArc CLI 异步派发（PowerShell：& "$env:MARC_EXE" worker start/send；Bash："$MARC_EXE" worker start/send），1–2 句回复后立即结束本轮（严禁轮询）；%s。
 
 [用户请求]
 `, repoHint, langHint)
@@ -394,9 +394,13 @@ func BuildLeadTurnContextReminder(repoName, repoPath, lang string) string {
 		repoHint = strings.TrimSpace(repoName)
 	}
 	if lang == "en" {
-		return fmt.Sprintf("[Active MArc project: %s] Use only this project's files, history, and workers. You coordinate; Workers make code changes. Never claim their changes as your own. After dispatch, reply in one sentence. On completion, use at most two short sentences and list only Git-status-confirmed paths; omit generic next steps.\n\n", repoHint)
+		return fmt.Sprintf("[Active MArc project: %s] Use only this project's files, history, and workers. You coordinate; Workers make code changes. Never claim their changes as your own. After dispatch, reply in one sentence. On completion, use at most two short sentences and list only Git-status-confirmed paths; omit generic next steps. Call the app MArc. Use MARC_EXE for Worker CLI commands.\n\nFor each Worker --prompt, write a short multiline brief with separate Goal, Changes, Constraints, and Verification sections. Put each file or change on its own list line. Preserve actual newlines when passing the brief: use a PowerShell here-string or a quoted Bash heredoc assigned to a variable, then pass the quoted variable to --prompt.\n\n", repoHint)
 	}
-	return fmt.Sprintf("[当前 MArc 项目：%s] 只依据本项目的文件、历史和 Worker 结果回答。你的职责是协调，实际修改由 Worker 完成，不得把 Worker 的改动说成自己做的。派发后只用一句话回复；完成时最多两句，只列 Git 状态确认的路径，不给泛泛的下一步建议。\n\n", repoHint)
+	format := "每个 Worker 的 --prompt 使用实际换行，按「目标」「改动」「限制」「验收」分段，标题单独一行，每项改动或文件单独列一条。PowerShell 使用 here-string，Bash 使用带引号的 heredoc，将多行文本保存到变量，再把带引号的变量传给 --prompt。"
+	if lang == "auto" {
+		format += "段落标题跟随用户语言。"
+	}
+	return fmt.Sprintf("[当前 MArc 项目：%s] 只依据本项目的文件、历史和 Worker 结果回答。你的职责是协调，实际修改由 Worker 完成，不得把 Worker 的改动说成自己做的。派发后只用一句话回复；完成时最多两句，只列 Git 状态确认的路径，不给泛泛的下一步建议。产品名用 MArc，调用 Worker CLI 时使用 MARC_EXE。\n\n%s\n\n", repoHint, format)
 }
 
 // BuildWorkerSystemPrompt builds a lightweight guardrail + language + progressive skill prompt for sub-workers.
@@ -465,7 +469,7 @@ func buildWorkerRoutingHint(cfg config.Config, lang string) string {
 	return sb.String()
 }
 
-// SetServerRuntime configures the local Cove HTTP endpoint and token injected into Lead Agent sessions.
+// SetServerRuntime configures the local MArc HTTP endpoint and token injected into Lead Agent sessions.
 func (r *Runner) SetServerRuntime(baseURL, authToken, exePath string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -789,27 +793,35 @@ func (r *Runner) BuildTurnSpec(
 		}
 	}
 
-	// Inject MArc runtime env vars (kept under legacy COVE_* names) and prepend the executable directory
+	// Inject MArc runtime env vars and prepend the executable directory
 	// to Lead sessions' PATH so the packaged `marc worker ...` command resolves directly.
 	if sess.Role == "lead" {
 		leadEnv := map[string]string{
-			"COVE_REPO_ID":           wt.RepoID,
-			"COVE_REPO_PATH":         repoPath,
-			"COVE_PARENT_SESSION_ID": sess.ID,
+			"MARC_REPO_ID":           wt.RepoID,
+			"MARC_REPO_PATH":         repoPath,
+			"MARC_PARENT_SESSION_ID": sess.ID,
 		}
 		if repoName != "" {
-			leadEnv["COVE_REPO_NAME"] = repoName
+			leadEnv["MARC_REPO_NAME"] = repoName
 		}
 		if baseURL != "" {
-			leadEnv["COVE_URL"] = baseURL
+			leadEnv["MARC_URL"] = baseURL
 		}
 		if authToken != "" {
-			leadEnv["COVE_TOKEN"] = authToken
+			leadEnv["MARC_TOKEN"] = authToken
 		}
 		if exePath != "" {
-			leadEnv["COVE_EXE"] = exePath
+			leadEnv["MARC_EXE"] = exePath
 			if exeDir := strings.TrimSpace(filepath.Dir(exePath)); exeDir != "" && exeDir != "." {
 				leadEnv["PATH"] = prependPathEntry(findEnvValueCaseInsensitive(spec.Env, "PATH"), exeDir)
+			}
+		}
+		// Resumed sessions may still use the environment names in a saved Lead prompt.
+		if strings.TrimSpace(sess.CLISession) != "" {
+			for _, key := range []string{"EXE", "URL", "TOKEN", "REPO_ID", "REPO_NAME", "REPO_PATH", "PARENT_SESSION_ID"} {
+				if value := leadEnv["MARC_"+key]; value != "" {
+					leadEnv["COVE_"+key] = value
+				}
 			}
 		}
 		spec.Env = adapter.BuildEnv(spec.Env, nil, leadEnv)

@@ -18,25 +18,38 @@ interface ListItemNode {
 
 function splitCodeBlocks(src: string): Block[] {
   const blocks: Block[] = [];
-  const regex = /```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```/g;
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-
-  while ((match = regex.exec(src)) !== null) {
-    if (match.index > lastIndex) {
-      blocks.push({ type: 'text', content: src.slice(lastIndex, match.index) });
+  let lines: string[] = [];
+  let fence: { marker: string; lang: string } | undefined;
+  const flush = () => {
+    if (fence) {
+      blocks.push({ type: 'code', lang: fence.lang, content: lines.join('\n') });
+    } else if (lines.length > 0) {
+      blocks.push({ type: 'text', content: lines.join('\n') });
     }
-    blocks.push({
-      type: 'code',
-      lang: match[1] || 'text',
-      content: match[2].replace(/\n$/, ''),
-    });
-    lastIndex = regex.lastIndex;
+    lines = [];
+  };
+  for (const line of src.split(/\r?\n/)) {
+    const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!match) {
+      lines.push(line);
+      continue;
+    }
+    const [, marker, info] = match;
+    if (fence) {
+      if (marker[0] === fence.marker[0] && marker.length >= fence.marker.length && !info.trim()) {
+        flush();
+        fence = undefined;
+      } else {
+        lines.push(line);
+      }
+    } else if (marker[0] === '`' && info.includes('`')) {
+      lines.push(line);
+    } else {
+      flush();
+      fence = { marker, lang: info.trim().split(/\s+/)[0] || 'text' };
+    }
   }
-
-  if (lastIndex < src.length) {
-    blocks.push({ type: 'text', content: src.slice(lastIndex) });
-  }
+  flush();
   return blocks;
 }
 
@@ -110,8 +123,9 @@ function renderInline(text: string): React.ReactNode[] {
   return nodes;
 }
 
-function CodeBlock({ lang, content }: { lang: string; content: string }) {
+function CodeBlock({ lang, content, previewMarkdown }: { lang: string; content: string; previewMarkdown: boolean }) {
   const [copied, setCopied] = useState(false);
+  const [showSource, setShowSource] = useState(false);
 
   const handleCopy = async () => {
     try {
@@ -133,19 +147,36 @@ function CodeBlock({ lang, content }: { lang: string; content: string }) {
         style={{ borderBottom: '1px solid var(--border)', color: 'var(--text-muted)' }}
       >
         <span className="font-mono uppercase tracking-wider">{lang}</span>
-        <button
-          type="button"
-          onClick={handleCopy}
-          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
-          style={{ color: 'var(--text-secondary)' }}
-        >
-          {copied ? <Check size={11.5} /> : <Copy size={11.5} />}
-          <span>{copied ? '已复制' : '复制'}</span>
-        </button>
+        <div className="flex items-center gap-2">
+          {previewMarkdown && (
+            <button
+              type="button"
+              onClick={() => setShowSource((current) => !current)}
+              className="px-1.5 py-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
+            >
+              {showSource ? '预览' : '源码'}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleCopy}
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            {copied ? <Check size={11.5} /> : <Copy size={11.5} />}
+            <span>{copied ? '已复制' : '复制'}</span>
+          </button>
+        </div>
       </div>
-      <pre className="px-3.5 py-3 m-0 overflow-x-auto text-[12.5px] leading-[1.65] font-mono">
-        <code>{content}</code>
-      </pre>
+      {previewMarkdown && !showSource ? (
+        <div className="px-4 py-3" style={{ background: 'var(--bg-canvas)' }}>
+          <MarkdownView content={content} variant="chat" />
+        </div>
+      ) : (
+        <pre className="px-3.5 py-3 m-0 overflow-x-auto text-[12.5px] leading-[1.65] font-mono">
+          <code>{content}</code>
+        </pre>
+      )}
     </div>
   );
 }
@@ -186,17 +217,27 @@ function parseTableAlignments(sepLine: string): ('left' | 'center' | 'right')[] 
   });
 }
 
-export const MarkdownView: React.FC<{ content: string }> = ({ content }) => {
+export const MarkdownView: React.FC<{ content: string; variant?: 'chat' }> = ({ content, variant }) => {
   const blocks = splitCodeBlocks(content);
 
   return (
     <div
-      className="space-y-2.5 break-words text-[14px] leading-[1.75]"
+      className={variant === 'chat'
+        ? 'space-y-3 text-[15px] leading-[1.75] [overflow-wrap:anywhere]'
+        : 'space-y-2.5 break-words text-[14px] leading-[1.75]'}
       style={{ color: 'var(--text-primary)' }}
     >
       {blocks.map((blk, i) => {
         if (blk.type === 'code') {
-          return <CodeBlock key={i} lang={blk.lang || 'text'} content={blk.content} />;
+          const lang = blk.lang || 'text';
+          return (
+            <CodeBlock
+              key={i}
+              lang={lang}
+              content={blk.content}
+              previewMarkdown={variant === 'chat' && /^(?:markdown|md)$/i.test(lang)}
+            />
+          );
         }
 
         const lines = blk.content.split('\n');

@@ -295,14 +295,14 @@ func (e *jsonRPCError) Error() string {
 }
 
 type acpTurnState struct {
-	mu                sync.Mutex
-	permMode          string
-	cb                acpTurnCallbacks
-	emittedAny        bool
-	thoughtSeq        int
-	activeThoughtID   string
-	activeThoughtBuf  strings.Builder
-	toolSteps         map[string]Step
+	mu               sync.Mutex
+	permMode         string
+	cb               acpTurnCallbacks
+	emittedAny       bool
+	thoughtSeq       int
+	activeThoughtID  string
+	activeThoughtBuf strings.Builder
+	toolSteps        map[string]Step
 }
 
 func (ts *acpTurnState) markEmitted() {
@@ -641,8 +641,8 @@ func (w *acpWorker) initialize(ctx context.Context) error {
 		"protocolVersion":    1,
 		"clientCapabilities": map[string]any{},
 		"clientInfo": map[string]any{
-			"name":    "cove",
-			"version": "0.7.0",
+			"name":    "marc",
+			"version": "0.8.0",
 		},
 	})
 	if err != nil {
@@ -1016,7 +1016,7 @@ func (w *acpWorker) handleAgentRequest(env jsonRPCEnvelope, ts *acpTurnState) {
 		}
 
 	default:
-		w.reply(env.ID, nil, &jsonRPCError{Code: -32601, Message: "method not supported by cove client"})
+		w.reply(env.ID, nil, &jsonRPCError{Code: -32601, Message: "method not supported by MArc client"})
 	}
 }
 

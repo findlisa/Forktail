@@ -58,6 +58,7 @@ export interface LaunchTaskPayload {
   adapterId: string;
   model: string;
   permissionMode: PermissionMode;
+  inheritPermission?: boolean;
   effort: EffortLevel;
   contextWindow: number;
   fileRefs: WorkspaceFileEntry[];
@@ -70,6 +71,7 @@ interface NewTaskHomeProps {
   adapters: AdapterStatus[];
   defaultAdapterId: string;
   defaultPermissionMode: PermissionMode;
+  leadPermissions: Record<string, PermissionMode>;
   leadDisplayName: string;
   onAddRepo: () => void;
   onLaunch: (payload: LaunchTaskPayload) => Promise<void>;
@@ -137,6 +139,7 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
   adapters,
   defaultAdapterId,
   defaultPermissionMode,
+  leadPermissions,
   leadDisplayName,
   onAddRepo,
   onLaunch,
@@ -165,7 +168,12 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
   const [prompt, setPrompt] = useState('');
   const [adapterId, setAdapterId] = useState(defaultAdapterId);
   const [model, setModel] = useState('');
-  const [permissionMode, setPermissionMode] = useState<PermissionMode>(defaultPermissionMode);
+  const [projectPermissionMode, setProjectPermissionMode] = useState<PermissionMode>(defaultPermissionMode);
+  const [worktreePermission, setWorktreePermission] = useState<{ repoId: string; mode: PermissionMode }>();
+  const worktreeOverride = worktreePermission?.repoId === selectedRepoId ? worktreePermission.mode : undefined;
+  const permissionMode = mode === 'worktree'
+    ? worktreeOverride ?? leadPermissions[selectedRepoId] ?? projectPermissionMode
+    : projectPermissionMode;
   const [effort, setEffort] = useState<EffortLevel>('high');
   const [contextWindow, setContextWindow] = useState<number>(MAX_CONTEXT_WINDOW);
   const [fileRefs, setFileRefs] = useState<WorkspaceFileEntry[]>([]);
@@ -222,7 +230,7 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
 
   useEffect(() => {
     const repo = repos.find((r) => r.id === selectedRepoId);
-    setPermissionMode(repo?.permissionMode || defaultPermissionMode);
+    setProjectPermissionMode(repo?.permissionMode || defaultPermissionMode);
   }, [selectedRepoId, repos, defaultPermissionMode]);
 
   useEffect(() => {
@@ -483,6 +491,7 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
         adapterId: activeAdapter?.id || defaultAdapterId,
         model,
         permissionMode,
+        inheritPermission: mode === 'worktree' && worktreeOverride === undefined,
         effort,
         contextWindow,
         fileRefs,
@@ -501,13 +510,17 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
     PERMISSION_OPTIONS.find((p) => p.value === 'default') || PERMISSION_OPTIONS[0];
 
   const changePermissionMode = async (next: PermissionMode) => {
-    setPermissionMode(next);
     setPermOpen(false);
+    if (mode === 'worktree') {
+      setWorktreePermission({ repoId: selectedRepoId, mode: next });
+      return;
+    }
+    setProjectPermissionMode(next);
     if (!selectedRepo || selectedRepo.permissionMode === next) return;
     try {
       await api.patchRepo(selectedRepo.id, { permissionMode: next });
     } catch (err: any) {
-      setPermissionMode(selectedRepo.permissionMode || defaultPermissionMode);
+      setProjectPermissionMode(selectedRepo.permissionMode || defaultPermissionMode);
       onNotify?.(`保存项目权限失败：${err?.message || '未知错误'}`);
     }
   };
@@ -1292,10 +1305,24 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
                         }}
                       >
                         <div className="px-2.5 pt-1 pb-1.5 text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
-                          {selectedRepo ? `保存为「${selectedRepo.name}」的新任务默认权限` : '新任务默认权限'}
+                          {mode === 'worktree' ? '当前 Worktree 的权限' : selectedRepo ? `保存为「${selectedRepo.name}」的新任务默认权限` : '新任务默认权限'}
                         </div>
+                        {mode === 'worktree' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setWorktreePermission(undefined);
+                              setPermOpen(false);
+                            }}
+                            className="w-full px-2.5 py-2 rounded-lg text-left text-[12.5px] cursor-pointer hover:bg-[var(--bg-hover)] flex justify-between"
+                            style={{ background: worktreeOverride === undefined ? 'var(--accent-soft)' : undefined }}
+                          >
+                            <span>跟随主控</span>
+                            {worktreeOverride === undefined && <Check size={13} />}
+                          </button>
+                        )}
                         {PERMISSION_OPTIONS.map((opt) => {
-                          const active = opt.value === permissionMode;
+                          const active = opt.value === (mode === 'worktree' ? worktreeOverride : permissionMode);
                           return (
                             <button
                               key={opt.value}

@@ -27,8 +27,8 @@ import (
 	"marc/internal/ui"
 )
 
-// Version is set at build time via -ldflags or defaults to 0.7.0.
-var Version = "0.7.0"
+// Version is set at build time via -ldflags or defaults to 0.8.0.
+var Version = "0.8.0"
 
 func desktopBrowserFallbackURL(rawURL string) string {
 	return strings.NewReplacer("?marcDesktop=1", "", "?coveDesktop=1", "").Replace(rawURL)

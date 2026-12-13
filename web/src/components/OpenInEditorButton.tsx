@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Check, ChevronDown, Code2, Copy, Folder, Settings2 } from 'lucide-react';
+import { Check, Copy, Folder, FolderOpen, Settings2 } from 'lucide-react';
 import type { EditorId, ExternalEditor } from '../types';
 
 export function editorActionLabel(id: EditorId): string {
@@ -83,15 +83,11 @@ export const EditorLogo: React.FC<{ id: EditorId; size?: number; className?: str
 
 interface OpenInEditorButtonProps {
   editors?: ExternalEditor[];
-  /** Effective editor used by the primary action. */
+  /** Editor highlighted in the folder menu. */
   defaultEditorId: EditorId;
   targetPath?: string;
   onOpen: (id: EditorId) => void;
   onManage?: () => void;
-  /** Sidebar variant: one hover icon, no dropdown. */
-  compact?: boolean;
-  compactTitle?: string;
-  compactClassName?: string;
 }
 
 export const OpenInEditorButton: React.FC<OpenInEditorButtonProps> = ({
@@ -100,9 +96,6 @@ export const OpenInEditorButton: React.FC<OpenInEditorButtonProps> = ({
   targetPath,
   onOpen,
   onManage = () => {},
-  compact = false,
-  compactTitle,
-  compactClassName = '',
 }) => {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -127,61 +120,20 @@ export const OpenInEditorButton: React.FC<OpenInEditorButtonProps> = ({
     };
   }, [open]);
 
-  if (compact) {
-    return (
-      <button
-        type="button"
-        onClick={(e) => {
-          e.stopPropagation();
-          onOpen(defaultEditorId);
-        }}
-        className={`w-5 h-5 rounded inline-flex items-center justify-center cursor-pointer hover:bg-[var(--bg-hover)] transition-colors ${compactClassName}`}
-        style={{ color: 'var(--text-muted)' }}
-        title={compactTitle || editorActionLabel(defaultEditorId)}
-        aria-label={compactTitle || editorActionLabel(defaultEditorId)}
-      >
-        <Code2 size={14} strokeWidth={1.8} />
-      </button>
-    );
-  }
-
-  const handlePrimary = () => {
-    if (current?.available) {
-      onOpen(current.id);
-      return;
-    }
-    setOpen((v) => !v);
-  };
-
   return (
     <div ref={wrapRef} className="relative shrink-0">
-      <div
-        className="flex items-stretch h-7 rounded-[8px] overflow-hidden"
-        style={{ background: 'var(--bg-elevated)', boxShadow: 'var(--shadow-card)' }}
+      <button
+        type="button"
+        onClick={() => setOpen((value) => !value)}
+        className="cove-btn-ghost h-7 w-7 rounded-md inline-flex items-center justify-center cursor-pointer"
+        style={{ color: open ? 'var(--accent)' : 'var(--text-secondary)' }}
+        title="打开工作区文件夹"
+        aria-label="打开工作区文件夹"
+        aria-haspopup="menu"
+        aria-expanded={open}
       >
-        <button
-          type="button"
-          onClick={handlePrimary}
-          className="flex items-center gap-1.5 pl-[7px] pr-2.5 text-[12px] font-medium cursor-pointer transition-colors hover:bg-[var(--bg-hover)] whitespace-nowrap"
-          style={{ color: 'var(--text-primary)' }}
-          title={current ? `${editorActionLabel(current.id)}当前目录` : '在编辑器中打开'}
-        >
-          {current && <EditorLogo id={current.id} size={16} />}
-          <span>{current ? editorActionLabel(current.id) : '在编辑器中打开'}</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => setOpen((v) => !v)}
-          className="w-[23px] grid place-items-center border-l cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
-          style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
-          title="选择其他编辑器"
-          aria-label="选择其他编辑器"
-          aria-haspopup="menu"
-          aria-expanded={open}
-        >
-          <ChevronDown size={11} strokeWidth={2} />
-        </button>
-      </div>
+        {open ? <FolderOpen size={15} /> : <Folder size={15} />}
+      </button>
 
       {open && (
         <div
@@ -193,7 +145,7 @@ export const OpenInEditorButton: React.FC<OpenInEditorButtonProps> = ({
             className="px-2 pt-1.5 pb-1 text-[10px] font-semibold uppercase tracking-[0.05em]"
             style={{ color: 'var(--text-muted)' }}
           >
-            在编辑器中打开
+            打开工作区文件夹
           </div>
 
           {editors.map((ed, idx) => (

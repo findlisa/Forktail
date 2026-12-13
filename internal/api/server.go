@@ -576,6 +576,17 @@ func (s *Server) handleRestoreWorktreeFile(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	sessions, err := s.store.ListSessions(r.Context(), wt.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	for _, sess := range sessions {
+		if sess.Status == "running" || sess.Status == "starting" {
+			writeError(w, http.StatusConflict, "请在此 Worktree 的会话结束后再还原文件")
+			return
+		}
+	}
 	if err := s.gitMgr.RestoreFile(r.Context(), wt.Path, body.File); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -872,6 +883,11 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	permMode := strings.TrimSpace(body.PermissionMode)
+	if !store.IsValidPermissionMode(permMode) && !wt.IsLead {
+		if lead := s.projectLeadSession(r.Context(), wt.RepoID); lead != nil {
+			permMode = lead.PermissionMode
+		}
+	}
 	if !store.IsValidPermissionMode(permMode) {
 		projectMode := ""
 		if repo, repoErr := s.store.GetRepo(r.Context(), wt.RepoID); repoErr == nil {

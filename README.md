@@ -31,7 +31,7 @@ MArc 将本机已安装的 AI 编程 CLI（**Claude Code**、**CodeBuddy**、**C
 
 ---
 
-## Windows 绿色便携桌面版（`dist/v0.7.0/`）
+## Windows 绿色便携桌面版（`dist/v0.8.0/`）
 
 发行脚本构建 `MArc.exe`：双击即可打开独立桌面窗口，并在系统托盘提供快速打开、访问数据目录与退出操作。
 
@@ -45,7 +45,7 @@ MArc 将本机已安装的 AI 编程 CLI（**Claude Code**、**CodeBuddy**、**C
 - 本机已安装至少一个受支持的 AI 编程 CLI（例如 `claude`、`codebuddy`、`codex`、`gemini`、`trae-cli`、`opencode` 等）
 
 ### 直接运行发行包
-1. 进入 `dist/v0.7.0/` 目录，双击运行 `MArc.exe`；
+1. 进入 `dist/v0.8.0/` 目录，双击运行 `MArc.exe`；
 2. 首次启动在引导弹窗中确认统一存储目录（默认 `D:\MArc`）；
 3. 添加本地 Git 仓库，即可开始通过主控或独立 Worktree 协同开发。
 
@@ -68,9 +68,9 @@ pnpm --dir web exec tsc --noEmit
 
 ### 一键构建 Windows 桌面发行包
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\build-win.ps1 -Version 0.7.0
+powershell -ExecutionPolicy Bypass -File .\scripts\build-win.ps1 -Version 0.8.0
 ```
-构建产物将输出至 `dist/v0.7.0/`。
+构建产物将输出至 `dist/v0.8.0/`。
 
 ---
 

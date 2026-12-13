@@ -34,15 +34,15 @@ func runWorkerCLI(args []string, getenv func(string) string, stdout, stderr io.W
 	}
 
 	cfg := workerCLIConfig{
-		BaseURL:         strings.TrimRight(strings.TrimSpace(getenv("COVE_URL")), "/"),
-		Token:           strings.TrimSpace(getenv("COVE_TOKEN")),
-		RepoID:          strings.TrimSpace(getenv("COVE_REPO_ID")),
-		ParentSessionID: strings.TrimSpace(getenv("COVE_PARENT_SESSION_ID")),
+		BaseURL:         strings.TrimRight(workerEnv(getenv, "MARC_URL"), "/"),
+		Token:           workerEnv(getenv, "MARC_TOKEN"),
+		RepoID:          workerEnv(getenv, "MARC_REPO_ID"),
+		ParentSessionID: workerEnv(getenv, "MARC_PARENT_SESSION_ID"),
 		HTTPClient:      &http.Client{Timeout: 30 * time.Second},
 	}
 
 	if cfg.BaseURL == "" {
-		fmt.Fprintln(stderr, "error: COVE_URL environment variable is not set")
+		fmt.Fprintln(stderr, "error: MARC_URL environment variable is not set")
 		return 1
 	}
 
@@ -62,6 +62,13 @@ func runWorkerCLI(args []string, getenv func(string) string, stdout, stderr io.W
 	}
 }
 
+func workerEnv(getenv func(string) string, key string) string {
+	if value := strings.TrimSpace(getenv(key)); value != "" {
+		return value
+	}
+	return strings.TrimSpace(getenv("COVE_" + strings.TrimPrefix(key, "MARC_")))
+}
+
 func printWorkerUsage(w io.Writer) {
 	fmt.Fprintln(w, `Usage: marc worker <subcommand> [options]
 
@@ -72,10 +79,10 @@ Subcommands:
   send   <sessionId> --prompt "<msg>"
 
 Environment:
-  COVE_URL                MArc server base URL (e.g. http://127.0.0.1:54321)
-  COVE_TOKEN              MArc auth token (sent via legacy X-枝合-Token header)
-  COVE_REPO_ID            Default repository ID
-  COVE_PARENT_SESSION_ID  Default Lead Agent parent session ID`)
+  MARC_URL                MArc server base URL (e.g. http://127.0.0.1:54321)
+  MARC_TOKEN              MArc auth token
+  MARC_REPO_ID            Default repository ID
+  MARC_PARENT_SESSION_ID  Default Lead Agent parent session ID`)
 }
 
 func (c workerCLIConfig) doJSON(method, path string, payload any) (int, []byte, error) {
@@ -93,7 +100,7 @@ func (c workerCLIConfig) doJSON(method, path string, payload any) (int, []byte, 
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if c.Token != "" {
-		req.Header.Set("X-枝合-Token", c.Token)
+		req.Header.Set("X-Cove-Token", c.Token)
 	}
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {

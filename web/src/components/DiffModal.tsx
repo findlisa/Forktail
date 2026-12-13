@@ -33,6 +33,7 @@ interface DiffModalProps {
   repoName?: string;
   files: FileChange[];
   initialFile?: string | null;
+  initialScope?: DiffScope;
   loading: boolean;
   onRefresh: () => void;
   onOpenRawFile?: (relPath: string) => void;
@@ -43,7 +44,7 @@ interface DiffModalProps {
 }
 
 type DiffViewMode = 'unified' | 'split';
-type DiffScope = 'working' | 'branch';
+export type DiffScope = 'working' | 'branch';
 type StatusFilter = 'all' | 'M' | 'A' | 'D';
 
 interface ParsedDiffLine {
@@ -220,6 +221,7 @@ export const DiffModal: React.FC<DiffModalProps> = ({
   repoName,
   files,
   initialFile,
+  initialScope = 'working',
   loading,
   onRefresh,
   onOpenRawFile,
@@ -228,7 +230,7 @@ export const DiffModal: React.FC<DiffModalProps> = ({
   onRunChecks,
   onClose,
 }) => {
-  const [scope, setScope] = useState<DiffScope>('working');
+  const [scope, setScope] = useState<DiffScope>(initialScope);
   const [branchFiles, setBranchFiles] = useState<FileChange[]>([]);
   const [branchLoading, setBranchLoading] = useState(false);
   const [mergeStatus, setMergeStatus] = useState<MergeReadiness | null>(null);

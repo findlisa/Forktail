@@ -15,9 +15,8 @@ import {
   Trash2,
 } from 'lucide-react';
 import { getAdapterDisplayDefault } from '../api';
-import type { AdapterStatus, EditorId, NotificationItem, Repo, Session, Worktree } from '../types';
+import type { AdapterStatus, NotificationItem, Repo, Session, Worktree } from '../types';
 import { ModelIcon } from './ModelIcon';
-import { EditorLogo, OpenInEditorButton } from './OpenInEditorButton';
 
 interface SidebarProps {
   width: number;
@@ -40,10 +39,6 @@ interface SidebarProps {
   onOpenAddRepo: () => void;
   onOpenCleanupRepo: (repo: Repo) => void;
   onOpenSettings: () => void;
-  defaultEditorId: EditorId;
-  editorActionText: string;
-  onOpenRepoInEditor: (repo: Repo, editorId?: EditorId) => void;
-  onOpenWorktreeInEditor: (wt: Worktree) => void;
   onDeleteRepo: (repo: Repo) => void;
   onDeleteWorktree: (wt: Worktree) => void;
   onDeleteSession: (sessionId: string) => void;
@@ -87,10 +82,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenAddRepo,
   onOpenCleanupRepo,
   onOpenSettings,
-  defaultEditorId,
-  editorActionText,
-  onOpenRepoInEditor,
-  onOpenWorktreeInEditor,
   onDeleteRepo,
   onDeleteWorktree,
   onDeleteSession,
@@ -358,34 +349,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         boxShadow: 'var(--shadow-popover)',
                       }}
                     >
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMenuRepoId(null);
-                          onOpenRepoInEditor(repo);
-                        }}
-                        className="w-full px-2.5 py-1.5 rounded-lg text-left text-[12px] flex items-center gap-2 hover:bg-[var(--bg-hover)] cursor-pointer"
-                        style={{ color: 'var(--text-primary)' }}
-                        title={`${editorActionText}项目目录`}
-                      >
-                        <EditorLogo id={defaultEditorId} size={13} />
-                        <span className="truncate">{editorActionText}项目目录</span>
-                      </button>
-                      {defaultEditorId !== 'explorer' && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setMenuRepoId(null);
-                            onOpenRepoInEditor(repo, 'explorer');
-                          }}
-                          className="w-full px-2.5 py-1.5 rounded-lg text-left text-[12px] flex items-center gap-2 hover:bg-[var(--bg-hover)] cursor-pointer"
-                          style={{ color: 'var(--text-primary)' }}
-                        >
-                          <EditorLogo id="explorer" size={13} />
-                          <span>在资源管理器中显示</span>
-                        </button>
-                      )}
-                      <div className="my-1 border-t" style={{ borderColor: 'var(--border)' }} />
                       {repoIsGit && (
                         <>
                           <button
@@ -564,14 +527,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                   {diffCount}
                                 </span>
                               ) : null}
-                              <span className="hidden group-hover:inline-flex shrink-0">
-                                <OpenInEditorButton
-                                  compact
-                                  defaultEditorId={defaultEditorId}
-                                  onOpen={() => onOpenWorktreeInEditor(wt)}
-                                  compactTitle={`${editorActionText}此 Worktree`}
-                                />
-                              </span>
                               <button
                                 type="button"
                                 onClick={(e) => {
@@ -717,14 +672,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
                               {diffCount}
                             </span>
                           ) : null}
-                          <span className="hidden group-hover:inline-flex shrink-0">
-                            <OpenInEditorButton
-                              compact
-                              defaultEditorId={defaultEditorId}
-                              onOpen={() => onOpenWorktreeInEditor(wt)}
-                              compactTitle={`${editorActionText}此 Worktree`}
-                            />
-                          </span>
                           <button
                             type="button"
                             onClick={(e) => {
