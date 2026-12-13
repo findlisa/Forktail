@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"marc/internal/config"
-	"marc/internal/skills"
+	"forktail/internal/config"
+	"forktail/internal/skills"
 )
 
 func (s *Server) handleSetDataDir(w http.ResponseWriter, r *http.Request) {
@@ -59,7 +59,7 @@ func (s *Server) handleSetDataDir(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_ = skills.EnsureMaterialized(s.cfgMgr.SkillsDir())
-	// Write portable cove-home.json next to executable (best-effort; ignore read-only test binary dirs).
+	// Write the portable forktail-home.json pointer next to the executable.
 	_ = config.WriteHomePointer(newDir)
 
 	updated := s.cfgMgr.Get()

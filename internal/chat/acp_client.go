@@ -15,8 +15,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"marc/internal/adapter"
-	"marc/internal/pty"
+	"forktail/internal/adapter"
+	"forktail/internal/pty"
 )
 
 const (
@@ -94,7 +94,7 @@ func (p *acpPool) evictIdle() {
 }
 
 func (p *acpPool) isDisabled(exe string) bool {
-	if strings.TrimSpace(os.Getenv("COVE_DISABLE_ACP")) == "1" {
+	if strings.TrimSpace(os.Getenv("FORKTAIL_DISABLE_ACP")) == "1" {
 		return true
 	}
 	key := strings.ToLower(filepath.Clean(strings.TrimSpace(exe)))
@@ -641,8 +641,8 @@ func (w *acpWorker) initialize(ctx context.Context) error {
 		"protocolVersion":    1,
 		"clientCapabilities": map[string]any{},
 		"clientInfo": map[string]any{
-			"name":    "marc",
-			"version": "0.8.0",
+			"name":    "forktail",
+			"version": "0.9.0",
 		},
 	})
 	if err != nil {
@@ -1016,7 +1016,7 @@ func (w *acpWorker) handleAgentRequest(env jsonRPCEnvelope, ts *acpTurnState) {
 		}
 
 	default:
-		w.reply(env.ID, nil, &jsonRPCError{Code: -32601, Message: "method not supported by MArc client"})
+		w.reply(env.ID, nil, &jsonRPCError{Code: -32601, Message: "method not supported by Forktail client"})
 	}
 }
 

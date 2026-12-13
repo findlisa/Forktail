@@ -89,7 +89,7 @@ func HandlerWithFS(sub fs.FS) http.Handler {
 		if err != nil {
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = w.Write([]byte("MArc 界面资源尚未构建。请运行 scripts/build-win.ps1 或 pnpm --dir web build。"))
+			_, _ = w.Write([]byte("Forktail 界面资源尚未构建。请运行 scripts/build-win.ps1 或 pnpm --dir web build。"))
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")

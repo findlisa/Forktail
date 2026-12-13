@@ -8,7 +8,7 @@ import (
 	"runtime"
 	"strings"
 
-	"marc/internal/config"
+	"forktail/internal/config"
 )
 
 // Invocation is the real executable (plus fixed leading args) behind an adapter command.

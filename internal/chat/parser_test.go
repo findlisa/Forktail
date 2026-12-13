@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"marc/internal/adapter"
-	"marc/internal/config"
-	"marc/internal/store"
+	"forktail/internal/adapter"
+	"forktail/internal/config"
+	"forktail/internal/store"
 )
 
 func TestStreamParserClaudeEvents(t *testing.T) {
@@ -403,15 +403,15 @@ func TestLeadBuildTurnSpecOrchestrationGuardrailsAndEnv(t *testing.T) {
 		t.Fatalf("expected --dangerously-skip-permissions in Lead args: %v", prep.Spec.Args)
 	}
 
-	// Child env must include COVE_* vars including COVE_REPO_PATH & COVE_REPO_NAME and exe dir on PATH.
+	// Child env must include COVE_* vars including FORKTAIL_REPO_PATH & FORKTAIL_REPO_NAME and exe dir on PATH.
 	envCheck := map[string]string{
-		"COVE_EXE":               fakeExe,
-		"COVE_URL":               "http://127.0.0.1:45678",
-		"COVE_TOKEN":             "tok_secret_99",
-		"COVE_REPO_ID":           "repo_abc",
-		"COVE_REPO_PATH":         repoRoot,
-		"COVE_REPO_NAME":         "my-project",
-		"COVE_PARENT_SESSION_ID": "sess_lead_1",
+		"FORKTAIL_EXE":               fakeExe,
+		"FORKTAIL_URL":               "http://127.0.0.1:45678",
+		"FORKTAIL_TOKEN":             "tok_secret_99",
+		"FORKTAIL_REPO_ID":           "repo_abc",
+		"FORKTAIL_REPO_PATH":         repoRoot,
+		"FORKTAIL_REPO_NAME":         "my-project",
+		"FORKTAIL_PARENT_SESSION_ID": "sess_lead_1",
 	}
 	for k, want := range envCheck {
 		if got := findEnvValueCaseInsensitive(prep.Spec.Env, k); got != want {

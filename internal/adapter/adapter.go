@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"marc/internal/config"
+	"forktail/internal/config"
 )
 
 // AdapterStatus enriches AdapterConfig with runtime detection and discovered models.

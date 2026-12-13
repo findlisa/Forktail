@@ -8,7 +8,7 @@ interface FirstRunModalProps {
 }
 
 export const FirstRunModal: React.FC<FirstRunModalProps> = ({ initialDataDir, onCompleted }) => {
-  const [dataDir, setDataDir] = useState(initialDataDir || 'D:\\MArc');
+  const [dataDir, setDataDir] = useState(initialDataDir || 'D:\\Forktail');
   const [picking, setPicking] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -32,7 +32,7 @@ export const FirstRunModal: React.FC<FirstRunModalProps> = ({ initialDataDir, on
     e.preventDefault();
     const target = dataDir.trim();
     if (!target) {
-      setError('请填写或选择 MArc 统一数据目录');
+      setError('请填写或选择 Forktail 统一数据目录');
       return;
     }
     setSaving(true);
@@ -61,7 +61,7 @@ export const FirstRunModal: React.FC<FirstRunModalProps> = ({ initialDataDir, on
       >
         <div className="px-6 pt-6 pb-4 border-b" style={{ borderColor: 'var(--border)' }}>
           <div>
-            <h2 className="text-[16px] font-semibold tracking-tight">欢迎使用 MArc 0.7 · 首次存储目录设置</h2>
+            <h2 className="text-[16px] font-semibold tracking-tight">欢迎使用 Forktail 0.9 · 首次存储目录设置</h2>
             <p className="text-[12px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
               所有生成内容与配置均统一存放在您指定的绿色目录中，零注册表、零 AppData 残留
             </p>
@@ -70,13 +70,13 @@ export const FirstRunModal: React.FC<FirstRunModalProps> = ({ initialDataDir, on
 
         <form onSubmit={handleConfirm} className="p-6 space-y-5">
           <div className="space-y-2">
-            <label className="block text-[12.5px] font-semibold">MArc 统一存放目录</label>
+            <label className="block text-[12.5px] font-semibold">Forktail 统一存放目录</label>
             <div className="flex items-center gap-2">
               <input
                 type="text"
                 value={dataDir}
                 onChange={(e) => setDataDir(e.target.value)}
-                placeholder="D:\MArc"
+                placeholder="D:\Forktail"
                 className="flex-1 px-3 py-2 rounded-xl border text-[13px] font-mono outline-none focus:border-[var(--accent)]"
                 style={{ background: 'var(--bg-canvas)', borderColor: 'var(--border-strong)' }}
               />
@@ -92,7 +92,7 @@ export const FirstRunModal: React.FC<FirstRunModalProps> = ({ initialDataDir, on
               </button>
             </div>
             <div className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-              默认路径为 <code className="font-mono">D:\MArc</code>；后续也可随时在「设置 → 通知与系统」中更改。
+              默认路径为 <code className="font-mono">D:\Forktail</code>；后续也可随时在「设置 → 通知与系统」中更改。
             </div>
           </div>
 
@@ -102,11 +102,11 @@ export const FirstRunModal: React.FC<FirstRunModalProps> = ({ initialDataDir, on
           >
             <div className="font-semibold flex items-center gap-1.5" style={{ color: 'var(--text-primary)' }}>
               <ShieldCheck size={14} style={{ color: 'var(--status-ok)' }} />
-              <span>该目录将集中存放 MArc 的全部文件：</span>
+              <span>该目录将集中存放 Forktail 的全部文件：</span>
             </div>
             <ul className="pl-5 list-disc space-y-0.5 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
               <li>
-                <code className="font-mono">config.json</code> / <code className="font-mono">cove.db</code>（配置与会话数据库）
+                <code className="font-mono">config.json</code> / <code className="font-mono">forktail.db</code>（配置与会话数据库）
               </li>
               <li>
                 <code className="font-mono">workspaces\</code>（子 Worker 的隔离 Git Worktree）

@@ -263,7 +263,7 @@ func TestStoreContextWindowAndLeadOrchestrationFields(t *testing.T) {
 	repo := Repo{
 		ID:            "repo_lead",
 		Name:          "cove",
-		RootPath:      `D:\code\MArc`,
+		RootPath:      `D:\code\Forktail`,
 		DefaultBranch: "main",
 	}
 	if err := st.CreateRepo(ctx, repo); err != nil {

@@ -30,7 +30,7 @@ func init() {
 	}
 }
 
-//go:embed marc_tray_icon.png
+//go:embed forktail_tray_icon.png
 var marcTrayIconPNG []byte
 
 var (
@@ -154,10 +154,10 @@ type notifyIconDataW struct {
 
 func showFatalError(mode, msg string) {
 	if mode == "cli" {
-		fmt.Fprintf(os.Stderr, "MArc 启动失败: %s\n", msg)
+		fmt.Fprintf(os.Stderr, "Forktail 启动失败: %s\n", msg)
 		return
 	}
-	titlePtr, _ := windows.UTF16PtrFromString("MArc 启动失败")
+	titlePtr, _ := windows.UTF16PtrFromString("Forktail 启动失败")
 	msgPtr, _ := windows.UTF16PtrFromString(msg)
 	_, _, _ = procMessageBoxW.Call(0, uintptr(unsafe.Pointer(msgPtr)), uintptr(unsafe.Pointer(titlePtr)), mbOK|mbIconError)
 }
@@ -202,7 +202,7 @@ func launchDesktopApp(launchURL, profileDir string, onClosed func()) {
 	}
 	h := mullion.New(mullion.Config{
 		URL:                   launchURL,
-		Title:                 "MArc",
+		Title:                 "Forktail",
 		Width:                 1360,
 		Height:                860,
 		TitlebarHeight:        44,
@@ -283,7 +283,7 @@ func (t *trayController) runLoop() {
 	hInstRet, _, _ := procGetModuleHandleW.Call(0)
 	hInst := windows.Handle(hInstRet)
 
-	className, _ := windows.UTF16PtrFromString("MArcTrayHiddenWindowClass")
+	className, _ := windows.UTF16PtrFromString("ForktailTrayHiddenWindowClass")
 	wndProc := syscall.NewCallback(trayWndProc)
 
 	wc := wndClassExW{
@@ -318,7 +318,7 @@ func (t *trayController) runLoop() {
 	t.hwnd = hwnd
 	t.mu.Unlock()
 
-	hIcon, customIcon := createMArcTrayIcon()
+	hIcon, customIcon := createForktailTrayIcon()
 	defer func() {
 		if customIcon && hIcon != 0 {
 			_, _, _ = procDestroyIcon.Call(uintptr(hIcon))
@@ -404,9 +404,9 @@ func showTrayContextMenu(hwnd windows.Handle) {
 	}
 	defer procDestroyMenu.Call(menuRet)
 
-	openLabel, _ := windows.UTF16PtrFromString("打开 MArc 工作台")
+	openLabel, _ := windows.UTF16PtrFromString("打开 Forktail 工作台")
 	dirLabel, _ := windows.UTF16PtrFromString("打开数据目录")
-	quitLabel, _ := windows.UTF16PtrFromString("退出 MArc")
+	quitLabel, _ := windows.UTF16PtrFromString("退出 Forktail")
 
 	_, _, _ = procAppendMenuW.Call(menuRet, mfString, menuIDOpenUI, uintptr(unsafe.Pointer(openLabel)))
 	_, _, _ = procAppendMenuW.Call(menuRet, mfString, menuIDOpenDataDir, uintptr(unsafe.Pointer(dirLabel)))
@@ -419,10 +419,10 @@ func showTrayContextMenu(hwnd windows.Handle) {
 	_, _, _ = procTrackPopupMenu.Call(menuRet, tpmLeftAlign|tpmBottomAlign|tpmRightButton, uintptr(pt.X), uintptr(pt.Y), 0, uintptr(hwnd), 0)
 }
 
-// loadMArcResourceIcon loads the exact physical-DPI icon from our embedded Win32 RT_GROUP_ICON
+// loadForktailResourceIcon loads the exact physical-DPI icon from our embedded Win32 RT_GROUP_ICON
 // resource (16/20/24/32/40/48/64/96/128/256px) so Windows never blurry-scales the tray or taskbar icon.
 // Returns (handle, shouldDestroy).
-func loadMArcResourceIcon(small bool, shared bool) (windows.Handle, bool) {
+func loadForktailResourceIcon(small bool, shared bool) (windows.Handle, bool) {
 	cxMetric, cyMetric := uintptr(smCxIcon), uintptr(smCyIcon)
 	if small {
 		cxMetric, cyMetric = uintptr(smCxSmIcon), uintptr(smCySmIcon)
@@ -470,7 +470,7 @@ func loadMArcResourceIcon(small bool, shared bool) (windows.Handle, bool) {
 	return windows.Handle(defRet), false
 }
 
-// createMArcTrayIcon loads a crisp exact-DPI HICON for the Windows 11 notification area.
-func createMArcTrayIcon() (windows.Handle, bool) {
-	return loadMArcResourceIcon(true, false)
+// createForktailTrayIcon loads a crisp exact-DPI HICON for the Windows 11 notification area.
+func createForktailTrayIcon() (windows.Handle, bool) {
+	return loadForktailResourceIcon(true, false)
 }

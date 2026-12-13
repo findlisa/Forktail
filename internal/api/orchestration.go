@@ -16,11 +16,11 @@ import (
 
 	"github.com/google/uuid"
 
-	"marc/internal/adapter"
-	"marc/internal/chat"
-	"marc/internal/config"
-	"marc/internal/git"
-	"marc/internal/store"
+	"forktail/internal/adapter"
+	"forktail/internal/chat"
+	"forktail/internal/config"
+	"forktail/internal/git"
+	"forktail/internal/store"
 )
 
 // WorkerSummary aggregates live session, worktree, git diff stats, and latest output for a sub-worker.
@@ -294,7 +294,7 @@ func (s *Server) handleEnsureRepoLead(w http.ResponseWriter, r *http.Request) {
 
 	permMode := strings.TrimSpace(body.PermissionMode)
 	if !store.IsValidPermissionMode(permMode) {
-		// Default Lead sessions to bypassPermissions so running `$COVE_EXE worker ...` is never blocked.
+		// Default Lead sessions to bypassPermissions so running `$FORKTAIL_EXE worker ...` is never blocked.
 		permMode = "bypassPermissions"
 	}
 
@@ -416,7 +416,7 @@ func (s *Server) handleCreateWorker(w http.ResponseWriter, r *http.Request) {
 
 	branch := strings.TrimSpace(body.Branch)
 	if branch == "" {
-		branch = "marc/" + slug
+		branch = "forktail/" + slug
 	}
 	baseBranch := strings.TrimSpace(body.BaseBranch)
 	if baseBranch == "" {

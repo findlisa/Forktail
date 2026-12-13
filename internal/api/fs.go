@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"marc/internal/store"
+	"forktail/internal/store"
 )
 
 // DirEntry describes a subdirectory or drive returned by GET /api/fs/list.

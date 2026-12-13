@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Forktail · 顶部布局预览</title>
+  <style>
+    :root { font-family: Inter, "Microsoft YaHei", system-ui, sans-serif; color: #292d32; background: #ecebe9; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    button { font: inherit; cursor: pointer; }
+    .switcher { position: fixed; z-index: 5; left: 50%; bottom: 22px; transform: translateX(-50%); display: flex; gap: 4px; padding: 5px; border: 1px solid #dfdcd7; border-radius: 13px; background: #fff; box-shadow: 0 8px 30px #0002; }
+    .switcher button { border: 0; border-radius: 9px; padding: 9px 17px; background: transparent; color: #676b72; font-size: 13px; }
+    .switcher button.active { background: #282c33; color: #fff; }
+    .window { display: flex; width: min(1600px, calc(100vw - 48px)); height: min(900px, calc(100vh - 48px)); margin: 24px auto; overflow: hidden; border: 1px solid #d9d7d3; border-radius: 11px; background: #fff; box-shadow: 0 16px 45px #3e3a3222; }
+    .sidebar { width: 286px; flex: none; display: flex; flex-direction: column; background: #faf9f8; border-right: 1px solid #eeecea; }
+    .side-top { height: 52px; display: flex; align-items: center; gap: 10px; padding: 0 16px; }
+    .brand-mark { width: 20px; height: 20px; object-fit: contain; }
+    .brand { font-size: 13px; font-weight: 700; letter-spacing: -.2px; }
+    .version { font-size: 11px; color: #8d9198; }
+    .sidebar-main { padding: 10px 10px 0; }
+    .new-task { display: flex; align-items: center; justify-content: space-between; width: 100%; border: 0; border-radius: 9px; padding: 10px 12px; background: #efedeb; text-align: left; font-weight: 600; }
+    .key { padding: 2px 6px; border: 1px solid #d9d6d2; border-radius: 5px; background: #fff; color: #858990; font: 11px ui-monospace, Consolas, monospace; }
+    .side-label { margin: 22px 8px 12px; color: #8c9094; font-size: 11px; }
+    .project, .lead { padding: 10px 12px; font-size: 13px; }
+    .project { font-weight: 650; }
+    .lead { background: #ebe9e7; border-radius: 8px; font-weight: 650; }
+    .side-bottom { margin-top: auto; display: flex; justify-content: space-between; padding: 13px 16px; color: #575c64; font-size: 12px; }
+    .main { min-width: 0; flex: 1; display: flex; flex-direction: column; background: #fff; }
+    .titlebar { height: 52px; flex: none; display: flex; align-items: center; padding-left: 27px; border-bottom: 1px solid #f0efed; }
+    .location { display: flex; align-items: center; gap: 10px; min-width: 0; white-space: nowrap; font-size: 13px; }
+    .repo { font-weight: 650; }
+    .slash { color: #bbbfc4; }
+    .session { color: #535a62; font-weight: 600; }
+    .branch { display: inline-flex; align-items: center; gap: 5px; margin-left: 12px; padding: 4px 8px; border-radius: 6px; background: #f4f3f1; color: #777d82; font: 11px ui-monospace, Consolas, monospace; }
+    .right { display: flex; align-items: center; gap: 4px; margin-left: auto; padding-left: 18px; }
+    .tool { height: 32px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; border: 0; border-radius: 7px; padding: 0 8px; background: transparent; color: #565d64; font-size: 12px; }
+    .tool:hover { background: #f2f1ef; }
+    .tool svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+    .divider { height: 20px; width: 1px; margin: 0 7px; background: #e8e7e5; }
+    .window-actions { display: flex; align-items: center; height: 100%; margin-left: 10px; }
+    .window-actions span { width: 38px; text-align: center; color: #6f747a; font-size: 16px; }
+    .subbar { display: none; height: 42px; flex: none; align-items: center; justify-content: space-between; padding: 0 27px; border-bottom: 1px solid #f0efed; }
+    .subbar-label { color: #7a8086; font-size: 12px; }
+    .subbar-status { display: flex; align-items: center; gap: 7px; color: #6f777c; font-size: 11px; }
+    .dot { width: 6px; height: 6px; border-radius: 50%; background: #67a682; }
+    .content { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+    .chat { width: min(710px, calc(100% - 70px)); margin: 90px auto 0; font-size: 14px; line-height: 1.8; }
+    .bubble { width: max-content; max-width: 100%; margin: 0 0 48px auto; padding: 9px 15px; border: 1px solid #ebe9e7; border-radius: 16px; background: #f9f8f7; }
+    .activity { margin-bottom: 22px; color: #858b91; font-size: 12px; }
+    .answer { color: #33383e; }
+    .answer p { margin: 0 0 10px; }
+    .answer strong { color: #242a30; }
+    .meta { margin-top: 20px; color: #9a9fa4; font-size: 11px; }
+    .composer { width: min(710px, calc(100% - 70px)); margin: auto auto 24px; padding: 14px 17px; border: 1px solid #eceae7; border-radius: 19px; color: #8b9097; box-shadow: 0 2px 4px #00000008; }
+    .composer-bottom { display: flex; justify-content: space-between; margin-top: 31px; font-size: 12px; }
+    .send { display: grid; place-items: center; width: 28px; height: 28px; margin: -5px -7px -5px 0; border-radius: 50%; background: #33383e; color: #fff; }
+    .window[data-mode="layered"] .titlebar { border-bottom: 0; }
+    .window[data-mode="layered"] .titlebar .location { display: none; }
+    .window[data-mode="layered"] .subbar { display: flex; }
+    .window[data-mode="layered"] .subbar .location { font-size: 13px; }
+    .window[data-mode="layered"] .subbar .branch { margin-left: 8px; }
+    .sidebar button, .titlebar button { transition: background .15s ease, color .15s ease; }
+    .project, .lead { width: 100%; border: 0; background: transparent; text-align: left; cursor: pointer; }
+    .project:hover, .lead:hover { background: #efedeb; }
+    .lead.selected { background: #ebe9e7; }
+    .side-bottom button { border: 0; background: transparent; color: inherit; padding: 4px; }
+    .side-bottom button:hover { color: #20252b; }
+    .location .repo, .location .session { border: 0; padding: 3px 5px; border-radius: 5px; background: transparent; color: inherit; }
+    .location .repo:hover, .location .session:hover { background: #efedeb; }
+    .overlay { position: fixed; z-index: 8; inset: 0; display: none; align-items: center; justify-content: center; background: #171b20a6; }
+    .overlay.open { display: flex; }
+    .dialog { width: min(760px, calc(100vw - 40px)); max-height: min(600px, calc(100vh - 60px)); display: flex; overflow: hidden; border-radius: 15px; background: #fff; box-shadow: 0 24px 70px #0003; }
+    .dialog-nav { width: 172px; flex: none; padding: 22px 12px; border-right: 1px solid #eceae8; background: #faf9f8; }
+    .dialog-nav h2 { margin: 0 10px 18px; font-size: 12px; color: #848a90; font-weight: 600; }
+    .dialog-nav button { display: block; width: 100%; border: 0; border-radius: 7px; padding: 9px 10px; text-align: left; background: transparent; color: #5b626a; font-size: 12px; }
+    .dialog-nav button.active { background: #ebe9e7; color: #292d32; font-weight: 650; }
+    .dialog-body { flex: 1; min-width: 0; overflow: auto; }
+    .dialog-head { display: flex; align-items: center; justify-content: space-between; padding: 17px 22px; border-bottom: 1px solid #eeecea; }
+    .dialog-head strong { font-size: 14px; }
+    .close { border: 0; background: transparent; color: #6c737a; font-size: 20px; }
+    .dialog-content { padding: 23px; }
+    .section-label { margin: 0 0 11px; color: #777f86; font-size: 12px; font-weight: 650; }
+    .theme-cards { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .theme-card { border: 1px solid #e1dfdd; border-radius: 11px; padding: 9px; background: #fff; text-align: left; }
+    .theme-card.active { border: 2px solid #454d56; padding: 8px; }
+    .theme-sample { height: 86px; display: flex; overflow: hidden; border: 1px solid #e7e5e2; border-radius: 6px; background: #fff; }
+    .theme-sample.dark { background: #24292f; border-color: #444b53; }
+    .theme-sample i { width: 32%; background: #faf9f8; border-right: 1px solid #eceae8; }
+    .theme-sample.dark i { background: #1c2025; border-color: #444b53; }
+    .theme-sample b { width: 48%; height: 7px; margin: 18px; border-radius: 4px; background: #e4e3e1; }
+    .theme-sample.dark b { background: #444b53; }
+    .theme-card span { display: block; margin: 10px 3px 3px; color: #343a40; font-size: 12px; font-weight: 650; }
+    .theme-card small { display: block; margin: 0 3px 3px; color: #838990; font-size: 11px; }
+    .helper { margin-top: 22px; padding: 12px 14px; border-radius: 9px; background: #f7f6f5; color: #777f86; font-size: 12px; }
+    .popover { position: absolute; z-index: 7; top: 62px; right: 125px; display: none; width: 280px; padding: 10px; border: 1px solid #e6e3e0; border-radius: 12px; background: #fff; box-shadow: 0 10px 28px #0002; font-size: 12px; }
+    .popover.open { display: block; }
+    .popover strong { display: block; margin: 3px 7px 8px; }
+    .popover button { width: 100%; border: 0; border-radius: 7px; padding: 9px; background: transparent; text-align: left; color: #454d56; font-size: 12px; }
+    .popover button:hover { background: #f4f3f1; }
+    .toast { position: fixed; z-index: 12; left: 50%; top: 32px; transform: translateX(-50%); display: none; padding: 10px 15px; border-radius: 9px; background: #323b45; color: #fff; box-shadow: 0 10px 25px #0002; font-size: 12px; }
+    .toast.show { display: block; }
+    .window[data-theme="dark"] { background: #24292f; color: #f0f1f2; border-color: #3f464e; }
+    .window[data-theme="dark"] .sidebar, .window[data-theme="dark"] .side-top { background: #1c2025; border-color: #343b43; }
+    .window[data-theme="dark"] .main, .window[data-theme="dark"] .titlebar, .window[data-theme="dark"] .content { background: #24292f; border-color: #3f464e; }
+    .window[data-theme="dark"] .new-task, .window[data-theme="dark"] .lead.selected, .window[data-theme="dark"] .bubble { background: #343b43; color: #f0f1f2; border-color: #414850; }
+    .window[data-theme="dark"] .project, .window[data-theme="dark"] .lead, .window[data-theme="dark"] .answer, .window[data-theme="dark"] .answer strong { color: #f0f1f2; }
+    .window[data-theme="dark"] .composer { border-color: #414850; color: #aeb5bc; }
+    .window[data-theme="dark"] .tool, .window[data-theme="dark"] .location, .window[data-theme="dark"] .side-bottom { color: #c0c4c8; }
+    @media (max-width: 900px) { .window { width: 100vw; height: 100vh; margin: 0; border-radius: 0; } .sidebar { width: 230px; } .branch { display: none; } .chat { margin-top: 55px; } }
+  </style>
+</head>
+<body>
+  <div class="window" id="preview" data-mode="compact">
+    <aside class="sidebar">
+      <div class="side-top"><img class="brand-mark" src="../../web/public/icon-32.png" alt=""><span class="brand">Forktail</span><span class="version">0.9</span></div>
+      <div class="sidebar-main">
+        <button class="new-task" data-action="new-task"><span>＋ &nbsp;新建任务</span><span class="key">Ctrl N</span></button>
+        <div class="side-label">项目</div>
+        <button class="project" data-action="project">♧ &nbsp;codex</button>
+        <button class="lead selected" data-action="lead">✦ &nbsp;Lead</button>
+      </div>
+      <div class="side-bottom"><button data-action="add-project">⊞ &nbsp;添加项目</button><button data-action="settings">⚙ &nbsp;设置</button></div>
+    </aside>
+    <section class="main">
+      <header class="titlebar">
+        <div class="location"><button class="repo" data-action="project">codex</button><span class="slash">/</span><button class="session" data-action="lead">Lead</button><span class="branch">⌁ master</span></div>
+        <div class="right">
+          <button class="tool" title="Diff · Ctrl+D" data-action="diff"><svg viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 9h6M12 6v6M9 16h6"/></svg>Diff</button>
+          <button class="tool" title="在编辑器中打开" data-action="folder"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10H3z"/></svg></button>
+          <div class="divider"></div>
+          <button class="tool" title="搜索 · Ctrl+K" data-action="search"><svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></svg></button>
+          <button class="tool" title="通知" data-action="notification"><svg viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 8-3 8-3 10h18c0-2-3-2-3-10M10 21h4"/></svg></button>
+          <div class="divider"></div>
+          <div class="window-actions"><span>−</span><span>□</span><span>×</span></div>
+        </div>
+      </header>
+      <div class="subbar"><div class="location"><span class="repo">codex</span><span class="slash">/</span><span class="session">Lead</span><span class="branch">⌁ master</span></div><div class="subbar-status"><span class="dot"></span>会话就绪</div></div>
+      <div class="content">
+        <div class="chat">
+          <div class="bubble">你好，下一步是干嘛?</div>
+          <div class="activity">▣ &nbsp;运行了命令 · 检索了代码 &nbsp;12 步 ›</div>
+          <div class="answer"><p>当前没有进行中的 Worker，目标仓库工作区干净，最新提交是 <strong>c220be0</strong>。</p><p>按 README 的 Notes，项目当前最明确的下一阶段是 <strong>业务数据 MySQL 持久化</strong>。库表已经建好，筛查记录、复核、黑名单仍存在内存里，重启即丢。</p><p>要我派一个 Worker 开始做持久化吗？</p></div>
+          <div class="meta">▢ &nbsp;12/13 14:31 &nbsp; 耗时 18.4s</div>
+        </div>
+        <div class="composer">给 Lead 发消息<div class="composer-bottom"><span>＋ &nbsp; 全部放行含 Bash</span><span>deepseek-flash[1m] &nbsp; · &nbsp; High &nbsp; <span class="send">↑</span></span></div></div>
+      </div>
+    </section>
+  </div>
+  <div class="popover" id="popover"></div>
+  <div class="overlay" id="overlay" role="presentation">
+    <div class="dialog" role="dialog" aria-modal="true" aria-label="设置">
+      <nav class="dialog-nav"><h2>设置</h2><button class="active">外观</button><button data-action="dialog-placeholder">模型与 CLI</button><button data-action="dialog-placeholder">通知</button><button data-action="dialog-placeholder">系统</button></nav>
+      <div class="dialog-body"><div class="dialog-head"><strong>外观</strong><button class="close" data-action="close" aria-label="关闭">×</button></div><div class="dialog-content"><p class="section-label">主题</p><div class="theme-cards"><button class="theme-card active" data-theme-choice="light"><div class="theme-sample"><i></i><b></b></div><span>浅色</span><small>暖灰侧栏与清晰的白色画布</small></button><button class="theme-card" data-theme-choice="dark"><div class="theme-sample dark"><i></i><b></b></div><span>深色</span><small>深灰层次与柔和边界</small></button></div><div class="helper">切换主题会立即更新整个预览。此页只展示交互与视觉方案，不会修改应用设置。</div></div></div>
+    </div>
+  </div>
+  <div class="toast" id="toast" role="status"></div>
+  <nav class="switcher" aria-label="顶部布局方案"><button class="active" data-mode="compact">单行整合</button><button data-mode="layered">双层分区</button></nav>
+  <script>
+    const preview = document.getElementById('preview');
+    const overlay = document.getElementById('overlay');
+    const popover = document.getElementById('popover');
+    const toast = document.getElementById('toast');
+    let toastTimer;
+    function showToast(message) {
+      toast.textContent = message;
+      toast.classList.add('show');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => toast.classList.remove('show'), 2200);
+    }
+    function openPopover(kind) {
+      const content = {
+        diff: '<strong>代码变更</strong><button>工作区变更 · 0 个文件</button><button>分支提交 · 查看历史</button>',
+        folder: '<strong>在编辑器中打开</strong><button>当前项目目录</button><button>当前 Worktree</button>',
+        search: '<strong>快速命令</strong><button>搜索项目、会话与命令…</button><button>新建任务 · Ctrl+N</button><button>打开设置</button>',
+        notification: '<strong>通知</strong><button>目前没有新通知</button>'
+      };
+      popover.innerHTML = content[kind];
+      popover.classList.add('open');
+    }
+    document.addEventListener('click', event => {
+      const button = event.target.closest('[data-action]');
+      if (!button) {
+        if (!event.target.closest('#popover')) popover.classList.remove('open');
+        return;
+      }
+      const action = button.dataset.action;
+      if (action === 'settings') overlay.classList.add('open');
+      else if (action === 'close') overlay.classList.remove('open');
+      else if (['diff', 'folder', 'search', 'notification'].includes(action)) openPopover(action);
+      else if (action === 'new-task') showToast('新建任务：这里会进入任务编辑页');
+      else if (action === 'project') showToast('项目菜单：切换项目或查看项目工作区');
+      else if (action === 'lead') showToast('已定位到 Lead 会话');
+      else if (action === 'add-project') showToast('添加项目：这里会打开目录选择器');
+      else if (action === 'dialog-placeholder') showToast('其他设置页沿用同一导航与内容布局');
+    });
+    overlay.addEventListener('click', event => { if (event.target === overlay) overlay.classList.remove('open'); });
+    document.querySelectorAll('[data-theme-choice]').forEach(button => {
+      button.addEventListener('click', () => {
+        preview.dataset.theme = button.dataset.themeChoice;
+        document.querySelectorAll('[data-theme-choice]').forEach(item => item.classList.toggle('active', item === button));
+      });
+    });
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape') { overlay.classList.remove('open'); popover.classList.remove('open'); }
+      if (event.ctrlKey && event.key.toLowerCase() === 'k') { event.preventDefault(); openPopover('search'); }
+      if (event.ctrlKey && event.key.toLowerCase() === 'd') { event.preventDefault(); openPopover('diff'); }
+      if (event.ctrlKey && event.key.toLowerCase() === 'n') { event.preventDefault(); showToast('新建任务：这里会进入任务编辑页'); }
+    });
+    document.querySelectorAll('.switcher button').forEach(button => {
+      button.addEventListener('click', () => {
+        preview.dataset.mode = button.dataset.mode;
+        document.querySelectorAll('.switcher button').forEach(item => item.classList.toggle('active', item === button));
+      });
+    });
+  </script>
+</body>
+</html>

@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "0.8.0"
+    [string]$Version = "0.9.0"
 )
 
 $ErrorActionPreference = "Stop"
@@ -41,7 +41,7 @@ try {
     $env:GOOS = "windows"
     $env:GOARCH = "amd64"
 
-    $appPath = Join-Path $ReleaseDir "MArc.exe"
+    $appPath = Join-Path $ReleaseDir "Forktail.exe"
 
     # Clean up stale .old binaries if no longer locked, and rename currently running target .exe so go build never fails with file-in-use
     Get-ChildItem -Path $ReleaseDir -Filter "*.old" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
@@ -54,22 +54,22 @@ try {
         }
     }
 
-    Write-Host "==> [2/2] Building MArc.exe (Standalone Portable Desktop Window mode) ..." -ForegroundColor Cyan
-    go build -trimpath -tags marc_app -ldflags="-s -w -H=windowsgui -X main.Version=$Version" -o $appPath ./cmd/marc
-    if ($LASTEXITCODE -ne 0) { throw "go build MArc.exe failed" }
+    Write-Host "==> [2/2] Building Forktail.exe (Standalone Portable Desktop Window mode) ..." -ForegroundColor Cyan
+    go build -trimpath -tags marc_app -ldflags="-s -w -H=windowsgui -X main.Version=$Version" -o $appPath ./cmd/forktail
+    if ($LASTEXITCODE -ne 0) { throw "go build Forktail.exe failed" }
 
     # Write concise portable README inside dist/v<Version>/
     $readmePath = Join-Path $ReleaseDir "README.txt"
     $readmeContent = @"
-MArc v$Version Windows 绿色便携桌面版
+Forktail v$Version Windows 绿色便携桌面版
 ============================================================
 
-双击 MArc.exe 即可启动独立桌面应用窗口（免安装、零注册表、零外网依赖）：
+双击 Forktail.exe 即可启动独立桌面应用窗口（免安装、零注册表、零外网依赖）：
 
 - 无命令行黑框，使用 Windows WebView2 Runtime 启动自绘标题栏窗口；缺少 Runtime 时会回退到默认浏览器。
 - 窗口独立 Profile 存放在 <数据目录>\app-profile，不污染个人浏览器与系统 AppData。
-- 右下角系统托盘常驻 MArc 图标，右键可快速打开工作台、打开数据目录或安全退出。
-- 首次启动弹窗默认将数据目录设为 D:\MArc（可在首次引导或「设置 -> 通知与系统」中随时修改）。
+- 右下角系统托盘常驻 Forktail 图标，右键可快速打开工作台、打开数据目录或安全退出。
+- 首次启动弹窗默认将数据目录设为 D:\Forktail（可在首次引导或「设置 -> 通知与系统」中随时修改）。
 "@
     Set-Content -Path $readmePath -Value $readmeContent -Encoding UTF8
 

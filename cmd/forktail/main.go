@@ -17,25 +17,25 @@ import (
 	"syscall"
 	"time"
 
-	"marc/internal/adapter"
-	"marc/internal/api"
-	"marc/internal/chat"
-	"marc/internal/config"
-	"marc/internal/git"
-	"marc/internal/pty"
-	"marc/internal/store"
-	"marc/internal/ui"
+	"forktail/internal/adapter"
+	"forktail/internal/api"
+	"forktail/internal/chat"
+	"forktail/internal/config"
+	"forktail/internal/git"
+	"forktail/internal/pty"
+	"forktail/internal/store"
+	"forktail/internal/ui"
 )
 
-// Version is set at build time via -ldflags or defaults to 0.8.0.
-var Version = "0.8.0"
+// Version is set at build time via -ldflags or defaults to 0.9.0.
+var Version = "0.9.0"
 
 func desktopBrowserFallbackURL(rawURL string) string {
-	return strings.NewReplacer("?marcDesktop=1", "", "?coveDesktop=1", "").Replace(rawURL)
+	return strings.Replace(rawURL, "?forktailDesktop=1", "", 1)
 }
 
 func main() {
-	// Built-in sub-worker orchestration CLI (`marc worker start|list|read|send`).
+	// Built-in sub-worker orchestration CLI (`forktail worker start|list|read|send`).
 	if len(os.Args) >= 2 && os.Args[1] == "worker" {
 		os.Exit(runWorkerCLI(os.Args[2:], os.Getenv, os.Stdout, os.Stderr))
 	}
@@ -50,7 +50,7 @@ func main() {
 
 	flag.IntVar(&portFlag, "port", -1, "HTTP listen port on 127.0.0.1 (0 = auto free port)")
 	flag.BoolVar(&noOpenFlag, "no-open", false, "Do not automatically open the browser or desktop window on startup")
-	flag.StringVar(&dataDirFlag, "data-dir", "", "Portable data directory (default: D:\\MArc on Windows)")
+	flag.StringVar(&dataDirFlag, "data-dir", "", "Portable data directory (default: D:\\Forktail on Windows)")
 	flag.StringVar(&modeFlag, "mode", defaultAppMode, "Launch mode: cli | web | app")
 	flag.BoolVar(&versionFlag, "version", false, "Print version and exit")
 	flag.Parse()
@@ -61,7 +61,7 @@ func main() {
 	}
 
 	if versionFlag {
-		fmt.Printf("MArc v%s (%s)\n", Version, mode)
+		fmt.Printf("Forktail v%s (%s)\n", Version, mode)
 		return
 	}
 
@@ -77,9 +77,9 @@ func main() {
 		fatal("解析数据目录失败: %v", err)
 	}
 
-	// Single-instance reuse for GUI modes (MArc web / app): if an instance is already running
+	// Single-instance reuse for GUI modes (Forktail web / app): if an instance is already running
 	// on this dataDir, simply bring up its browser / standalone window instead of spawning duplicates.
-	instanceFile := filepath.Join(dataDir, "marc-instance.json")
+	instanceFile := filepath.Join(dataDir, "forktail-instance.json")
 	if mode != "cli" && portFlag < 0 && !noOpenFlag {
 		if existingLaunch, ok := probeRunningInstance(instanceFile); ok {
 			if mode == "app" {
@@ -96,9 +96,9 @@ func main() {
 		fatal("初始化配置失败: %v", err)
 	}
 
-	// In GUI modes (web / app), write server logs to portable <dataDir>/logs/marc-server.log.
+	// In GUI modes (web / app), write server logs to portable <dataDir>/logs/forktail-server.log.
 	if mode != "cli" {
-		logFile := filepath.Join(cfgMgr.LogsDir(), "marc-server.log")
+		logFile := filepath.Join(cfgMgr.LogsDir(), "forktail-server.log")
 		if f, fErr := os.OpenFile(logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); fErr == nil {
 			defer f.Close()
 			log.SetOutput(f)
@@ -176,7 +176,7 @@ func main() {
 	launchURL := fmt.Sprintf("%s/#token=%s", baseURL, authToken)
 	if mode == "app" {
 		// Mark the dedicated desktop window so the frontend can keep its native title blank.
-		launchURL = fmt.Sprintf("%s/?marcDesktop=1#token=%s", baseURL, authToken)
+		launchURL = fmt.Sprintf("%s/?forktailDesktop=1#token=%s", baseURL, authToken)
 	}
 
 	writeRunningInstance(instanceFile, os.Getpid(), mode, baseURL, launchURL)
@@ -191,11 +191,11 @@ func main() {
 	}
 
 	if mode == "cli" {
-		fmt.Printf("MArc v%s (%s) listening on %s\n", Version, mode, baseURL)
+		fmt.Printf("Forktail v%s (%s) listening on %s\n", Version, mode, baseURL)
 		fmt.Printf("Data dir: %s\n", cfgMgr.DataDir())
 		fmt.Printf("Launch URL: %s\n", launchURL)
 	} else {
-		log.Printf("MArc v%s (%s) listening on %s (dataDir=%s)", Version, mode, baseURL, cfgMgr.DataDir())
+		log.Printf("Forktail v%s (%s) listening on %s (dataDir=%s)", Version, mode, baseURL, cfgMgr.DataDir())
 	}
 
 	errCh := make(chan error, 1)
@@ -214,7 +214,7 @@ func main() {
 		}
 	case "web":
 		tray = startSystemTray(
-			fmt.Sprintf("MArc v%s · 运行中 (%s)", Version, baseURL),
+			fmt.Sprintf("Forktail v%s · 运行中 (%s)", Version, baseURL),
 			func() { openBrowser(launchURL) },
 			func() { openFolderInExplorer(cfgMgr.DataDir()) },
 			triggerShutdown,
@@ -227,7 +227,7 @@ func main() {
 			launchDesktopApp(launchURL, cfgMgr.AppProfileDir(), triggerShutdown)
 		}
 		tray = startSystemTray(
-			fmt.Sprintf("MArc v%s 桌面版 · 运行中", Version),
+			fmt.Sprintf("Forktail v%s 桌面版 · 运行中", Version),
 			openAppWindow,
 			func() { openFolderInExplorer(cfgMgr.DataDir()) },
 			triggerShutdown,

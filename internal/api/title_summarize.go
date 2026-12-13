@@ -11,10 +11,10 @@ import (
 	"strings"
 	"time"
 
-	"marc/internal/adapter"
-	"marc/internal/chat"
-	"marc/internal/config"
-	"marc/internal/store"
+	"forktail/internal/adapter"
+	"forktail/internal/chat"
+	"forktail/internal/config"
+	"forktail/internal/store"
 )
 
 func (s *Server) handleSummarizeSessionTitle(w http.ResponseWriter, r *http.Request) {

@@ -494,13 +494,13 @@ func formatRepoMap(snap *workspaceSnapshot, lang string) string {
 	}
 	var sb strings.Builder
 	if lang == "en" {
-		sb.WriteString("[MArc Project Map]\n")
+		sb.WriteString("[Forktail Project Map]\n")
 		if len(snap.TechStack) > 0 {
 			sb.WriteString("Stack: " + strings.Join(snap.TechStack, ", ") + "\n")
 		}
 		sb.WriteString("Key directories:\n")
 	} else {
-		sb.WriteString("[MArc 项目结构地图]\n")
+		sb.WriteString("[Forktail 项目结构地图]\n")
 		if len(snap.TechStack) > 0 {
 			sb.WriteString("技术栈：" + strings.Join(snap.TechStack, "、") + "\n")
 		}
@@ -846,9 +846,9 @@ func FindPromptCodeHints(rootDir, userPrompt, lang string, skipPaths []string) s
 
 	var sb strings.Builder
 	if lang == "en" {
-		sb.WriteString("[MArc Local Code Hints — pre-matched files you can Read directly]\n")
+		sb.WriteString("[Forktail Local Code Hints — pre-matched files you can Read directly]\n")
 	} else {
-		sb.WriteString("[MArc 本地代码快搜线索 — 可直接 Read 核实，减少盲目翻找]\n")
+		sb.WriteString("[Forktail 本地代码快搜线索 — 可直接 Read 核实，减少盲目翻找]\n")
 	}
 	for _, c := range candidates {
 		if c.bestLine > 0 && c.bestSnippet != "" {

@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"marc/internal/chat"
+	"forktail/internal/chat"
 )
 
 // NotificationItem describes an actionable AI attention alert (approval, question, error, or worker completion).

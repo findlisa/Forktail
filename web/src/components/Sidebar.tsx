@@ -174,10 +174,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
         width: `${width}px`,
         background: 'var(--bg-sidebar)',
       }}
-      className="shrink-0 h-full flex flex-col select-none"
+      className="forktail-sidebar shrink-0 h-full flex flex-col select-none"
     >
       {!desktopHeader && (
-        <div className="h-[52px] px-2 flex items-center justify-start shrink-0">
+        <div className="h-[52px] px-2 flex items-center justify-start gap-1 shrink-0 border-b" style={{ borderColor: 'var(--border-subtle)' }}>
           <button
             type="button"
             onClick={onCollapseSidebar}
@@ -188,17 +188,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
           >
             <PanelLeftClose size={15} strokeWidth={1.8} />
           </button>
+          <img src="/icon-32.png" alt="" className="w-5 h-5 object-contain" aria-hidden="true" />
+          <span className="text-[12px] font-semibold" style={{ color: 'var(--text-primary)' }}>Forktail</span>
+          <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>0.9</span>
         </div>
       )}
 
       {/* Primary Action: Tactile Elevated New Task Card */}
-      <div className={`px-2.5 ${desktopHeader ? 'pt-2' : ''} pb-2.5 shrink-0`}>
+      <div className="px-2.5 pt-2 pb-2.5 shrink-0">
         <button
           type="button"
           onClick={() => onOpenNewTask()}
           className="w-full h-9 px-2.5 rounded-[9px] flex items-center justify-between gap-2 text-[14px] font-medium cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
           style={{
-            background: isNewTaskActive ? 'var(--bg-active-row)' : 'transparent',
+            background: isNewTaskActive ? 'var(--bg-active-row)' : 'var(--bg-surface-2)',
             color: 'var(--text-primary)',
             boxShadow: 'none',
           }}
@@ -376,7 +379,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         style={{ color: 'var(--status-err)' }}
                       >
                         <Trash2 size={12.5} />
-                        <span>从 MArc 移除</span>
+                        <span>从 Forktail 移除</span>
                       </button>
                     </div>
                   )}

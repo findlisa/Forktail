@@ -1,4 +1,4 @@
-module marc
+module forktail
 
 go 1.27.5
 

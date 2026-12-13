@@ -13,7 +13,7 @@ type trayController struct{}
 func (t *trayController) Close() {}
 
 func showFatalError(_ string, msg string) {
-	fmt.Fprintf(os.Stderr, "MArc startup error: %s\n", msg)
+	fmt.Fprintf(os.Stderr, "Forktail startup error: %s\n", msg)
 }
 
 func openFolderInExplorer(_ string) {}

@@ -1,11 +1,11 @@
-﻿# MArc
+﻿# Forktail
 
-> **MArc** 取自 **Multi-agent + Arc**：多个 Agent 沿着需求、规划、实现、审查到交付的完整路径协作。现有数据已迁移至 `D:\MArc`；程序仍兼容旧版 `cove-home.json` 与 `COVE_*` 环境配置。
+> **Forktail** 是本地多 Agent 编程工作台。各 Worker 在独立 Git Worktree 中并行工作，由主控协调与验收。
 
 > 轻量化本地多 Agent CLI 与 Git Worktree 协同工作台（Windows 纯绿色免安装版）  
 > Lightweight local multi-Agent CLI & Git Worktree orchestration workbench for Windows — portable, zero-install, zero-registry.
 
-MArc 将本机已安装的 AI 编程 CLI（**Claude Code**、**CodeBuddy**、**Codex CLI**、**Gemini CLI**、**Trae 2.0 CLI**、**OpenCode 2** 及自定义 Anthropic 兼容网关）统一到一个现代化的本地工作台中，采用 **主控（Lead）+ 隔离 Git Worktree 子 Worker** 的异步多 Agent 编排架构，让多个 AI Agent 并行开发、审查与文档沉淀，互不冲突且绝不污染主分支。
+Forktail 将本机已安装的 AI 编程 CLI（**Claude Code**、**CodeBuddy**、**Codex CLI**、**Gemini CLI**、**Trae 2.0 CLI**、**OpenCode 2** 及自定义 Anthropic 兼容网关）统一到一个现代化的本地工作台中，采用 **主控（Lead）+ 隔离 Git Worktree 子 Worker** 的异步多 Agent 编排架构，让多个 AI Agent 并行开发、审查与文档沉淀，互不冲突且绝不污染主分支。
 
 ---
 
@@ -27,13 +27,13 @@ MArc 将本机已安装的 AI 编程 CLI（**Claude Code**、**CodeBuddy**、**C
   - 统一中文回复与派发策略（可配置 `简体中文 / 跟随用户输入 / English`），避免中英混杂。
 - **纯绿色免安装（Windows 桌面版）**
   - 单文件 Go（`CGO_ENABLED=0`）内嵌离线前端资源与 SQLite，**零安装、零注册表、零 AppData、零系统服务**；
-  - 首次启动可自定义统一数据目录（默认 `D:\MArc`），所有配置、数据库、Worktree、日志、Skills 与桌面窗口缓存均集中存放。
+  - 首次启动可自定义统一数据目录（默认 `D:\Forktail`），所有配置、数据库、Worktree、日志、Skills 与桌面窗口缓存均集中存放。
 
 ---
 
-## Windows 绿色便携桌面版（`dist/v0.8.0/`）
+## Windows 绿色便携桌面版（`dist/v0.9.0/`）
 
-发行脚本构建 `MArc.exe`：双击即可打开独立桌面窗口，并在系统托盘提供快速打开、访问数据目录与退出操作。
+发行脚本构建 `Forktail.exe`：双击即可打开独立桌面窗口，并在系统托盘提供快速打开、访问数据目录与退出操作。
 
 ---
 
@@ -45,8 +45,8 @@ MArc 将本机已安装的 AI 编程 CLI（**Claude Code**、**CodeBuddy**、**C
 - 本机已安装至少一个受支持的 AI 编程 CLI（例如 `claude`、`codebuddy`、`codex`、`gemini`、`trae-cli`、`opencode` 等）
 
 ### 直接运行发行包
-1. 进入 `dist/v0.8.0/` 目录，双击运行 `MArc.exe`；
-2. 首次启动在引导弹窗中确认统一存储目录（默认 `D:\MArc`）；
+1. 进入 `dist/v0.9.0/` 目录，双击运行 `Forktail.exe`；
+2. 首次启动在引导弹窗中确认统一存储目录（默认 `D:\Forktail`）；
 3. 添加本地 Git 仓库，即可开始通过主控或独立 Worktree 协同开发。
 
 ---
@@ -68,9 +68,9 @@ pnpm --dir web exec tsc --noEmit
 
 ### 一键构建 Windows 桌面发行包
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\build-win.ps1 -Version 0.8.0
+powershell -ExecutionPolicy Bypass -File .\scripts\build-win.ps1 -Version 0.9.0
 ```
-构建产物将输出至 `dist/v0.8.0/`。
+构建产物将输出至 `dist/v0.9.0/`。
 
 ---
 

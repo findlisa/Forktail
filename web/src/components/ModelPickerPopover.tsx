@@ -53,6 +53,7 @@ interface ModelPickerPopoverProps {
   selectedModel: string;
   effort: EffortLevel;
   contextWindow: number;
+  compact?: boolean;
   open: boolean;
   onToggleOpen: () => void;
   onClose: () => void;
@@ -71,6 +72,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
   selectedModel,
   effort,
   contextWindow,
+  compact = false,
   open,
   onToggleOpen,
   onClose,
@@ -162,27 +164,31 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
   };
 
   return (
-    <div ref={wrapRef} className="relative">
+    <div ref={wrapRef} className="relative min-w-0">
       <button
         type="button"
         onClick={onToggleOpen}
-        className="cove-btn-ghost h-8 px-2 rounded-lg inline-flex items-center gap-1.5 text-[12px] cursor-pointer"
+        className="cove-btn-ghost h-8 max-w-full px-2 rounded-lg inline-flex items-center gap-1.5 text-[12px] cursor-pointer"
         style={{ color: 'var(--text-secondary)' }}
-        title="切换 CLI 引擎、模型、推理强度与上下文窗口"
+        title={compact ? `${displayModel} · ${formatContextShort(contextWindow)} · ${effortLabel}` : '切换 CLI 引擎、模型、推理强度与上下文窗口'}
+        aria-label={`模型设置：${displayModel}`}
+        aria-expanded={open}
       >
-        <ModelIcon modelId={displayModel} size={13} variant="color" />
+        <ModelIcon modelId={displayModel} size={13} variant={compact ? 'mono' : 'color'} />
         <span className="font-medium max-w-[160px] truncate" style={{ color: 'var(--text-primary)' }}>
           {displayModel}
         </span>
-        <span className="hidden sm:inline text-[11px] font-mono" style={{ color: 'var(--text-muted)' }}>
-          {formatContextShort(contextWindow)} · {effortLabel}
-        </span>
-        <ChevronDown size={12} style={{ color: 'var(--text-muted)' }} />
+        {!compact && (
+          <span className="hidden sm:inline text-[11px] font-mono" style={{ color: 'var(--text-muted)' }}>
+            {formatContextShort(contextWindow)} · {effortLabel}
+          </span>
+        )}
+        <ChevronDown size={12} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
       </button>
 
       {open && (
         <div
-          className="cove-pop absolute bottom-[calc(100%+8px)] right-0 z-40 w-[312px] rounded-xl p-3 space-y-2.5"
+          className={`cove-pop absolute bottom-[calc(100%+8px)] right-0 z-40 rounded-xl p-3 space-y-2.5 ${compact ? 'w-[min(312px,calc(100cqw-3rem))] max-h-[45dvh] overflow-y-auto' : 'w-[312px]'}`}
           style={{
             background: 'var(--bg-elevated)',
             boxShadow: 'var(--shadow-popover)',

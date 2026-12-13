@@ -19,46 +19,45 @@
 }
 
 /* ============================================================
-   MArc v0.7 Design System — Codex-inspired neutral workspace
-   Light: Soft white & graphite  |  Dark: layered charcoal
+   Forktail workspace palette
    ============================================================ */
 :root {
   --font-sans: "Inter Variable", "Noto Sans SC", "Source Han Sans SC", "PingFang SC", "HarmonyOS Sans SC", "MiSans", "DengXian", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono Variable", "Cascadia Code", "Cascadia Mono", "Fira Code", "Consolas", "Noto Sans SC", monospace;
 
   /* Neutral surfaces */
-  --bg-sidebar: #FAF8F6;
+  --bg-sidebar: #FAF9F8;
   --bg-canvas: #FFFFFF;
-  --bg-surface: #F7F5F3;
-  --bg-surface-2: #F0ECE9;
+  --bg-surface: #F7F6F5;
+  --bg-surface-2: #F0EFED;
   --bg-elevated: #FFFFFF;
-  --bg-active-row: #ECE9E6;
-  --bg-hover: rgba(40, 30, 22, 0.045);
-  --bg-active: rgba(40, 30, 22, 0.07);
+  --bg-active-row: #EBE9E7;
+  --bg-hover: rgba(40, 44, 51, 0.055);
+  --bg-active: rgba(40, 44, 51, 0.075);
   --bg-header-glass: #FFFFFF;
 
   /* Hairline Borders */
-  --border: rgba(46, 35, 27, 0.075);
-  --border-strong: rgba(46, 35, 27, 0.13);
-  --border-subtle: rgba(46, 35, 27, 0.045);
+  --border: rgba(40, 44, 51, 0.085);
+  --border-strong: rgba(40, 44, 51, 0.14);
+  --border-subtle: rgba(40, 44, 51, 0.055);
 
   /* Ink Typography Hierarchy */
-  --text-primary: #212121;
-  --text-secondary: #4B4B4B;
-  --text-muted: #777777;
-  --text-faint: #A5A5A5;
+  --text-primary: #292D32;
+  --text-secondary: #565D64;
+  --text-muted: #7A8086;
+  --text-faint: #A9ADB2;
 
   /* Monochrome Ink Primary Action */
-  --ink-bg: #212121;
+  --ink-bg: #323B45;
   --ink-fg: #FFFFFF;
-  --ink-hover: #111111;
+  --ink-hover: #282F37;
 
   /* Neutral default accent */
-  --accent: #454545;
-  --accent-hover: #262626;
-  --accent-soft: rgba(0, 0, 0, 0.065);
-  --accent-border: rgba(0, 0, 0, 0.16);
-  --accent-ring: rgba(0, 0, 0, 0.10);
+  --accent: #454D56;
+  --accent-hover: #303740;
+  --accent-soft: rgba(50, 59, 69, 0.08);
+  --accent-border: rgba(50, 59, 69, 0.17);
+  --accent-ring: rgba(50, 59, 69, 0.11);
 
   /* Harmonized Semantic Status */
   --status-ok: #15803D;
@@ -95,7 +94,7 @@
   /* Optical Multi-Layer Elevation Shadows */
   --shadow-row: none;
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.045), 0 0 0 1px rgba(0, 0, 0, 0.065);
-  --shadow-composer: 0 0 0 1px rgba(46, 35, 27, 0.085);
+  --shadow-composer: 0 0 0 1px rgba(40, 44, 51, 0.085);
   --shadow-popover: 0 8px 24px rgba(0, 0, 0, 0.12), 0 0 0 1px rgba(0, 0, 0, 0.08);
   --shadow-modal: 0 18px 50px rgba(0, 0, 0, 0.18), 0 0 0 1px rgba(0, 0, 0, 0.08);
   --backdrop: rgba(18, 18, 22, 0.32);
@@ -122,30 +121,30 @@ html[data-accent="clay"] {
 
 /* Dark theme — layered charcoal */
 html.dark {
-  --bg-sidebar: #171717;
-  --bg-canvas: #212121;
-  --bg-surface: #2A2A2A;
-  --bg-surface-2: #333333;
-  --bg-elevated: #2A2A2A;
-  --bg-active-row: #303030;
+  --bg-sidebar: #1C2025;
+  --bg-canvas: #24292F;
+  --bg-surface: #2B3138;
+  --bg-surface-2: #343B43;
+  --bg-elevated: #2B3138;
+  --bg-active-row: #343B43;
   --bg-hover: rgba(255, 255, 255, 0.07);
   --bg-active: rgba(255, 255, 255, 0.09);
-  --bg-header-glass: #212121;
+  --bg-header-glass: #24292F;
 
   --border: rgba(255, 255, 255, 0.10);
   --border-strong: rgba(255, 255, 255, 0.17);
   --border-subtle: rgba(255, 255, 255, 0.065);
 
-  --text-primary: #ECECEC;
-  --text-secondary: #B4B4B4;
-  --text-muted: #898989;
-  --text-faint: #666666;
+  --text-primary: #F0F1F2;
+  --text-secondary: #C0C4C8;
+  --text-muted: #939BA3;
+  --text-faint: #6F7881;
 
   --ink-bg: #F0F0F0;
-  --ink-fg: #171717;
+  --ink-fg: #1C2025;
   --ink-hover: #FFFFFF;
 
-  --accent: #D0D0D0;
+  --accent: #D7DCE1;
   --accent-hover: #FFFFFF;
   --accent-soft: rgba(255, 255, 255, 0.10);
   --accent-border: rgba(255, 255, 255, 0.20);
@@ -340,6 +339,29 @@ textarea::placeholder {
 .cove-btn-ghost:hover {
   background: var(--bg-hover);
   color: var(--text-primary);
+}
+
+.forktail-sidebar {
+  border-right: 1px solid var(--border-subtle);
+}
+
+.forktail-sidebar .cove-row.is-active {
+  background: var(--bg-active-row);
+}
+
+.forktail-settings-card {
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: var(--bg-elevated);
+  transition: border-color .15s ease, background .15s ease;
+}
+
+.forktail-settings-card:hover {
+  border-color: var(--border-strong);
+}
+
+.forktail-settings-card[aria-pressed="true"] {
+  border-color: var(--accent);
 }
 
 /* Tactile keyboard shortcut cap */

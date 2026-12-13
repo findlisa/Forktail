@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowUp,
   AtSign,
-  Bug,
   Check,
   ChevronDown,
   FileCode2,
@@ -10,7 +9,6 @@ import {
   Folder,
   FolderGit2,
   GitBranch,
-  Layers,
   Loader2,
   Paperclip,
   Plus,
@@ -19,7 +17,6 @@ import {
   ShieldAlert,
   ShieldCheck,
   Slash,
-  Sparkles,
   X,
 } from 'lucide-react';
 import { api } from '../api';
@@ -116,22 +113,12 @@ const PERMISSION_OPTIONS: {
   },
 ];
 
-const STARTER_CHIPS: { Icon: React.ComponentType<{ size?: number; style?: React.CSSProperties }>; label: string; text: string }[] = [
-  { Icon: Search, label: '代码审查', text: '帮我审查当前分支最近改动，重点关注边界条件和潜在 bug：' },
-  { Icon: Bug, label: '报错修复', text: '排查并修复下面这个报错问题：' },
-  { Icon: Sparkles, label: '新功能开发', text: '基于现有架构设计并实现以下新功能：' },
-  { Icon: Layers, label: '重构优化', text: '梳理并重构以下模块的冗余逻辑与结构：' },
+const STARTER_CHIPS = [
+  { label: '代码审查', text: '帮我审查当前分支最近改动，重点关注边界条件和潜在 bug：' },
+  { label: '报错修复', text: '排查并修复下面这个报错问题：' },
+  { label: '新功能开发', text: '基于现有架构设计并实现以下新功能：' },
+  { label: '重构优化', text: '梳理并重构以下模块的冗余逻辑与结构：' },
 ];
-
-function timeGreeting(now: Date = new Date()): string {
-  const h = now.getHours();
-  if (h >= 5 && h < 9) return '早上好，今天想推进什么任务？';
-  if (h >= 9 && h < 12) return '上午好，今天想推进什么任务？';
-  if (h >= 12 && h < 14) return '中午好，今天想推进什么任务？';
-  if (h >= 14 && h < 18) return '下午好，今天想推进什么任务？';
-  if (h >= 18 && h < 23) return '晚上好，今天想推进什么任务？';
-  return '夜深了，注意休息，想推进什么任务？';
-}
 
 export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
   repos,
@@ -147,9 +134,9 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
   onNotify,
   onOpenFile,
 }) => {
-  const [selectedRepoId, setSelectedRepoId] = useState<string>(
-    () => initialRepoId || repos[0]?.id || '',
-  );
+  const [repoChoice, setRepoChoice] = useState(initialRepoId);
+  const selectedRepo = repos.find((repo) => repo.id === repoChoice) ?? repos[0] ?? null;
+  const selectedRepoId = selectedRepo?.id || '';
   const [branches, setBranches] = useState<string[]>([]);
   const [baseBranch, setBaseBranch] = useState<string>('');
   const [mode, setMode] = useState<NewTaskMode>(() => {
@@ -180,33 +167,18 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
   const [stagedFiles, setStagedFiles] = useState<{ id: string; file: File; previewUrl?: string }[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [dragOver, setDragOver] = useState(false);
-  const [greeting, setGreeting] = useState<string>(() => timeGreeting());
-
-  // Automatically refresh greeting across day boundaries (every 60s + on window focus/visibility)
-  useEffect(() => {
-    const syncGreeting = () => setGreeting(timeGreeting());
-    const timer = window.setInterval(syncGreeting, 60_000);
-    const onVis = () => {
-      if (document.visibilityState === 'visible') syncGreeting();
-    };
-    window.addEventListener('focus', syncGreeting);
-    document.addEventListener('visibilitychange', onVis);
-    return () => {
-      window.clearInterval(timer);
-      window.removeEventListener('focus', syncGreeting);
-      document.removeEventListener('visibilitychange', onVis);
-    };
-  }, []);
-
   // Popovers
   const [permOpen, setPermOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
   const [repoOpen, setRepoOpen] = useState(false);
   const [branchOpen, setBranchOpen] = useState(false);
+  const [modeOpen, setModeOpen] = useState(false);
   const [branchFilter, setBranchFilter] = useState('');
   const permRef = useRef<HTMLDivElement>(null);
   const repoRef = useRef<HTMLDivElement>(null);
   const branchRef = useRef<HTMLDivElement>(null);
+  const modeRef = useRef<HTMLDivElement>(null);
+  const modeButtonRef = useRef<HTMLButtonElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
@@ -221,26 +193,17 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
 
   // Sync repo selection if initialRepoId changes (e.g. clicking `+` on a specific repo)
   useEffect(() => {
-    if (initialRepoId && repos.some((r) => r.id === initialRepoId)) {
-      setSelectedRepoId(initialRepoId);
-    } else if ((!selectedRepoId || !repos.some((r) => r.id === selectedRepoId)) && repos.length > 0) {
-      setSelectedRepoId(repos[0].id);
-    }
-  }, [initialRepoId, repos, selectedRepoId]);
+    setRepoChoice(initialRepoId);
+  }, [initialRepoId]);
 
   useEffect(() => {
-    const repo = repos.find((r) => r.id === selectedRepoId);
-    setProjectPermissionMode(repo?.permissionMode || defaultPermissionMode);
-  }, [selectedRepoId, repos, defaultPermissionMode]);
+    setProjectPermissionMode(selectedRepo?.permissionMode || defaultPermissionMode);
+  }, [selectedRepo, defaultPermissionMode]);
 
   useEffect(() => {
     if (!adapterId && defaultAdapterId) setAdapterId(defaultAdapterId);
   }, [adapterId, defaultAdapterId]);
 
-  const selectedRepo = useMemo(
-    () => repos.find((r) => r.id === selectedRepoId) || null,
-    [repos, selectedRepoId],
-  );
   const isSelectedGit = selectedRepo ? (selectedRepo.isGit ?? !!selectedRepo.defaultBranch) : true;
   const activeAdapter = useMemo(
     () => adapters.find((a) => a.id === adapterId) || adapters[0],
@@ -283,6 +246,7 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
 
   // Persist preferred mode
   const updateMode = (next: NewTaskMode) => {
+    setModeOpen(false);
     setMode(next);
     if (next === 'managed' && !leadDefaultsAppliedRef.current) {
       setEffort('high');
@@ -298,11 +262,12 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
 
   // Close popovers on outside click
   useEffect(() => {
-    if (!permOpen && !repoOpen && !branchOpen) return;
+    if (!permOpen && !repoOpen && !branchOpen && !modeOpen) return;
     const onDown = (e: MouseEvent) => {
       const target = e.target as Node;
       if (permOpen && permRef.current && !permRef.current.contains(target)) setPermOpen(false);
       if (repoOpen && repoRef.current && !repoRef.current.contains(target)) setRepoOpen(false);
+      if (modeOpen && modeRef.current && !modeRef.current.contains(target)) setModeOpen(false);
       if (branchOpen && branchRef.current && !branchRef.current.contains(target)) {
         setBranchOpen(false);
         setBranchFilter('');
@@ -310,7 +275,7 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
     };
     document.addEventListener('mousedown', onDown);
     return () => document.removeEventListener('mousedown', onDown);
-  }, [permOpen, repoOpen, branchOpen]);
+  }, [permOpen, repoOpen, branchOpen, modeOpen]);
 
   // Revoke object URLs on unmount
   useEffect(() => {
@@ -525,22 +490,24 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
     }
   };
 
-  const modeHint = useMemo(() => {
-    if (!selectedRepo) return '先添加一个本地项目目录（支持 Git 仓库或普通工程文件夹），即可开始任务';
-    if (!isSelectedGit) {
-      if (mode === 'managed') {
-        return `托管模式：在普通工程目录 ${selectedRepo.name} 中由「${leadDisplayName}」持续推进任务`;
-      }
-      return `当前目录模式：直接在 ${selectedRepo.name} 目录中启动独立对话`;
-    }
-    if (mode === 'managed') {
-      return `托管模式：任务将发给 ${selectedRepo.name} 的「${leadDisplayName}」，自动拆解并派发隔离子 Worker`;
-    }
-    if (mode === 'worktree') {
-      return `Worktree 模式：发送后将基于 ${selectedRepo.name} (${baseBranch || selectedRepo.defaultBranch}) 自动新建独立隔离工作区并执行`;
-    }
-    return `当前分支模式：直接在 ${selectedRepo.name} 当前分支目录中启动独立对话（不新建 Worktree）`;
-  }, [selectedRepo, isSelectedGit, mode, baseBranch, leadDisplayName]);
+  const modeOptions = {
+    direct: {
+      label: isSelectedGit ? '当前分支' : '当前目录',
+      description: '在当前工作区启动对话',
+      disabled: false,
+    },
+    worktree: {
+      label: 'Worktree',
+      description: isSelectedGit ? '创建独立工作区后执行' : '仅 Git 仓库支持',
+      disabled: !isSelectedGit,
+    },
+    managed: {
+      label: `${leadDisplayName} 托管`,
+      description: '拆解任务并分派给 Worker',
+      disabled: false,
+    },
+  } satisfies Record<NewTaskMode, { label: string; description: string; disabled: boolean }>;
+  const currentMode = modeOptions[mode];
 
   const branchOptions = useMemo(() => {
     const all = branches.length > 0 ? branches : selectedRepo?.defaultBranch ? [selectedRepo.defaultBranch] : [];
@@ -550,45 +517,23 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
 
   return (
     <div
-      className="flex-1 min-h-0 overflow-y-auto flex flex-col items-center justify-center px-5 py-10"
+      className="flex-1 min-h-0 overflow-y-auto flex flex-col items-center px-4 py-8 sm:px-6"
       style={{ background: 'var(--bg-canvas)' }}
     >
-      <div className="w-full max-w-[820px] flex flex-col">
-        {/* Quiet Editorial Heading (1:1 Mockup Fidelity) */}
-        <div className="w-full mb-5 select-none">
-          {selectedRepo && (
-            <div className="text-[12.5px] font-medium mb-2.5" style={{ color: 'var(--text-muted)' }}>
-              {selectedRepo.name} ·{' '}
-              <span className="font-mono">{isSelectedGit ? baseBranch || selectedRepo.defaultBranch || 'main' : '本地目录'}</span>
-            </div>
-          )}
-          <h1
-            className="text-[24px] font-semibold tracking-[-0.028em] leading-[1.3]"
-            style={{ color: 'var(--text-primary)' }}
-          >
-            {greeting}
-          </h1>
-          <p className="text-[13px] mt-1.5 leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-            {modeHint}
-          </p>
-        </div>
+      <div className="my-auto w-full max-w-[680px] shrink-0">
+        <h1
+          className="mb-6 text-center text-2xl font-semibold tracking-tight"
+          style={{ color: 'var(--text-primary)' }}
+        >
+          新建任务
+        </h1>
 
         {/* Empty Repo State CTA */}
         {repos.length === 0 ? (
-          <div
-            className="w-full rounded-2xl p-8 text-center space-y-3"
-            style={{ background: 'var(--bg-surface)', boxShadow: 'inset 0 0 0 1px var(--border)' }}
-          >
-            <div
-              className="w-12 h-12 rounded-2xl mx-auto flex items-center justify-center"
-              style={{ background: 'var(--bg-elevated)', boxShadow: 'var(--shadow-card)', color: 'var(--text-primary)' }}
-            >
-              <Folder size={22} strokeWidth={1.7} />
-            </div>
-            <div className="text-[15px] font-semibold">尚未添加本地项目</div>
-            <div className="text-[12.5px]" style={{ color: 'var(--text-muted)' }}>
-              点击下方按钮选择 Git 仓库或任意本地工程目录，立即开始协作
-            </div>
+          <div className="text-center space-y-4">
+            <p className="text-[13px]" style={{ color: 'var(--text-muted)' }}>
+              添加 Git 仓库或本地工程目录后即可开始。
+            </p>
             <button
               type="button"
               onClick={onAddRepo}
@@ -751,119 +696,96 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
               </div>
             )}
 
-            {/* Main Elevated Launch Composer Card */}
-            <div
-              onDragOver={(e) => {
-                e.preventDefault();
-                if (!dragOver) setDragOver(true);
-              }}
-              onDragLeave={(e) => {
-                if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragOver(false);
-              }}
-              onDrop={(e) => {
-                e.preventDefault();
-                setDragOver(false);
-                const list = Array.from(e.dataTransfer.files || []);
-                if (list.length > 0) addLocalFiles(list);
-              }}
-              className="cove-composer-card rounded-2xl relative"
-              style={
-                dragOver
-                  ? {
-                      boxShadow: '0 0 0 3px var(--accent-ring), 0 0 0 1px var(--accent)',
-                    }
-                  : undefined
-              }
-            >
-              {/* Bespoke Top Context Strip: Custom Repo & Branch Popovers | 3-Way Segmented Mode */}
-              <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 flex-wrap min-w-0">
-                  {/* Custom Repo Dropdown Popover */}
-                  <div ref={repoRef} className="relative">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setRepoOpen((v) => !v);
-                        setBranchOpen(false);
-                        setPermOpen(false);
-                        setModelOpen(false);
-                      }}
-                      className="h-7 px-2.5 rounded-[7px] inline-flex items-center gap-1.5 text-[12.5px] font-medium cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
-                      style={{ color: 'var(--text-primary)' }}
-                    >
-                      {isSelectedGit ? (
-                        <FolderGit2 size={13.5} className="shrink-0" style={{ color: 'var(--text-secondary)' }} />
-                      ) : (
-                        <Folder size={13.5} className="shrink-0" style={{ color: 'var(--text-secondary)' }} />
-                      )}
-                      <span className="truncate max-w-[150px]">{selectedRepo?.name || '选择项目'}</span>
-                      <ChevronDown size={11.5} style={{ color: 'var(--text-muted)' }} />
-                    </button>
-
-                    {repoOpen && (
-                      <div
-                        className="cove-pop absolute left-0 top-full mt-1.5 w-[224px] rounded-xl p-1.5 space-y-0.5 z-40"
-                        style={{ background: 'var(--bg-elevated)', boxShadow: 'var(--shadow-popover)' }}
-                      >
-                        <div className="max-h-[220px] overflow-y-auto space-y-0.5">
-                          {repos.map((r) => {
-                            const active = r.id === selectedRepoId;
-                            const rIsGit = r.isGit ?? !!r.defaultBranch;
-                            return (
-                              <button
-                                key={r.id}
-                                type="button"
-                                onClick={() => {
-                                  setSelectedRepoId(r.id);
-                                  setRepoOpen(false);
-                                }}
-                                className="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-[12.5px] font-medium cursor-pointer hover:bg-[var(--bg-hover)] transition-colors"
-                                style={{
-                                  background: active ? 'var(--accent-soft)' : undefined,
-                                  color: active ? 'var(--accent)' : 'var(--text-primary)',
-                                }}
-                              >
-                                {rIsGit ? (
-                                  <FolderGit2
-                                    size={13.5}
-                                    className="shrink-0"
-                                    style={{ color: active ? 'var(--accent)' : 'var(--text-muted)' }}
-                                  />
-                                ) : (
-                                  <Folder
-                                    size={13.5}
-                                    className="shrink-0"
-                                    style={{ color: active ? 'var(--accent)' : 'var(--text-muted)' }}
-                                  />
-                                )}
-                                <span className="flex-1 text-left truncate">{r.name}</span>
-                                <span className="text-[10.5px] font-mono shrink-0" style={{ color: 'var(--text-muted)' }}>
-                                  {rIsGit ? r.defaultBranch || 'main' : '目录'}
-                                </span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                        <div className="my-1 border-t" style={{ borderColor: 'var(--border)' }} />
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setRepoOpen(false);
-                            onAddRepo();
-                          }}
-                          className="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-[12px] cursor-pointer hover:bg-[var(--bg-hover)]"
-                          style={{ color: 'var(--text-secondary)' }}
-                        >
-                          <Plus size={12.5} />
-                          <span>添加本地项目...</span>
-                        </button>
-                      </div>
+            <div className="relative mb-2 flex flex-wrap items-start gap-x-2 gap-y-0.5">
+              <div className="flex min-w-[min(100%,9rem)] flex-1 flex-wrap items-center gap-0.5">
+                {/* Custom Repo Dropdown Popover */}
+                <div ref={repoRef} className="relative">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRepoOpen((v) => !v);
+                      setBranchOpen(false);
+                      setPermOpen(false);
+                      setModelOpen(false);
+                    }}
+                    className="cove-btn-ghost h-8 px-2 rounded-lg inline-flex items-center gap-1.5 text-[12.5px] font-medium cursor-pointer"
+                    aria-label={`项目：${selectedRepo?.name || '选择项目'}`}
+                    aria-expanded={repoOpen}
+                    style={{ color: 'var(--text-primary)' }}
+                  >
+                    {isSelectedGit ? (
+                      <FolderGit2 size={13.5} className="shrink-0" style={{ color: 'var(--text-secondary)' }} />
+                    ) : (
+                      <Folder size={13.5} className="shrink-0" style={{ color: 'var(--text-secondary)' }} />
                     )}
-                  </div>
+                    <span className="truncate max-w-[min(150px,32vw)]">{selectedRepo?.name || '选择项目'}</span>
+                    <ChevronDown size={11.5} style={{ color: 'var(--text-muted)' }} />
+                  </button>
 
-                  {/* Custom Branch Dropdown Popover (Git repos) or Plain Folder Chip */}
-                  {isSelectedGit ? (
-                    <div ref={branchRef} className="relative">
+                  {repoOpen && (
+                    <div
+                      className="cove-pop absolute left-0 top-full mt-1.5 w-[224px] rounded-xl p-1.5 space-y-0.5 z-40"
+                      style={{ background: 'var(--bg-elevated)', boxShadow: 'var(--shadow-popover)' }}
+                    >
+                      <div className="max-h-[220px] overflow-y-auto space-y-0.5">
+                        {repos.map((r) => {
+                          const active = r.id === selectedRepoId;
+                          const rIsGit = r.isGit ?? !!r.defaultBranch;
+                          return (
+                            <button
+                              key={r.id}
+                              type="button"
+                              onClick={() => {
+                                setRepoChoice(r.id);
+                                setRepoOpen(false);
+                              }}
+                              className="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-[12.5px] font-medium cursor-pointer hover:bg-[var(--bg-hover)] transition-colors"
+                              style={{
+                                background: active ? 'var(--accent-soft)' : undefined,
+                                color: active ? 'var(--accent)' : 'var(--text-primary)',
+                              }}
+                            >
+                              {rIsGit ? (
+                                <FolderGit2
+                                  size={13.5}
+                                  className="shrink-0"
+                                  style={{ color: active ? 'var(--accent)' : 'var(--text-muted)' }}
+                                />
+                              ) : (
+                                <Folder
+                                  size={13.5}
+                                  className="shrink-0"
+                                  style={{ color: active ? 'var(--accent)' : 'var(--text-muted)' }}
+                                />
+                              )}
+                              <span className="flex-1 text-left truncate">{r.name}</span>
+                              <span className="text-[10.5px] font-mono shrink-0" style={{ color: 'var(--text-muted)' }}>
+                                {rIsGit ? r.defaultBranch || 'main' : '目录'}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="my-1 border-t" style={{ borderColor: 'var(--border)' }} />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRepoOpen(false);
+                          onAddRepo();
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-[12px] cursor-pointer hover:bg-[var(--bg-hover)]"
+                        style={{ color: 'var(--text-secondary)' }}
+                      >
+                        <Plus size={12.5} />
+                        <span>添加本地项目...</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* Branch selector for Git projects */}
+                {isSelectedGit && (
+                  <div ref={branchRef} className="sm:relative">
                     <button
                       type="button"
                       onClick={() => {
@@ -872,7 +794,8 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
                         setPermOpen(false);
                         setModelOpen(false);
                       }}
-                      className="h-7 px-2.5 rounded-[7px] inline-flex items-center gap-1.5 text-[12px] font-mono cursor-pointer transition-colors hover:bg-[var(--bg-hover)] max-w-[240px]"
+                      className="cove-btn-ghost h-8 px-2 rounded-lg inline-flex items-center gap-1.5 text-[12px] font-mono cursor-pointer max-w-[min(200px,46vw)]"
+                      aria-expanded={branchOpen}
                       style={{ color: 'var(--text-secondary)' }}
                       title={baseBranch ? `基线分支：${baseBranch}` : '选择分支'}
                     >
@@ -883,7 +806,7 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
 
                     {branchOpen && (
                       <div
-                        className="cove-pop absolute left-0 top-full mt-1.5 w-[240px] rounded-xl p-1.5 space-y-1 z-40"
+                        className="cove-pop absolute left-0 top-full mt-1.5 w-[220px] max-w-full sm:max-w-none rounded-xl p-1.5 space-y-1 z-40"
                         style={{ background: 'var(--bg-elevated)', boxShadow: 'var(--shadow-popover)' }}
                       >
                         {branches.length > 5 && (
@@ -929,105 +852,135 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
                       </div>
                     )}
                   </div>
-                  ) : (
-                    <span
-                      className="h-7 px-2.5 rounded-[7px] inline-flex items-center gap-1.5 text-[11.5px]"
-                      style={{ color: 'var(--text-muted)' }}
-                      title="普通工程目录（非 Git 仓库）"
-                    >
-                      <span>普通目录</span>
-                    </span>
-                  )}
+                )}
 
-                  {/* Optional Custom Branch/Worktree Name */}
-                  {isSelectedGit && mode === 'worktree' &&
-                    (showCustomName ? (
-                      <div className="inline-flex items-center gap-1">
-                        <input
-                          type="text"
-                          value={customName}
-                          onChange={(e) => setCustomName(e.target.value)}
-                          placeholder="分支名（留空自动）"
-                          className="h-7 px-2 rounded-[7px] text-[11.5px] font-mono outline-none w-[132px]"
-                          style={{
-                            background: 'var(--bg-canvas)',
-                            boxShadow: 'inset 0 0 0 1px var(--border-strong)',
-                            color: 'var(--text-primary)',
-                          }}
-                        />
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setShowCustomName(false);
-                            setCustomName('');
-                          }}
-                          className="cove-btn-ghost p-1 rounded cursor-pointer shrink-0"
-                          style={{ color: 'var(--text-muted)' }}
-                          title="收起自定义分支名"
-                        >
-                          <X size={12} />
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setShowCustomName(true)}
-                        className="cove-btn-ghost inline-flex items-center gap-1 h-7 px-2 rounded-[7px] text-[11.5px] cursor-pointer whitespace-nowrap shrink-0"
-                        style={{ color: 'var(--text-muted)' }}
-                        title="可选：自定义 Worktree 与分支名；留空将按指令自动命名"
-                      >
-                        <Plus size={11.5} />
-                        <span>分支名</span>
-                      </button>
-                    ))}
-                </div>
-
-                {/* Tactile Segmented Execution Mode Switcher */}
-                <div className="inline-flex items-center gap-0.5 shrink-0">
-                  {(
-                    [
-                      {
-                        id: 'direct' as NewTaskMode,
-                        label: isSelectedGit ? '当前分支' : '当前目录',
-                        disabled: false,
-                        tip: '直连当前工作区，响应最快，推荐日常小改动与快速排查',
-                      },
-                      {
-                        id: 'worktree' as NewTaskMode,
-                        label: 'Worktree',
-                        disabled: !isSelectedGit,
-                        tip: !isSelectedGit
-                          ? '非 Git 目录不支持隔离 Worktree'
-                          : '创建独立隔离分支，互不干扰，适合并行开发与重构',
-                      },
-                      {
-                        id: 'managed' as NewTaskMode,
-                        label: `${leadDisplayName} 托管`,
-                        disabled: false,
-                        tip: `交由 ${leadDisplayName} 拆分子任务并异步派发多 Worker，适合中大型复杂需求`,
-                      },
-                    ] as const
-                  ).map((opt) => {
-                    const active = mode === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        disabled={opt.disabled}
-                        onClick={() => updateMode(opt.id)}
-                        className="px-2.5 py-1.5 rounded-md text-[11.5px] font-medium cursor-pointer transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
+                {/* Optional Custom Branch/Worktree Name */}
+                {isSelectedGit && mode === 'worktree' &&
+                  (showCustomName ? (
+                    <div className="inline-flex items-center gap-1">
+                      <input
+                        type="text"
+                        value={customName}
+                        onChange={(e) => setCustomName(e.target.value)}
+                        placeholder="分支名（留空自动）"
+                        className="h-7 px-2 rounded-[7px] text-[11.5px] font-mono outline-none w-[132px]"
                         style={{
-                          background: active ? 'var(--bg-hover)' : 'transparent',
-                          color: active ? 'var(--text-primary)' : 'var(--text-muted)',
+                          background: 'var(--bg-canvas)',
+                          boxShadow: 'inset 0 0 0 1px var(--border-strong)',
+                          color: 'var(--text-primary)',
                         }}
-                        title={opt.tip}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowCustomName(false);
+                          setCustomName('');
+                        }}
+                        className="cove-btn-ghost p-1 rounded cursor-pointer shrink-0"
+                        style={{ color: 'var(--text-muted)' }}
+                        title="收起自定义分支名"
                       >
-                        {opt.label}
+                        <X size={12} />
                       </button>
-                    );
-                  })}
-                </div>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setShowCustomName(true)}
+                      className="cove-btn-ghost inline-flex items-center gap-1 h-7 px-2 rounded-[7px] text-[11.5px] cursor-pointer whitespace-nowrap shrink-0"
+                      style={{ color: 'var(--text-muted)' }}
+                      title="可选：自定义 Worktree 与分支名；留空将按指令自动命名"
+                    >
+                      <Plus size={11.5} />
+                      <span>分支名</span>
+                    </button>
+                  ))}
               </div>
+
+              <div
+                ref={modeRef}
+                className="relative ml-auto shrink-0"
+                onKeyDown={(e) => {
+                  if (e.key !== 'Escape' || !modeOpen) return;
+                  e.stopPropagation();
+                  setModeOpen(false);
+                  modeButtonRef.current?.focus();
+                }}
+              >
+                <button
+                  ref={modeButtonRef}
+                  type="button"
+                  aria-label={`执行模式：${currentMode.label}`}
+                  aria-expanded={modeOpen}
+                  title={currentMode.description}
+                  onClick={() => {
+                    setModeOpen((open) => !open);
+                    setRepoOpen(false);
+                    setBranchOpen(false);
+                    setPermOpen(false);
+                    setModelOpen(false);
+                  }}
+                  className="cove-btn-ghost h-8 px-2 rounded-lg inline-flex items-center gap-1.5 text-[12px] font-medium cursor-pointer"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  <span className="truncate max-w-[min(160px,36vw)]">{currentMode.label}</span>
+                  <ChevronDown size={12} className="shrink-0" />
+                </button>
+                {modeOpen && (
+                  <div
+                    role="group"
+                    aria-label="执行模式"
+                    className="cove-pop absolute top-full right-0 z-40 mt-1.5 w-[208px] rounded-xl p-1.5"
+                    style={{ background: 'var(--bg-elevated)', boxShadow: 'var(--shadow-popover)' }}
+                  >
+                    {(['direct', 'worktree', 'managed'] as const).map((id) => {
+                      const option = modeOptions[id];
+                      const active = mode === id;
+                      return (
+                        <button
+                          key={id}
+                          type="button"
+                          disabled={option.disabled}
+                          aria-pressed={active}
+                          onClick={() => {
+                            updateMode(id);
+                            modeButtonRef.current?.focus();
+                          }}
+                          className="cove-btn-ghost flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left cursor-pointer disabled:cursor-not-allowed disabled:opacity-45"
+                          style={{ color: 'var(--text-primary)', background: active ? 'var(--bg-hover)' : undefined }}
+                        >
+                          <span className="min-w-0">
+                            <span className="block break-words text-[12.5px] font-medium">{option.label}</span>
+                            <span className="block text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                              {option.description}
+                            </span>
+                          </span>
+                          {active && <Check size={13} className="shrink-0" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                if (!dragOver) setDragOver(true);
+              }}
+              onDragLeave={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragOver(false);
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDragOver(false);
+                const list = Array.from(e.dataTransfer.files || []);
+                if (list.length > 0) addLocalFiles(list);
+              }}
+              className="cove-composer-card relative @container border border-[var(--border)]"
+              style={dragOver ? { boxShadow: '0 0 0 3px var(--accent-ring), 0 0 0 1px var(--accent)' } : undefined}
+            >
 
               {/* Referenced Files & Staged Images */}
               {(fileRefs.length > 0 || stagedFiles.length > 0) && (
@@ -1118,8 +1071,7 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
                 />
               )}
 
-              {/* Spacious Textarea Input */}
-              <div className="px-4 pt-3 pb-1.5">
+              <div className="px-4 pt-3">
                 <textarea
                   ref={textareaRef}
                   rows={3}
@@ -1224,21 +1176,15 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
                       if (canSend) handleSubmit();
                     }
                   }}
-                  placeholder={
-                    mode === 'direct'
-                      ? '描述任务，输入 @ 引用文件或粘贴截图…'
-                      : mode === 'worktree'
-                        ? '描述要在独立 Worktree 中执行的任务…'
-                        : `描述任务，${leadDisplayName} 会拆解并派发给 Worker…`
-                  }
-                  className="w-full bg-transparent outline-none resize-none text-[14px] leading-[1.65]"
-                  style={{ color: 'var(--text-primary)', minHeight: '84px', maxHeight: '220px' }}
+                  aria-label="任务描述"
+                  placeholder="描述你想完成的任务…"
+                  className="block w-full bg-transparent outline-none resize-none text-[14px] leading-relaxed"
+                  style={{ color: 'var(--text-primary)' }}
                 />
               </div>
 
-              {/* Bottom Toolbar */}
-              <div className="px-3 pb-3 pt-1 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1">
+              <div className="flex flex-wrap items-center justify-between gap-1 p-2">
+                <div className="flex max-w-full flex-wrap items-center gap-0.5">
                   <button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
@@ -1267,10 +1213,7 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
                     <Slash size={14.5} strokeWidth={2} />
                   </button>
 
-                  <span className="h-4 w-px mx-1" style={{ background: 'var(--border)' }} />
-
-                  {/* Harmonized Permission Mode Selector */}
-                  <div ref={permRef} className="relative">
+                  <div ref={permRef} className="@min-[420px]:relative">
                     <button
                       type="button"
                       onClick={() => {
@@ -1279,7 +1222,8 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
                         setRepoOpen(false);
                         setBranchOpen(false);
                       }}
-                      className="h-7 px-2 rounded-md inline-flex items-center gap-1.5 text-[12px] font-medium hover:opacity-90 cursor-pointer transition-colors"
+                      aria-expanded={permOpen}
+                      className="cove-btn-ghost h-8 px-2 rounded-lg inline-flex items-center gap-1.5 text-[12px] font-medium hover:opacity-90 cursor-pointer"
                       style={{
                         color: currentPerm.color,
                         background: currentPerm.bg || 'transparent',
@@ -1298,7 +1242,7 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
 
                     {permOpen && (
                       <div
-                        className="cove-pop absolute bottom-[calc(100%+8px)] left-0 z-40 w-[246px] rounded-xl p-1.5 space-y-0.5"
+                        className="cove-pop absolute bottom-[calc(100%+8px)] left-2 @min-[420px]:left-0 z-40 w-[min(246px,calc(100cqw-1rem))] rounded-xl p-1.5 space-y-0.5"
                         style={{
                           background: 'var(--bg-elevated)',
                           boxShadow: 'var(--shadow-popover)',
@@ -1346,9 +1290,9 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
                   </div>
                 </div>
 
-                <div className="flex items-center gap-1.5">
-                  {/* Unified CLI + Model + Context Window + Effort Selector */}
+                <div className="ml-auto flex min-w-0 items-center gap-1">
                   <ModelPickerPopover
+                    compact
                     adapters={adapters}
                     activeAdapter={activeAdapter}
                     selectedAdapterId={activeAdapter?.id || adapterId}
@@ -1375,12 +1319,11 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
                     onNotify={onNotify}
                   />
 
-                  {/* Monochrome Ink Send Button */}
                   <button
                     type="button"
                     disabled={!canSend}
                     onClick={handleSubmit}
-                    className="w-8 h-8 rounded-full flex items-center justify-center cursor-pointer transition-all active:scale-95 disabled:opacity-30 disabled:cursor-default hover:opacity-90"
+                    className="w-8 h-8 shrink-0 rounded-full flex items-center justify-center cursor-pointer transition-all active:scale-95 disabled:opacity-30 disabled:cursor-default hover:opacity-90"
                     style={{ background: 'var(--ink-bg)', color: 'var(--ink-fg)' }}
                     title="发送并启动任务 (Enter)"
                   >
@@ -1390,26 +1333,23 @@ export const NewTaskHome: React.FC<NewTaskHomeProps> = ({
               </div>
             </div>
 
-            {/* Quiet Starter Chips */}
-            <div className="mt-3 flex flex-wrap items-center gap-1">
-              {STARTER_CHIPS.map((chip) => {
-                const ChipIcon = chip.Icon;
-                return (
-                  <button
-                    key={chip.label}
-                    type="button"
-                    onClick={() => {
-                      setPrompt(chip.text);
-                      textareaRef.current?.focus();
-                    }}
-                    className="cove-chip-starter h-7 px-2.5 rounded-md inline-flex items-center gap-1.5 text-[12px] font-medium cursor-pointer"
-                    style={{ color: 'var(--text-secondary)' }}
-                  >
-                    <ChipIcon size={12.5} style={{ color: 'var(--text-muted)' }} />
-                    <span>{chip.label}</span>
-                  </button>
-                );
-              })}
+            <div className="mt-3 flex flex-wrap items-center justify-center gap-x-2" aria-label="任务模板" role="group">
+              {STARTER_CHIPS.map((chip) => (
+                <button
+                  key={chip.label}
+                  type="button"
+                  onClick={() => {
+                    setPrompt(chip.text);
+                    setMention(null);
+                    setSlashToken(null);
+                    textareaRef.current?.focus();
+                  }}
+                  className="cove-chip-starter h-8 px-2 rounded-md text-[12px] cursor-pointer"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  {chip.label}
+                </button>
+              ))}
             </div>
           </div>
         )}

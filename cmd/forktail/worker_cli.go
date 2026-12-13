@@ -34,15 +34,15 @@ func runWorkerCLI(args []string, getenv func(string) string, stdout, stderr io.W
 	}
 
 	cfg := workerCLIConfig{
-		BaseURL:         strings.TrimRight(workerEnv(getenv, "MARC_URL"), "/"),
-		Token:           workerEnv(getenv, "MARC_TOKEN"),
-		RepoID:          workerEnv(getenv, "MARC_REPO_ID"),
-		ParentSessionID: workerEnv(getenv, "MARC_PARENT_SESSION_ID"),
+		BaseURL:         strings.TrimRight(workerEnv(getenv, "FORKTAIL_URL"), "/"),
+		Token:           workerEnv(getenv, "FORKTAIL_TOKEN"),
+		RepoID:          workerEnv(getenv, "FORKTAIL_REPO_ID"),
+		ParentSessionID: workerEnv(getenv, "FORKTAIL_PARENT_SESSION_ID"),
 		HTTPClient:      &http.Client{Timeout: 30 * time.Second},
 	}
 
 	if cfg.BaseURL == "" {
-		fmt.Fprintln(stderr, "error: MARC_URL environment variable is not set")
+		fmt.Fprintln(stderr, "error: FORKTAIL_URL environment variable is not set")
 		return 1
 	}
 
@@ -63,14 +63,11 @@ func runWorkerCLI(args []string, getenv func(string) string, stdout, stderr io.W
 }
 
 func workerEnv(getenv func(string) string, key string) string {
-	if value := strings.TrimSpace(getenv(key)); value != "" {
-		return value
-	}
-	return strings.TrimSpace(getenv("COVE_" + strings.TrimPrefix(key, "MARC_")))
+	return strings.TrimSpace(getenv(key))
 }
 
 func printWorkerUsage(w io.Writer) {
-	fmt.Fprintln(w, `Usage: marc worker <subcommand> [options]
+	fmt.Fprintln(w, `Usage: forktail worker <subcommand> [options]
 
 Subcommands:
   start  --name <name> [--agent <adapterId>] [--model <model>] [--base <branch>] --prompt "<task>"
@@ -79,10 +76,10 @@ Subcommands:
   send   <sessionId> --prompt "<msg>"
 
 Environment:
-  MARC_URL                MArc server base URL (e.g. http://127.0.0.1:54321)
-  MARC_TOKEN              MArc auth token
-  MARC_REPO_ID            Default repository ID
-  MARC_PARENT_SESSION_ID  Default Lead Agent parent session ID`)
+  FORKTAIL_URL                Forktail server base URL (e.g. http://127.0.0.1:54321)
+  FORKTAIL_TOKEN              Forktail auth token
+  FORKTAIL_REPO_ID            Default repository ID
+  FORKTAIL_PARENT_SESSION_ID  Default Lead Agent parent session ID`)
 }
 
 func (c workerCLIConfig) doJSON(method, path string, payload any) (int, []byte, error) {

@@ -753,7 +753,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       onMouseDown={onClose}
     >
       <div
-        className="cove-pop w-full max-w-[860px] h-[82vh] max-h-[640px] rounded-2xl flex overflow-hidden"
+        className="cove-pop w-full max-w-[860px] h-[82vh] max-h-[640px] rounded-[15px] flex overflow-hidden"
         style={{
           background: 'var(--bg-canvas)',
           boxShadow: 'var(--shadow-modal)',
@@ -816,7 +816,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             className="px-2.5 pt-2.5 border-t flex items-center justify-between text-[11px] font-mono"
             style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
           >
-            <span>MArc v0.7</span>
+            <span>Forktail v0.9</span>
             <span className="cove-kbd">ESC</span>
           </div>
         </nav>
@@ -890,10 +890,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               setTheme(t);
                               persistPatch(
                                 { theme: t },
-                                isLight ? '已切换浅色 · Codex' : '已切换深色 · Codex',
+                                isLight ? '已切换浅色主题' : '已切换深色主题',
                               );
                             }}
-                            className="p-2 rounded-[10px] text-left cursor-pointer transition-all hover:opacity-95"
+                            aria-pressed={active}
+                            className="forktail-settings-card p-2 text-left cursor-pointer"
                             style={{
                               background: 'var(--bg-canvas)',
                               boxShadow: active
@@ -904,14 +905,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             <div
                               className="h-[50px] rounded-[6px] border mb-2 flex overflow-hidden"
                               style={{
-                                background: isLight ? '#FFFFFF' : '#212121',
+                                background: isLight ? '#FFFFFF' : '#24292F',
                                 borderColor: isLight ? 'rgba(0,0,0,0.08)' : 'rgba(255,255,255,0.1)',
                               }}
                             >
                               <div
                                 className="w-[32%] p-1.5 space-y-1 border-r"
                                 style={{
-                                  background: isLight ? '#F7F7F8' : '#171717',
+                                  background: isLight ? '#FAF9F8' : '#1C2025',
                                   borderColor: isLight ? 'rgba(0,0,0,0.06)' : 'rgba(255,255,255,0.08)',
                                 }}
                               >
@@ -945,7 +946,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                 <div
                                   className="h-3 rounded-[4px] border"
                                   style={{
-                                    background: isLight ? '#FFFFFF' : '#2A2A2A',
+                                    background: isLight ? '#FFFFFF' : '#2B3138',
                                     borderColor: isLight ? 'rgba(0,0,0,0.08)' : 'rgba(255,255,255,0.1)',
                                   }}
                                 />
@@ -955,10 +956,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             <div className="flex items-center justify-between px-0.5">
                               <div>
                                 <div className="text-[12px] font-medium" style={{ color: 'var(--text-primary)' }}>
-                                  {isLight ? '浅色 · Codex' : '深色 · Codex'}
+                                  {isLight ? '浅色' : '深色'}
                                 </div>
                                 <div className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
-                                  {isLight ? '干净白色画布与浅灰侧栏' : '深灰画布与中性对比度'}
+                                  {isLight ? '暖灰侧栏与清晰的白色画布' : '深灰层次与柔和边界'}
                                 </div>
                               </div>
                               {active && (
@@ -1114,7 +1115,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         className="text-[13px] truncate"
                         style={{ fontFamily: activeFontOpt.previewFamily, color: 'var(--text-primary)' }}
                       >
-                        简洁中性的工作台体验 · MArc 0.7
+                        简洁中性的工作台体验 · Forktail 0.9
                       </span>
                       <span className="text-[10.5px] font-mono shrink-0" style={{ color: 'var(--text-muted)' }}>
                         {activeFontOpt.meta}
@@ -2439,7 +2440,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   >
                     <div className="px-3.5 py-3 flex items-center justify-between gap-4">
                       <div className="min-w-0">
-                        <div className="text-[13px] font-medium">停止 MArc 本地服务</div>
+                        <div className="text-[13px] font-medium">停止 Forktail 本地服务</div>
                         <div className="text-[11.5px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
                           优雅关闭所有运行中的会话并退出托盘进程
                         </div>
@@ -2447,10 +2448,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <button
                         type="button"
                         onClick={async () => {
-                          if (!window.confirm('确定要优雅退出 MArc 本地服务并关闭所有运行中的会话吗？')) return;
+                          if (!window.confirm('确定要优雅退出 Forktail 本地服务并关闭所有运行中的会话吗？')) return;
                           try {
                             await api.shutdownServer();
-                            flashNotice('正在安全退出 MArc 服务...');
+                            flashNotice('正在安全退出 Forktail 服务...');
                           } catch {
                             flashNotice('服务已停止');
                           }

@@ -452,11 +452,11 @@ func main() {
 
 	icoBytes := buildICO(entries)
 
-	outDir := filepath.Join("cmd", "marc")
-	if err := os.WriteFile(filepath.Join(outDir, "marc_tray_icon.png"), pngBySize[256], 0o644); err != nil {
+	outDir := filepath.Join("cmd", "forktail")
+	if err := os.WriteFile(filepath.Join(outDir, "forktail_tray_icon.png"), pngBySize[256], 0o644); err != nil {
 		panic(err)
 	}
-	if err := os.WriteFile(filepath.Join(outDir, "marc.ico"), icoBytes, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(outDir, "forktail.ico"), icoBytes, 0o644); err != nil {
 		panic(err)
 	}
 	if err := os.WriteFile(filepath.Join(outDir, "rsrc_windows_amd64.syso"), buildRsrcSysoAMD64(entries), 0o644); err != nil {
@@ -478,8 +478,8 @@ func main() {
 	}
 
 	manifest := `{
-  "name": "MArc",
-  "short_name": "MArc",
+  "name": "Forktail",
+  "short_name": "Forktail",
   "display": "standalone",
   "background_color": "#FFFFFF",
   "theme_color": "#FFFFFF",
@@ -500,5 +500,5 @@ func main() {
 	if len(os.Args) > 1 {
 		_ = os.WriteFile(os.Args[1], pngBySize[256], 0o644)
 	}
-	fmt.Println("Successfully generated crisp HiDPI worktree icons for cmd/marc/* and web/public/*")
+	fmt.Println("Successfully generated crisp HiDPI worktree icons for cmd/forktail/* and web/public/*")
 }

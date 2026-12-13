@@ -233,27 +233,19 @@ func DefaultConfig() Config {
 	}
 }
 
-// HomePointerPath returns the portable pointer file next to the executable (marc-home.json).
+// HomePointerPath returns the portable pointer file next to the executable.
 // It allows remembering a custom data directory without touching Windows Registry or AppData.
 func HomePointerPath() string {
 	exe, err := os.Executable()
 	if err != nil || strings.TrimSpace(exe) == "" {
 		return ""
 	}
-	return filepath.Join(filepath.Dir(exe), "marc-home.json")
+	return filepath.Join(filepath.Dir(exe), "forktail-home.json")
 }
 
-func legacyHomePointerPath() string {
-	exe, err := os.Executable()
-	if err != nil || strings.TrimSpace(exe) == "" {
-		return ""
-	}
-	return filepath.Join(filepath.Dir(exe), "cove-home.json")
-}
-
-// ReadHomePointer reads the new pointer first and falls back to the old filename for upgrades.
+// ReadHomePointer reads the portable data directory pointer.
 func ReadHomePointer() string {
-	for _, p := range []string{HomePointerPath(), legacyHomePointerPath()} {
+	for _, p := range []string{HomePointerPath()} {
 		if p == "" {
 			continue
 		}
@@ -271,11 +263,11 @@ func ReadHomePointer() string {
 	return ""
 }
 
-// WriteHomePointer persists the user's chosen portable data directory into marc-home.json.
+// WriteHomePointer persists the user's chosen portable data directory into forktail-home.json.
 func WriteHomePointer(targetDir string) error {
 	p := HomePointerPath()
 	if p == "" {
-		return errors.New("cannot resolve executable directory for marc-home.json")
+		return errors.New("cannot resolve executable directory for forktail-home.json")
 	}
 	abs, err := filepath.Abs(strings.TrimSpace(targetDir))
 	if err != nil {
@@ -293,11 +285,11 @@ func WriteHomePointer(targetDir string) error {
 	return os.Rename(tmp, p)
 }
 
-// DefaultPortableDataDir returns the default storage directory for MArc (D:\MArc on Windows when D:\ exists).
+// DefaultPortableDataDir returns the default storage directory for Forktail (D:\Forktail on Windows when D:\ exists).
 func DefaultPortableDataDir() string {
 	if runtime.GOOS == "windows" {
 		if info, err := os.Stat(`D:\`); err == nil && info.IsDir() {
-			return `D:\MArc`
+			return `D:\Forktail`
 		}
 	}
 	if exe, err := os.Executable(); err == nil && exe != "" {
@@ -311,15 +303,12 @@ func DefaultPortableDataDir() string {
 }
 
 // ResolveDataDir determines the portable data directory without touching Registry or AppData.
-// Priority: --data-dir flag > MARC_DATA_DIR > legacy COVE_DATA_DIR > home pointer > D:\MArc (or ./data fallback).
+// Priority: --data-dir flag > FORKTAIL_DATA_DIR > home pointer > D:\Forktail (or ./data fallback).
 func ResolveDataDir(flagDataDir string) (string, error) {
 	if d := strings.TrimSpace(flagDataDir); d != "" {
 		return filepath.Abs(d)
 	}
-	if d := strings.TrimSpace(os.Getenv("MARC_DATA_DIR")); d != "" {
-		return filepath.Abs(d)
-	}
-	if d := strings.TrimSpace(os.Getenv("COVE_DATA_DIR")); d != "" {
+	if d := strings.TrimSpace(os.Getenv("FORKTAIL_DATA_DIR")); d != "" {
 		return filepath.Abs(d)
 	}
 	if d := ReadHomePointer(); d != "" {
@@ -604,9 +593,9 @@ func (m *Manager) AvatarsDir() string {
 	return filepath.Join(m.DataDir(), "avatars")
 }
 
-// DBPath returns the absolute path to cove.db.
+// DBPath returns the absolute path to forktail.db.
 func (m *Manager) DBPath() string {
-	return filepath.Join(m.DataDir(), "cove.db")
+	return filepath.Join(m.DataDir(), "forktail.db")
 }
 
 // ConfigPath returns the absolute path to config.json.

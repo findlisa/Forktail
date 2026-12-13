@@ -13,7 +13,7 @@ type SlashCommand struct {
 	Directive string // structured execution instructions injected into CLI prompt
 }
 
-// ParseSlashCommand inspects the leading token of a user prompt for MArc's built-in
+// ParseSlashCommand inspects the leading token of a user prompt for Forktail's built-in
 // slash commands (/goal, /plan, /grill-me). Returns (cmd, true) when matched.
 func ParseSlashCommand(prompt, lang string) (SlashCommand, bool) {
 	trimmed := strings.TrimSpace(prompt)
@@ -62,12 +62,12 @@ func ParseSlashCommand(prompt, lang string) (SlashCommand, bool) {
 
 func buildGoalDirective(lang string) string {
 	if lang == "en" {
-		return `[MArc Mode: /goal — Thorough Autonomous Completion]
+		return `[Forktail Mode: /goal — Thorough Autonomous Completion]
 1. Define a concrete Definition of Done (verifiable checklist) before making changes.
 2. Work systematically through investigation, implementation, edge cases, automated tests, and build verification. If a test or build fails, diagnose and fix it autonomously—do NOT stop halfway or hand back partial work.
 3. Only conclude when every requirement is completely satisfied and verified (or if hit by an unavoidable external blocker such as missing credentials or a product decision only the user can make). Report final changes and verification evidence concisely.`
 	}
-	return `[MArc 指令模式：/goal — 目标彻底达成闭环模式]
+	return `[Forktail 指令模式：/goal — 目标彻底达成闭环模式]
 1. 先快速明确可验证的完成标准（Definition of Done / 验收清单），再系统推进。
 2. 持续自主完成调研、编码、边界排查、单测与构建验证；若遇到编译报错或测试失败，请自行定位修复并重跑验证，严禁半途而废或交付半成品。
 3. 仅当所有目标均已彻底落地并通过验证（或遇到必须由用户拍板/提供外部凭据的硬阻塞）时才结束本轮，并清晰汇报改动文件与实测验证结果。`
@@ -75,7 +75,7 @@ func buildGoalDirective(lang string) string {
 
 func buildPlanDirective(lang string) string {
 	if lang == "en" {
-		return `[MArc Mode: /plan — Careful Planning Before Execution (Read-Only)]
+		return `[Forktail Mode: /plan — Careful Planning Before Execution (Read-Only)]
 1. STRICT READ-ONLY TURN: Do NOT edit, write, or delete repository files, and do NOT run mutating commands in this turn.
 2. Inspect the relevant code first, then produce a crisp, actionable implementation plan covering:
    - Goal & current state findings
@@ -83,7 +83,7 @@ func buildPlanDirective(lang string) string {
    - Edge cases, risks, and verification steps
 3. End with concise numbered next options (e.g. 1. Approve and start implementation / 2. Revise plan details) and wait for the user's go-ahead.`
 	}
-	return `[MArc 指令模式：/plan — 先深度规划再动手（本轮只读）]
+	return `[Forktail 指令模式：/plan — 先深度规划再动手（本轮只读）]
 1. 本轮严格只读：严禁修改/新建/删除任何项目源码，也不要执行写操作命令。
 2. 先结合仓库实际代码完成调研，然后输出清晰可落地的实施方案，包含：
    - 目标与现状核查结论
@@ -94,7 +94,7 @@ func buildPlanDirective(lang string) string {
 
 func buildGrillMeDirective(lang string) string {
 	if lang == "en" {
-		return `[MArc Mode: /grill-me — Interactive Requirements & Design Interview (Read-Only)]
+		return `[Forktail Mode: /grill-me — Interactive Requirements & Design Interview (Read-Only)]
 1. STRICT READ-ONLY TURN: Do NOT write code or modify files yet.
 2. First inspect the codebase briefly so you NEVER ask obvious questions whose answers are already in the repository.
 3. Interview the user like a staff engineer to resolve ambiguities, scope boundaries, UX/API trade-offs, and failure modes:
@@ -102,7 +102,7 @@ func buildGrillMeDirective(lang string) string {
    - For each question, include your recommended default and concise numbered options so the user can answer effortlessly.
 4. Once all key decisions are aligned, summarize the agreed plan and ask whether to proceed to implementation.`
 	}
-	return `[MArc 指令模式：/grill-me — 深度反向追问对齐模式（本轮只读）]
+	return `[Forktail 指令模式：/grill-me — 深度反向追问对齐模式（本轮只读）]
 1. 本轮严格只读：先不要写代码或改动文件。
 2. 先快速查阅相关源码，凡是代码里能直接看出来的事实绝不反问用户。
 3. 像资深架构师一样，针对需求中尚未明确的关键决策点、交互细节、边界条件与方案取舍向用户发问：

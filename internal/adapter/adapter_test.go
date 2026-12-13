@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"marc/internal/config"
+	"forktail/internal/config"
 )
 
 func TestDetectAllAndEnvIsolation(t *testing.T) {

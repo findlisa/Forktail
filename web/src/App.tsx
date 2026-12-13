@@ -69,7 +69,7 @@ interface OpenInEditorTarget {
 
 export const App: React.FC = () => {
   const desktopParams = new URLSearchParams(window.location.search);
-  const isDesktopApp = desktopParams.get('marcDesktop') === '1' || desktopParams.get('coveDesktop') === '1';
+  const isDesktopApp = desktopParams.get('forktailDesktop') === '1';
   const [booting, setBooting] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
   const [tokenInput, setTokenInput] = useState('');
@@ -224,10 +224,10 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (isDesktopApp) {
-      document.title = 'MArc';
+      document.title = 'Forktail';
       return;
     }
-    document.title = unreadAttentionCount > 0 ? `● (${unreadAttentionCount}) MArc` : 'MArc';
+    document.title = unreadAttentionCount > 0 ? `● (${unreadAttentionCount}) Forktail` : 'Forktail';
   }, [isDesktopApp, unreadAttentionCount]);
 
   useEffect(() => {
@@ -275,7 +275,7 @@ export const App: React.FC = () => {
       .then(async (health) => {
         if (cancelled) return;
         if (!health.authenticated) {
-          setAuthError('需要本地会话令牌以访问 MArc（请通过 MArc 桌面程序打开）');
+          setAuthError('需要本地会话令牌以访问 Forktail（请通过 Forktail 桌面程序打开）');
           setBooting(false);
           return;
         }
@@ -287,7 +287,7 @@ export const App: React.FC = () => {
       })
       .catch((err) => {
         if (!cancelled) {
-          setAuthError(err.message || '无法连接 MArc 本地服务');
+          setAuthError(err.message || '无法连接 Forktail 本地服务');
           setBooting(false);
         }
       });
@@ -1026,7 +1026,7 @@ export const App: React.FC = () => {
       setConfigRes(res);
       setMessagesBySession({});
       await loadAll();
-      showToast(`MArc 数据目录已切换至 ${res.dataDir}`);
+      showToast(`Forktail 数据目录已切换至 ${res.dataDir}`);
     },
     [loadAll, showToast],
   );
@@ -1042,7 +1042,7 @@ export const App: React.FC = () => {
   const handleDeleteRepo = (repo: Repo) => {
     setConfirmDialog({
       title: `移除项目「${repo.name}」`,
-      description: '将从 MArc 工作台移除该项目记录并停止关联会话，不会删除本地 Git 仓库文件。',
+      description: '将从 Forktail 工作台移除该项目记录并停止关联会话，不会删除本地 Git 仓库文件。',
       confirmLabel: '确认移除',
       tone: 'danger',
       onConfirm: async () => {
@@ -1860,7 +1860,7 @@ export const App: React.FC = () => {
           }}
         >
           <div>
-            <div className="text-[13.5px] font-semibold tracking-tight">正在启动 MArc 工作台...</div>
+            <div className="text-[13.5px] font-semibold tracking-tight">正在启动 Forktail 工作台...</div>
             <div className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
               正在连接本地服务并加载 Worktree 会话
             </div>
@@ -1887,7 +1887,7 @@ export const App: React.FC = () => {
             boxShadow: 'var(--shadow-modal)',
           }}
         >
-          <div className="text-[16px] font-semibold tracking-tight">MArc 本地会话验证</div>
+          <div className="text-[16px] font-semibold tracking-tight">Forktail 本地会话验证</div>
           <div className="text-[12.5px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
             {authError}
           </div>
@@ -1920,149 +1920,8 @@ export const App: React.FC = () => {
   const worktreeBusy = sessions.some((session) => session.worktreeId === activeWorktreeId &&
     (session.status === 'running' || session.status === 'starting'));
 
-  return (
-    <div className="h-full flex flex-col overflow-hidden" style={{ background: 'var(--bg-canvas)' }}>
-      {isDesktopApp && (
-        <div data-mullion-drag className="cove-window-drag-region h-11 shrink-0 flex select-none">
-          <div
-            data-mullion-no-drag
-            className="cove-window-no-drag flex shrink-0 items-center px-2"
-            style={{
-              width: `${sidebarOpen ? sidebarWidth : 40}px`,
-              background: sidebarOpen ? 'var(--bg-sidebar)' : 'var(--bg-canvas)',
-            }}
-          >
-            <button
-              type="button"
-              onClick={() => setSidebarOpen((open) => !open)}
-              className="cove-btn-ghost w-10 h-full rounded-md inline-flex items-center justify-center cursor-pointer shrink-0"
-              style={{ color: 'var(--text-muted)' }}
-              title={sidebarOpen ? '折叠侧边栏 (Ctrl+B)' : '展开侧边栏 (Ctrl+B)'}
-              aria-label={sidebarOpen ? '折叠侧边栏' : '展开侧边栏'}
-            >
-              {sidebarOpen ? <PanelLeftClose size={15} strokeWidth={1.8} /> : <PanelLeftOpen size={15} strokeWidth={1.8} />}
-            </button>
-            {sidebarOpen && (
-              <>
-                <img
-                  src="/icon-32.png"
-                  alt=""
-                  className="ml-1 w-5 h-5 object-contain pointer-events-none"
-                  aria-hidden="true"
-                />
-                <span className="ml-1.5 text-[13px] font-semibold tracking-tight" style={{ color: 'var(--text-primary)' }}>
-                  MArc
-                </span>
-              </>
-            )}
-          </div>
-          <div className="flex flex-1 min-w-0 items-stretch justify-end" style={{ background: 'var(--bg-header-glass)' }}>
-            <button
-              type="button"
-              data-mullion-no-drag
-              onClick={() => window.mullion?.window.minimise()}
-              className="cove-window-no-drag w-[46px] h-full inline-flex items-center justify-center transition-colors hover:bg-[var(--bg-hover)]"
-              style={{ color: 'var(--text-secondary)' }}
-              title="最小化"
-              aria-label="最小化窗口"
-            >
-              <Minus size={14} strokeWidth={1.8} />
-            </button>
-            <button
-              type="button"
-              data-mullion-no-drag
-              onClick={() => window.mullion?.window.toggleMaximise()}
-              className="cove-window-no-drag w-[46px] h-full inline-flex items-center justify-center transition-colors hover:bg-[var(--bg-hover)]"
-              style={{ color: 'var(--text-secondary)' }}
-              title="最大化 / 还原"
-              aria-label="最大化或还原窗口"
-            >
-              <Square size={12} strokeWidth={1.7} />
-            </button>
-            <button
-              type="button"
-              data-mullion-no-drag
-              onClick={() => window.mullion?.window.close()}
-              className="cove-window-no-drag w-[46px] h-full inline-flex items-center justify-center transition-colors hover:bg-[#C42B1C] hover:text-white"
-              style={{ color: 'var(--text-secondary)' }}
-              title="关闭"
-              aria-label="关闭窗口"
-            >
-              <X size={14} strokeWidth={1.8} />
-            </button>
-          </div>
-        </div>
-      )}
-      <div className="flex flex-1 min-h-0 overflow-hidden">
-      {/* Full-Height Sidebar + Draggable Hairline Resizer */}
-      {sidebarOpen && (
-        <>
-          <Sidebar
-            width={sidebarWidth}
-            desktopHeader={isDesktopApp}
-            repos={repos}
-            worktrees={worktrees}
-            sessions={sessions}
-            adapters={adapters}
-            notifications={notifications}
-            activeWorktreeId={activeWorktreeId}
-            activeSessionId={activeSessionId}
-            isNewTaskActive={newTaskOpen || !activeWorktree}
-            changeCounts={changeCounts}
-            leadDisplayName={leadDisplayName}
-            onCollapseSidebar={() => setSidebarOpen(false)}
-            onOpenNewTask={openNewTaskHome}
-            onSelectWorktree={(id) => {
-              navigationIntentRef.current += 1;
-              setActiveWorktreeId(id);
-              setNewTaskOpen(false);
-            }}
-            onSelectSession={(wtId, sessId) => {
-              navigationIntentRef.current += 1;
-              setActiveWorktreeId(wtId);
-              setActiveSessionId(sessId);
-              setNewTaskOpen(false);
-            }}
-            onSelectLead={handleSelectLead}
-            onOpenAddRepo={() => setShowAddRepo(true)}
-            onOpenCleanupRepo={(repo) => setCleanupRepo(repo)}
-            onOpenSettings={() => openSettings()}
-            onDeleteRepo={handleDeleteRepo}
-            onDeleteWorktree={handleDeleteWorktree}
-            onDeleteSession={handleDeleteSession}
-          />
-          <div
-            onMouseDown={() => setResizingSidebar(true)}
-            onDoubleClick={() => setSidebarWidth(272)}
-            className={`cove-sidebar-resizer ${resizingSidebar ? 'is-dragging' : ''}`}
-            title="拖拽调节侧边栏宽度，双击恢复默认"
-          />
-        </>
-      )}
-
-      {/* Main Workspace Column */}
-      <div className="flex-1 min-w-0 h-full flex flex-col relative" style={{ background: 'var(--bg-canvas)' }}>
-        {/* Minimal workspace header */}
-        <header
-          className="h-14 px-6 flex items-center justify-between gap-3 shrink-0 border-b select-none z-10"
-          style={{ background: 'var(--bg-header-glass)', borderColor: 'var(--border-subtle)' }}
-        >
-          <div className="flex items-center gap-2 min-w-0">
-            {!sidebarOpen && !isDesktopApp && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => setSidebarOpen(true)}
-                  className="cove-btn-ghost w-7 h-7 rounded-md inline-flex items-center justify-center cursor-pointer shrink-0"
-                  style={{ color: 'var(--text-secondary)' }}
-                  title="展开侧边栏 (Ctrl+B)"
-                >
-                  <PanelLeftOpen size={15} strokeWidth={1.8} />
-                </button>
-                <span className="h-3.5 w-px mx-0.5 shrink-0" style={{ background: 'var(--border)' }} />
-              </>
-            )}
-
+  const workspaceLocation = (
+    <div className="flex items-center gap-2 min-w-0">
             {newTaskOpen || !activeWorktree ? (
               <div className="flex items-center text-[14px] font-medium" style={{ color: 'var(--text-secondary)' }}>
                 <span>新建任务</span>
@@ -2079,14 +1938,19 @@ export const App: React.FC = () => {
                     <Folder size={14} strokeWidth={1.85} />
                   )}
                 </span>
-                <span className="font-medium truncate max-w-[140px]" style={{ color: 'var(--text-secondary)' }}>
+                <span className="font-semibold truncate max-w-[140px]" style={{ color: 'var(--text-primary)' }}>
                   {activeRepo.name}
                 </span>
                 <span style={{ color: 'var(--text-faint)' }}>/</span>
                 {activeWorktree.isLead && activeSession?.role === 'lead' ? (
-                  <span className="font-semibold shrink-0" style={{ color: 'var(--text-primary)' }}>
-                    {leadDisplayName}
-                  </span>
+                  <>
+                    <span className="font-semibold shrink-0" style={{ color: 'var(--text-primary)' }}>{leadDisplayName}</span>
+                    {activeRepo.defaultBranch && (
+                      <span className="hidden lg:inline-flex items-center gap-1 rounded-md px-2 py-1 font-mono text-[11px]" style={{ background: 'var(--bg-surface)', color: 'var(--text-muted)' }}>
+                        <GitBranch size={11} />{activeRepo.defaultBranch}
+                      </span>
+                    )}
+                  </>
                 ) : activeWorktree.isLead ? (
                   <>
                     <span className="font-medium truncate max-w-[180px]" style={{ color: 'var(--text-primary)' }}>
@@ -2126,10 +1990,11 @@ export const App: React.FC = () => {
                 )}
               </div>
             ) : null}
-          </div>
+    </div>
+  );
 
-          {/* Right Controls: Diff, editor, command palette, notifications and settings */}
-          <div className="flex items-center gap-2.5 shrink-0">
+  const headerControls = (
+          <div data-mullion-no-drag className="cove-window-no-drag flex items-center gap-2.5 shrink-0">
             <div className="flex items-center gap-0.5">
             {!newTaskOpen && activeWorktree && (activeRepo?.isGit ?? !!activeRepo?.defaultBranch) && (
               <button
@@ -2214,7 +2079,165 @@ export const App: React.FC = () => {
             )}
             </div>
           </div>
-        </header>
+  );
+
+  return (
+    <div className="h-full flex flex-col overflow-hidden" style={{ background: 'var(--bg-canvas)' }}>
+      {isDesktopApp && (
+        <div data-mullion-drag className="cove-window-drag-region h-[52px] shrink-0 flex select-none border-b" style={{ borderColor: 'var(--border-subtle)' }}>
+          <div
+            data-mullion-no-drag
+            className="cove-window-no-drag flex shrink-0 items-center px-2"
+            style={{
+              width: `${sidebarOpen ? sidebarWidth : 40}px`,
+              background: sidebarOpen ? 'var(--bg-sidebar)' : 'var(--bg-canvas)',
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => setSidebarOpen((open) => !open)}
+              className="cove-btn-ghost w-10 h-full rounded-md inline-flex items-center justify-center cursor-pointer shrink-0"
+              style={{ color: 'var(--text-muted)' }}
+              title={sidebarOpen ? '折叠侧边栏 (Ctrl+B)' : '展开侧边栏 (Ctrl+B)'}
+              aria-label={sidebarOpen ? '折叠侧边栏' : '展开侧边栏'}
+            >
+              {sidebarOpen ? <PanelLeftClose size={15} strokeWidth={1.8} /> : <PanelLeftOpen size={15} strokeWidth={1.8} />}
+            </button>
+            {sidebarOpen && (
+              <div className="flex items-center gap-1.5 ml-1 pointer-events-none" style={{ color: 'var(--text-secondary)' }}>
+                <img src="/icon-32.png" alt="" className="w-5 h-5 object-contain" aria-hidden="true" />
+                <span className="text-[12px] font-semibold">Forktail</span>
+                <span className="text-[11px]">0.9</span>
+              </div>
+            )}
+          </div>
+          <div className="flex flex-1 min-w-0 items-stretch justify-between" style={{ background: 'var(--bg-header-glass)' }}>
+            {!sidebarOpen && (
+              <div className="flex items-center gap-1.5 px-3 pointer-events-none" style={{ color: 'var(--text-secondary)' }}>
+                <img src="/icon-32.png" alt="" className="w-5 h-5 object-contain" aria-hidden="true" />
+                <span className="text-[12px] font-semibold">Forktail</span>
+                <span className="text-[11px]">0.9</span>
+              </div>
+            )}
+            <div className="flex items-center min-w-0 px-5">
+              {workspaceLocation}
+            </div>
+            <div className="flex items-center ml-auto">
+              {headerControls}
+            </div>
+            <div className="flex items-stretch">
+            <button
+              type="button"
+              data-mullion-no-drag
+              onClick={() => window.mullion?.window.minimise()}
+              className="cove-window-no-drag w-[46px] h-full inline-flex items-center justify-center transition-colors hover:bg-[var(--bg-hover)]"
+              style={{ color: 'var(--text-secondary)' }}
+              title="最小化"
+              aria-label="最小化窗口"
+            >
+              <Minus size={14} strokeWidth={1.8} />
+            </button>
+            <button
+              type="button"
+              data-mullion-no-drag
+              onClick={() => window.mullion?.window.toggleMaximise()}
+              className="cove-window-no-drag w-[46px] h-full inline-flex items-center justify-center transition-colors hover:bg-[var(--bg-hover)]"
+              style={{ color: 'var(--text-secondary)' }}
+              title="最大化 / 还原"
+              aria-label="最大化或还原窗口"
+            >
+              <Square size={12} strokeWidth={1.7} />
+            </button>
+            <button
+              type="button"
+              data-mullion-no-drag
+              onClick={() => window.mullion?.window.close()}
+              className="cove-window-no-drag w-[46px] h-full inline-flex items-center justify-center transition-colors hover:bg-[#C42B1C] hover:text-white"
+              style={{ color: 'var(--text-secondary)' }}
+              title="关闭"
+              aria-label="关闭窗口"
+            >
+              <X size={14} strokeWidth={1.8} />
+            </button>
+            </div>
+          </div>
+        </div>
+      )}
+      <div className="flex flex-1 min-h-0 overflow-hidden">
+      {/* Full-Height Sidebar + Draggable Hairline Resizer */}
+      {sidebarOpen && (
+        <>
+          <Sidebar
+            width={sidebarWidth}
+            desktopHeader={isDesktopApp}
+            repos={repos}
+            worktrees={worktrees}
+            sessions={sessions}
+            adapters={adapters}
+            notifications={notifications}
+            activeWorktreeId={activeWorktreeId}
+            activeSessionId={activeSessionId}
+            isNewTaskActive={newTaskOpen || !activeWorktree}
+            changeCounts={changeCounts}
+            leadDisplayName={leadDisplayName}
+            onCollapseSidebar={() => setSidebarOpen(false)}
+            onOpenNewTask={openNewTaskHome}
+            onSelectWorktree={(id) => {
+              navigationIntentRef.current += 1;
+              setActiveWorktreeId(id);
+              setNewTaskOpen(false);
+            }}
+            onSelectSession={(wtId, sessId) => {
+              navigationIntentRef.current += 1;
+              setActiveWorktreeId(wtId);
+              setActiveSessionId(sessId);
+              setNewTaskOpen(false);
+            }}
+            onSelectLead={handleSelectLead}
+            onOpenAddRepo={() => setShowAddRepo(true)}
+            onOpenCleanupRepo={(repo) => setCleanupRepo(repo)}
+            onOpenSettings={() => openSettings()}
+            onDeleteRepo={handleDeleteRepo}
+            onDeleteWorktree={handleDeleteWorktree}
+            onDeleteSession={handleDeleteSession}
+          />
+          <div
+            onMouseDown={() => setResizingSidebar(true)}
+            onDoubleClick={() => setSidebarWidth(272)}
+            className={`cove-sidebar-resizer ${resizingSidebar ? 'is-dragging' : ''}`}
+            title="拖拽调节侧边栏宽度，双击恢复默认"
+          />
+        </>
+      )}
+
+      {/* Main Workspace Column */}
+      <div className="flex-1 min-w-0 h-full flex flex-col relative" style={{ background: 'var(--bg-canvas)' }}>
+        {/* Minimal workspace header */}
+        {!isDesktopApp && <header
+          className="h-[52px] px-6 flex items-center justify-between gap-3 shrink-0 border-b select-none z-10"
+          style={{ background: 'var(--bg-header-glass)', borderColor: 'var(--border-subtle)' }}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            {!sidebarOpen && !isDesktopApp && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setSidebarOpen(true)}
+                  className="cove-btn-ghost w-7 h-7 rounded-md inline-flex items-center justify-center cursor-pointer shrink-0"
+                  style={{ color: 'var(--text-secondary)' }}
+                  title="展开侧边栏 (Ctrl+B)"
+                >
+                  <PanelLeftOpen size={15} strokeWidth={1.8} />
+                </button>
+                <span className="h-3.5 w-px mx-0.5 shrink-0" style={{ background: 'var(--border)' }} />
+              </>
+            )}
+
+            {workspaceLocation}
+          </div>
+
+          {headerControls}
+        </header>}
 
         {/* Focused Center Workspace */}
         <main className="flex-1 min-w-0 min-h-0 flex flex-col">
@@ -2579,7 +2602,7 @@ export const App: React.FC = () => {
           onCompleted={async (newDir) => {
             setMessagesBySession({});
             await loadAll();
-            showToast(`MArc 数据目录已就绪：${newDir}`);
+            showToast(`Forktail 数据目录已就绪：${newDir}`);
           }}
         />
       )}

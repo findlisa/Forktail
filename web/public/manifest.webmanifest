@@ -1,6 +1,6 @@
 {
-  "name": "MArc",
-  "short_name": "MArc",
+  "name": "Forktail",
+  "short_name": "Forktail",
   "description": "基于 Git 分支与 Worktree 的多 Agent 协作、审查和交付工作台",
   "display": "standalone",
   "background_color": "#FFFFFF",

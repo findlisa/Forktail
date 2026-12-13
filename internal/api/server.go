@@ -17,13 +17,13 @@ import (
 	"github.com/coder/websocket"
 	"github.com/google/uuid"
 
-	"marc/internal/adapter"
-	"marc/internal/chat"
-	"marc/internal/config"
-	"marc/internal/git"
-	"marc/internal/pty"
-	"marc/internal/skills"
-	"marc/internal/store"
+	"forktail/internal/adapter"
+	"forktail/internal/chat"
+	"forktail/internal/config"
+	"forktail/internal/git"
+	"forktail/internal/pty"
+	"forktail/internal/skills"
+	"forktail/internal/store"
 )
 
 // Server wires together REST endpoints, WebSockets, and embedded UI assets.
@@ -402,7 +402,7 @@ func (s *Server) handleCreateWorktree(w http.ResponseWriter, r *http.Request) {
 
 	branch := strings.TrimSpace(body.Branch)
 	if branch == "" {
-		branch = "marc/" + slug
+		branch = "forktail/" + slug
 	}
 	baseBranch := strings.TrimSpace(body.BaseBranch)
 	if baseBranch == "" {

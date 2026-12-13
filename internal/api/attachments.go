@@ -13,7 +13,7 @@ import (
 
 	"github.com/google/uuid"
 
-	"marc/internal/chat"
+	"forktail/internal/chat"
 )
 
 const maxAttachmentBytes = 10 * 1024 * 1024 // 10 MB

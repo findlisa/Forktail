@@ -13,12 +13,12 @@ import (
 	"testing"
 	"time"
 
-	"marc/internal/api"
-	"marc/internal/chat"
-	"marc/internal/config"
-	"marc/internal/git"
-	"marc/internal/pty"
-	"marc/internal/store"
+	"forktail/internal/api"
+	"forktail/internal/chat"
+	"forktail/internal/config"
+	"forktail/internal/git"
+	"forktail/internal/pty"
+	"forktail/internal/store"
 )
 
 func TestWorkerCLISubcommands(t *testing.T) {
@@ -93,14 +93,14 @@ func TestWorkerCLISubcommands(t *testing.T) {
 	leadID := leadRes["session"].(map[string]any)["id"].(string)
 
 	envMap := map[string]string{
-		"COVE_URL":               ts.URL,
-		"COVE_TOKEN":             token,
-		"COVE_REPO_ID":           repoID,
-		"COVE_PARENT_SESSION_ID": leadID,
+		"FORKTAIL_URL":               ts.URL,
+		"FORKTAIL_TOKEN":             token,
+		"FORKTAIL_REPO_ID":           repoID,
+		"FORKTAIL_PARENT_SESSION_ID": leadID,
 	}
 	getenv := func(k string) string { return envMap[k] }
 
-	// 1. marc worker start
+	// 1. forktail worker start
 	var stdout, stderr bytes.Buffer
 	code := runWorkerCLI([]string{
 		"start",
@@ -128,7 +128,7 @@ func TestWorkerCLISubcommands(t *testing.T) {
 		time.Sleep(150 * time.Millisecond)
 	}
 
-	// 2. marc worker list
+	// 2. forktail worker list
 	stdout.Reset()
 	stderr.Reset()
 	code = runWorkerCLI([]string{"list"}, getenv, &stdout, &stderr)
@@ -136,7 +136,7 @@ func TestWorkerCLISubcommands(t *testing.T) {
 		t.Fatalf("worker list unexpected (code=%d): stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 
-	// 3. marc worker read <sessionId> --tail 1
+	// 3. forktail worker read <sessionId> --tail 1
 	stdout.Reset()
 	stderr.Reset()
 	code = runWorkerCLI([]string{"read", workerID, "--tail", "1"}, getenv, &stdout, &stderr)
@@ -144,7 +144,7 @@ func TestWorkerCLISubcommands(t *testing.T) {
 		t.Fatalf("worker read --tail 1 unexpected (code=%d): stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 
-	// 4. marc worker send <sessionId> --prompt "..."
+	// 4. forktail worker send <sessionId> --prompt "..."
 	stdout.Reset()
 	stderr.Reset()
 	code = runWorkerCLI([]string{"send", workerID, "--prompt", "Write-Output 'CLI_SEND_OK'"}, getenv, &stdout, &stderr)

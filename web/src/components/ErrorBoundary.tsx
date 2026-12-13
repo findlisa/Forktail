@@ -20,7 +20,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
   }
 
   componentDidCatch(error: Error, info: React.ErrorInfo): void {
-    console.error('[MArc] Uncaught UI render error:', error, info);
+    console.error('[Forktail] Uncaught UI render error:', error, info);
     this.setState({ error, componentStack: info.componentStack || '' });
   }
 
@@ -58,7 +58,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
               !
             </span>
             <div>
-              <h1 className="text-[16px] font-bold leading-tight">MArc 界面渲染异常</h1>
+              <h1 className="text-[16px] font-bold leading-tight">Forktail 界面渲染异常</h1>
               <p className="text-[12.5px] mt-0.5" style={{ color: 'var(--text-secondary, #4c566a)' }}>
                 前端组件遇到未捕获的运行时错误，已阻止白屏。请刷新页面或将下方详情反馈排查。
               </p>

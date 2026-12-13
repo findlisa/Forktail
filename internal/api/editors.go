@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"strings"
 
-	"marc/internal/editor"
+	"forktail/internal/editor"
 )
 
 // handleListEditors reports which supported external editors are installed.

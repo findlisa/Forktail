@@ -741,7 +741,7 @@ func (s *Server) readFileFromGitBranches(ctx context.Context, repoRoot, normRel 
 	sort.SliceStable(branches, func(i, j int) bool {
 		score := func(b string) int {
 			switch {
-			case strings.HasPrefix(b, "marc/") || strings.HasPrefix(b, "cove/"):
+			case strings.HasPrefix(b, "forktail/"):
 				return 0
 			case strings.HasPrefix(b, "feature/") || strings.HasPrefix(b, "feat/"):
 				return 1

@@ -7,7 +7,7 @@ import (
 	"slices"
 	"strings"
 
-	"marc/internal/skills"
+	"forktail/internal/skills"
 )
 
 func (s *Server) handleListSkills(w http.ResponseWriter, r *http.Request) {

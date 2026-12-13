@@ -1,8 +1,8 @@
 {
-  "name": "marc-web",
+  "name": "forktail-web",
   "description": "Multi-agent collaboration, review, and delivery through Git branches and worktrees.",
   "private": true,
-  "version": "0.8.0",
+  "version": "0.9.0",
   "type": "module",
   "scripts": {
     "dev": "vite",

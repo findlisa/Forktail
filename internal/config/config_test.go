@@ -102,7 +102,7 @@ func TestManagerDefaultsAndPersistence(t *testing.T) {
 }
 
 func TestResolveDataDirEnvAndFlag(t *testing.T) {
-	t.Setenv("COVE_DATA_DIR", filepath.Join(t.TempDir(), "from-env"))
+	t.Setenv("FORKTAIL_DATA_DIR", filepath.Join(t.TempDir(), "from-env"))
 	gotEnv, err := ResolveDataDir("")
 	if err != nil {
 		t.Fatalf("ResolveDataDir env failed: %v", err)

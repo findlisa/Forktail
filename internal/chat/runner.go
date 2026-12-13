@@ -18,17 +18,17 @@ import (
 
 	"github.com/google/uuid"
 
-	"marc/internal/adapter"
-	"marc/internal/config"
-	"marc/internal/pty"
-	"marc/internal/skills"
-	"marc/internal/store"
+	"forktail/internal/adapter"
+	"forktail/internal/config"
+	"forktail/internal/pty"
+	"forktail/internal/skills"
+	"forktail/internal/store"
 )
 
 // EventPublisher broadcasts real-time chat and session updates to WebSocket clients.
 type EventPublisher func(eventType string, payload any)
 
-// ConfigProvider returns the current global MArc configuration snapshot.
+// ConfigProvider returns the current global Forktail configuration snapshot.
 type ConfigProvider func() config.Config
 
 // DiffStatsProvider returns working-tree diff counts and paths for a worktree path.
@@ -165,7 +165,7 @@ func NewRunner(st *store.Store, publish EventPublisher) *Runner {
 	}
 }
 
-// SetDataDir configures the MArc portable data directory used for isolated Lead coordinator homes
+// SetDataDir configures the Forktail portable data directory used for isolated Lead coordinator homes
 // (<dataDir>/leads/<repoId>).
 func (r *Runner) SetDataDir(dir string) {
 	r.mu.Lock()
@@ -287,9 +287,9 @@ func BuildLeadSystemPromptWithContext(exePath, repoName, repoPath, leadHome stri
 // BuildLeadSystemPromptFull constructs the full Project Lead coordinator prompt with
 // language rules, worker model routing hints, handoff memory, and progressive skill index.
 func BuildLeadSystemPromptFull(exePath, repoName, repoPath, leadHome, lang, routingHint, memoryMD, skillsIndex string) string {
-	binHint := "marc"
-	if base := strings.TrimSpace(filepath.Base(exePath)); base != "" && !strings.EqualFold(base, "marc.exe") && !strings.EqualFold(base, "marc") {
-		binHint = fmt.Sprintf(`"$MARC_EXE" (binary: %s; plain "marc" also works if MArc.exe is on PATH)`, base)
+	binHint := "forktail"
+	if base := strings.TrimSpace(filepath.Base(exePath)); base != "" && !strings.EqualFold(base, "forktail.exe") && !strings.EqualFold(base, "forktail") {
+		binHint = fmt.Sprintf(`"$FORKTAIL_EXE" (binary: %s; plain "forktail" also works if Forktail.exe is on PATH)`, base)
 	}
 
 	var sb strings.Builder
@@ -305,12 +305,12 @@ func BuildLeadSystemPromptFull(exePath, repoName, repoPath, leadHome, lang, rout
 		sb.WriteString(`
 LEAD ROLE:
 1. Answer simple questions directly. For engineering work, understand, delegate, track, and summarize; use one Worker for a focused task and parallelize only independent tasks.
-2. You are outside the repository. Never edit, build, test, change branches, commit, merge, resolve conflicts, or review code yourself. Invoke & "$env:MARC_EXE" in PowerShell or "$MARC_EXE" in Bash, followed by worker list, worker send <session-id> --prompt "...", or worker start --name <short-name> --prompt "...". MArc creates each Worker worktree automatically.
-3. After dispatch, give one short sentence naming the Worker and goal, then stop. Do not poll; MArc wakes you on completion.
+2. You are outside the repository. Never edit, build, test, change branches, commit, merge, resolve conflicts, or review code yourself. Invoke & "$env:FORKTAIL_EXE" in PowerShell or "$FORKTAIL_EXE" in Bash, followed by worker list, worker send <session-id> --prompt "...", or worker start --name <short-name> --prompt "...". Forktail creates each Worker worktree automatically.
+3. After dispatch, give one short sentence naming the Worker and goal, then stop. Do not poll; Forktail wakes you on completion.
 4. On completion, use at most 2 short sentences. Credit changes to the Worker, never to yourself. List only paths confirmed by Git status. If status is unavailable, say it could not be verified; if status is available with no paths, say there are no uncommitted changes. Skip generic next steps unless there is a blocker or a user decision.
 5. Keep replies brief and use the requested language. Include known target files or symbols in the task you dispatch.
 `)
-		sb.WriteString(fmt.Sprintf("\nMArc has configured the Worker CLI for this project (CLI: %s). Refer to the app as MArc in replies.\n", binHint))
+		sb.WriteString(fmt.Sprintf("\nForktail has configured the Worker CLI for this project (CLI: %s). Refer to the app as Forktail in replies.\n", binHint))
 	} else {
 		langLine := "5. 回复与派发给 Worker 的任务描述均使用简体中文（代码标识符、文件路径、命令与专有名词除外）。"
 		if lang == "auto" {
@@ -326,13 +326,13 @@ LEAD ROLE:
 		}
 		sb.WriteString(fmt.Sprintf(`
 主控职责：理解需求、直接回答简单问题；工程任务交给隔离 Worktree Worker，跟进其结果并向用户简要汇报。单点任务只派一个 Worker；只有互不依赖的工作才并行。
-1. 你运行在仓库外的隔离目录。严禁自己改文件、运行构建/测试、切换或提交 Git、解决冲突或审查代码。PowerShell 用 & "$env:MARC_EXE"，Bash 用 "$MARC_EXE"，后接 worker list、worker send <session-id> --prompt "..." 或 worker start --name <short-name> --prompt "..."。MArc 会自动创建 Worktree。
-2. 派发后只用一句话说明 Worker 和目标，然后结束本轮；不要轮询或等待，MArc 会在 Worker 完成后唤醒你。
+1. 你运行在仓库外的隔离目录。严禁自己改文件、运行构建/测试、切换或提交 Git、解决冲突或审查代码。PowerShell 用 & "$env:FORKTAIL_EXE"，Bash 用 "$FORKTAIL_EXE"，后接 worker list、worker send <session-id> --prompt "..." 或 worker start --name <short-name> --prompt "..."。Forktail 会自动创建 Worktree。
+2. 派发后只用一句话说明 Worker 和目标，然后结束本轮；不要轮询或等待，Forktail 会在 Worker 完成后唤醒你。
 3. 收到完成通知后最多用 2 句汇报。明确说明工作由哪个 Worker 完成，不得说成主控自己修改。只有系统提供的 Git 状态路径才算已核实改动；Git 状态未取得时说明无法核实，状态已取得且没有路径时才说“当前没有未提交改动”。不要从 Worker 摘要猜测文件，也不要附加泛泛的下一步建议。遇到失败、阻塞或需要用户决定时再说明。
 %s
 4. 项目进度查询用 worker list。已知目标文件或符号时，直接写入派发任务，减少重复搜索。
 
-MArc 已为本项目配置 Worker CLI（%s）。回复中使用产品名 MArc。
+Forktail 已为本项目配置 Worker CLI（%s）。回复中使用产品名 Forktail。
 `, langLine, binHint))
 	}
 
@@ -366,8 +366,8 @@ func BuildLeadResumeReminderWithLang(repoName, repoPath, lang string) string {
 		repoHint = strings.TrimSpace(repoName)
 	}
 	if lang == "en" {
-		return fmt.Sprintf(`[MArc Lead — Strict Mode | Repo: %s]
-Dispatch all engineering/doc/git/review tasks via the MArc CLI: & "$env:MARC_EXE" worker start/send in PowerShell, or "$MARC_EXE" worker start/send in Bash (1–2 sentences, never poll). Use English.
+		return fmt.Sprintf(`[Forktail Lead — Strict Mode | Repo: %s]
+Dispatch all engineering/doc/git/review tasks via the Forktail CLI: & "$env:FORKTAIL_EXE" worker start/send in PowerShell, or "$FORKTAIL_EXE" worker start/send in Bash (1–2 sentences, never poll). Use English.
 
 [User Request]
 `, repoHint)
@@ -376,8 +376,8 @@ Dispatch all engineering/doc/git/review tasks via the MArc CLI: & "$env:MARC_EXE
 	if lang == "auto" {
 		langHint = "回复与派发语言跟随用户"
 	}
-	return fmt.Sprintf(`[MArc 总控严格模式 | 仓库：%s]
-所有开发/文档/Git/审查任务必须通过 MArc CLI 异步派发（PowerShell：& "$env:MARC_EXE" worker start/send；Bash："$MARC_EXE" worker start/send），1–2 句回复后立即结束本轮（严禁轮询）；%s。
+	return fmt.Sprintf(`[Forktail 总控严格模式 | 仓库：%s]
+所有开发/文档/Git/审查任务必须通过 Forktail CLI 异步派发（PowerShell：& "$env:FORKTAIL_EXE" worker start/send；Bash："$FORKTAIL_EXE" worker start/send），1–2 句回复后立即结束本轮（严禁轮询）；%s。
 
 [用户请求]
 `, repoHint, langHint)
@@ -394,27 +394,27 @@ func BuildLeadTurnContextReminder(repoName, repoPath, lang string) string {
 		repoHint = strings.TrimSpace(repoName)
 	}
 	if lang == "en" {
-		return fmt.Sprintf("[Active MArc project: %s] Use only this project's files, history, and workers. You coordinate; Workers make code changes. Never claim their changes as your own. After dispatch, reply in one sentence. On completion, use at most two short sentences and list only Git-status-confirmed paths; omit generic next steps. Call the app MArc. Use MARC_EXE for Worker CLI commands.\n\nFor each Worker --prompt, write a short multiline brief with separate Goal, Changes, Constraints, and Verification sections. Put each file or change on its own list line. Preserve actual newlines when passing the brief: use a PowerShell here-string or a quoted Bash heredoc assigned to a variable, then pass the quoted variable to --prompt.\n\n", repoHint)
+		return fmt.Sprintf("[Active Forktail project: %s] Use only this project's files, history, and workers. You coordinate; Workers make code changes. Never claim their changes as your own. After dispatch, reply in one sentence. On completion, use at most two short sentences and list only Git-status-confirmed paths; omit generic next steps. Call the app Forktail. Use FORKTAIL_EXE for Worker CLI commands.\n\nFor each Worker --prompt, write a short multiline brief with separate Goal, Changes, Constraints, and Verification sections. Put each file or change on its own list line. Preserve actual newlines when passing the brief: use a PowerShell here-string or a quoted Bash heredoc assigned to a variable, then pass the quoted variable to --prompt.\n\n", repoHint)
 	}
 	format := "每个 Worker 的 --prompt 使用实际换行，按「目标」「改动」「限制」「验收」分段，标题单独一行，每项改动或文件单独列一条。PowerShell 使用 here-string，Bash 使用带引号的 heredoc，将多行文本保存到变量，再把带引号的变量传给 --prompt。"
 	if lang == "auto" {
 		format += "段落标题跟随用户语言。"
 	}
-	return fmt.Sprintf("[当前 MArc 项目：%s] 只依据本项目的文件、历史和 Worker 结果回答。你的职责是协调，实际修改由 Worker 完成，不得把 Worker 的改动说成自己做的。派发后只用一句话回复；完成时最多两句，只列 Git 状态确认的路径，不给泛泛的下一步建议。产品名用 MArc，调用 Worker CLI 时使用 MARC_EXE。\n\n%s\n\n", repoHint, format)
+	return fmt.Sprintf("[当前 Forktail 项目：%s] 只依据本项目的文件、历史和 Worker 结果回答。你的职责是协调，实际修改由 Worker 完成，不得把 Worker 的改动说成自己做的。派发后只用一句话回复；完成时最多两句，只列 Git 状态确认的路径，不给泛泛的下一步建议。产品名用 Forktail，调用 Worker CLI 时使用 FORKTAIL_EXE。\n\n%s\n\n", repoHint, format)
 }
 
 // BuildWorkerSystemPrompt builds a lightweight guardrail + language + progressive skill prompt for sub-workers.
 func BuildWorkerSystemPrompt(lang, skillsIndex string) string {
 	var sb strings.Builder
 	if lang == "en" {
-		sb.WriteString("[MArc Isolated Sub-Worker Guidelines]\n")
+		sb.WriteString("[Forktail Isolated Sub-Worker Guidelines]\n")
 		sb.WriteString("1. You are ALREADY running inside an isolated Git Worktree dedicated to this task. Work directly in the current working directory and NEVER run `git worktree add` to create another nested worktree.\n")
 		sb.WriteString("2. Respond and report progress/results in clear English.\n")
 		sb.WriteString("3. When citing created or edited files in your final report, always use their full repository-relative path (e.g., `docs/xxx/plan.md`).\n")
 		sb.WriteString("4. When offering multiple optional next steps, list them concisely as numbered items (1. ... 2. ...) so the user can click to proceed.\n")
 	} else {
-		sb.WriteString("[MArc 隔离子 Worker 规范]\n")
-		sb.WriteString("1. 你当前已处于 MArc 为本任务创建好的独立隔离 Git Worktree 目录中，请直接在当前目录修改与验证，**严禁再次执行 `git worktree add` 新建嵌套 worktree**。\n")
+		sb.WriteString("[Forktail 隔离子 Worker 规范]\n")
+		sb.WriteString("1. 你当前已处于 Forktail 为本任务创建好的独立隔离 Git Worktree 目录中，请直接在当前目录修改与验证，**严禁再次执行 `git worktree add` 新建嵌套 worktree**。\n")
 		if lang == "auto" {
 			sb.WriteString("2. 过程说明与最终汇报请与任务指令所用语言保持一致。\n")
 		} else {
@@ -469,7 +469,7 @@ func buildWorkerRoutingHint(cfg config.Config, lang string) string {
 	return sb.String()
 }
 
-// SetServerRuntime configures the local MArc HTTP endpoint and token injected into Lead Agent sessions.
+// SetServerRuntime configures the local Forktail HTTP endpoint and token injected into Lead Agent sessions.
 func (r *Runner) SetServerRuntime(baseURL, authToken, exePath string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -689,7 +689,7 @@ func (r *Runner) BuildTurnSpec(
 				allowedTools = []string{"Bash", "PowerShell", "Read", "Glob", "Grep"}
 				disallowedTools = []string{"Edit", "Write", "NotebookEdit", "Agent", "Task", "Skill", "EnterWorktree", "Workflow", "TeamCreate"}
 				// In strict orchestration mode, Edit/Write/Agent/Task/Skill are physically blocked anyway;
-				// upgrade legacy acceptEdits so Bash can always run `marc worker ...` without approval errors.
+				// upgrade legacy acceptEdits so Bash can always run `forktail worker ...` without approval errors.
 				if effectivePerm == "acceptEdits" {
 					effectivePerm = "bypassPermissions"
 				}
@@ -793,35 +793,27 @@ func (r *Runner) BuildTurnSpec(
 		}
 	}
 
-	// Inject MArc runtime env vars and prepend the executable directory
-	// to Lead sessions' PATH so the packaged `marc worker ...` command resolves directly.
+	// Inject Forktail runtime env vars and prepend the executable directory
+	// to Lead sessions' PATH so the packaged `forktail worker ...` command resolves directly.
 	if sess.Role == "lead" {
 		leadEnv := map[string]string{
-			"MARC_REPO_ID":           wt.RepoID,
-			"MARC_REPO_PATH":         repoPath,
-			"MARC_PARENT_SESSION_ID": sess.ID,
+			"FORKTAIL_REPO_ID":           wt.RepoID,
+			"FORKTAIL_REPO_PATH":         repoPath,
+			"FORKTAIL_PARENT_SESSION_ID": sess.ID,
 		}
 		if repoName != "" {
-			leadEnv["MARC_REPO_NAME"] = repoName
+			leadEnv["FORKTAIL_REPO_NAME"] = repoName
 		}
 		if baseURL != "" {
-			leadEnv["MARC_URL"] = baseURL
+			leadEnv["FORKTAIL_URL"] = baseURL
 		}
 		if authToken != "" {
-			leadEnv["MARC_TOKEN"] = authToken
+			leadEnv["FORKTAIL_TOKEN"] = authToken
 		}
 		if exePath != "" {
-			leadEnv["MARC_EXE"] = exePath
+			leadEnv["FORKTAIL_EXE"] = exePath
 			if exeDir := strings.TrimSpace(filepath.Dir(exePath)); exeDir != "" && exeDir != "." {
 				leadEnv["PATH"] = prependPathEntry(findEnvValueCaseInsensitive(spec.Env, "PATH"), exeDir)
-			}
-		}
-		// Resumed sessions may still use the environment names in a saved Lead prompt.
-		if strings.TrimSpace(sess.CLISession) != "" {
-			for _, key := range []string{"EXE", "URL", "TOKEN", "REPO_ID", "REPO_NAME", "REPO_PATH", "PARENT_SESSION_ID"} {
-				if value := leadEnv["MARC_"+key]; value != "" {
-					leadEnv["COVE_"+key] = value
-				}
 			}
 		}
 		spec.Env = adapter.BuildEnv(spec.Env, nil, leadEnv)
@@ -2001,7 +1993,7 @@ func buildWorkerDonePrompt(item wakeupItem, lang string) string {
 			sb.WriteString(item.Summary)
 			sb.WriteString("\n")
 		}
-		sb.WriteString("\nReport in at most 2 short sentences. Attribute all work to this Worker, never to yourself. List only Git-status paths above; if status is unavailable, say it could not be verified and do not claim whether there are uncommitted changes. If status is available with no paths, say there are no uncommitted changes. Do not add generic next steps. Mention a blocker or required user decision only when present. Read more only if needed: marc worker read ")
+		sb.WriteString("\nReport in at most 2 short sentences. Attribute all work to this Worker, never to yourself. List only Git-status paths above; if status is unavailable, say it could not be verified and do not claim whether there are uncommitted changes. If status is available with no paths, say there are no uncommitted changes. Do not add generic next steps. Mention a blocker or required user decision only when present. Read more only if needed: forktail worker read ")
 		sb.WriteString(item.WorkerSessionID)
 		sb.WriteString(" --tail 6` only if you need additional details.")
 		return sb.String()
@@ -2033,7 +2025,7 @@ func buildWorkerDonePrompt(item wakeupItem, lang string) string {
 		sb.WriteString(item.Summary)
 		sb.WriteString("\n")
 	}
-	sb.WriteString("\n请最多用 2 句简体中文汇报。明确说明工作由该 Worker 完成，绝不说成主控自己修改。只列上面的 Git 状态路径；Git 状态不可用时，说明无法核实文件改动，不要推断有无未提交改动；状态可用且没有路径时，说明当前没有未提交改动。除非失败或需要用户决策，不附加泛泛的下一步建议。仅在需要补充背景时再调用 `marc worker read ")
+	sb.WriteString("\n请最多用 2 句简体中文汇报。明确说明工作由该 Worker 完成，绝不说成主控自己修改。只列上面的 Git 状态路径；Git 状态不可用时，说明无法核实文件改动，不要推断有无未提交改动；状态可用且没有路径时，说明当前没有未提交改动。除非失败或需要用户决策，不附加泛泛的下一步建议。仅在需要补充背景时再调用 `forktail worker read ")
 	sb.WriteString(item.WorkerSessionID)
 	sb.WriteString(" --tail 6` 查看详情。")
 	return sb.String()

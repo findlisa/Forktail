@@ -19,7 +19,7 @@ import (
 	"sync"
 	"time"
 
-	"marc/internal/config"
+	"forktail/internal/config"
 )
 
 // ModelInfo describes one model reported by a CLI's real configuration or provider API.
