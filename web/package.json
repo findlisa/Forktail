@@ -2,6 +2,7 @@
   "name": "forktail-web",
   "description": "Multi-agent collaboration, review, and delivery through Git branches and worktrees.",
   "private": true,
+  "license": "MIT",
   "version": "0.9.0",
   "type": "module",
   "scripts": {

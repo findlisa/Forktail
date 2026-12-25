@@ -71,3 +71,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-win.ps1 -Version 0.9.0
 - `scripts/`：Windows 构建与图标生成脚本。
 
 更多架构设计细节请参阅 [docs/DESIGN.md](docs/DESIGN.md)。
+
+## 开源协议
+
+Forktail 采用 [MIT 许可证](LICENSE)。
